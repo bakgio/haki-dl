@@ -1,9 +1,59 @@
 use std::error::Error;
 
 use haki_dl::{
-    CustomRange, MediaPart, MediaSegment, MediaType, Playlist, RoleType, Stream, StreamFilter,
-    apply_custom_range, apply_stream_filters, clean_ad_segments, filter_drop, filter_keep,
+    CustomRange, ExtractorType, HlsParser, MediaPart, MediaSegment, MediaType, ParserConfig,
+    Playlist, RoleType, Stream, StreamFilter, apply_custom_range, apply_stream_filters,
+    auto_select_for_extractor, clean_ad_segments, filter_drop, filter_keep,
 };
+
+#[tokio::test]
+async fn linked_audio_only_breaks_hls_bitrate_ties() -> Result<(), Box<dyn Error>> {
+    let text = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="surround",LANGUAGE="en",NAME="Main",CHANNELS="6",URI="six.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="stereo",LANGUAGE="en",NAME="Main",CHANNELS="2",URI="two.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",LANGUAGE="fr",NAME="Other",URI="fr.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=200,AUDIO="surround"
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=400,AUDIO="stereo"
+high.m3u8
+"#;
+    let mut streams = HlsParser::new()
+        .parse(
+            text,
+            "https://example.invalid/master.m3u8",
+            &ParserConfig::default(),
+        )
+        .await?
+        .streams;
+    let chosen = |streams: &[Stream], kind| {
+        let selected = auto_select_for_extractor(streams, Some(kind));
+        assert_eq!(selected.len(), 3);
+        assert!(selected[0].url.ends_with("/high.m3u8"));
+        assert!(selected.iter().any(|s| s.language.as_deref() == Some("fr")));
+        selected
+            .into_iter()
+            .find(|s| s.language.as_deref() == Some("en"))
+            .and_then(|s| s.group_id)
+    };
+    assert_eq!(
+        chosen(&streams, ExtractorType::Hls).as_deref(),
+        Some("stereo")
+    );
+    for kind in [ExtractorType::MpegDash, ExtractorType::Mss] {
+        assert_eq!(chosen(&streams, kind).as_deref(), Some("surround"));
+    }
+    for audio in streams
+        .iter_mut()
+        .filter(|s| s.group_id.as_deref() == Some("surround"))
+    {
+        audio.bandwidth = Some(128_000);
+    }
+    assert_eq!(
+        chosen(&streams, ExtractorType::Hls).as_deref(),
+        Some("surround")
+    );
+    Ok(())
+}
 
 #[test]
 fn role_and_video_range_filters_are_applied() -> Result<(), Box<dyn Error>> {

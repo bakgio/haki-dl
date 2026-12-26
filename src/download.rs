@@ -440,7 +440,6 @@ impl SegmentDownloader {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn download_once(
         &self,
         segment: &MediaSegment,

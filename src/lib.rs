@@ -1,4 +1,26 @@
-//! Library-first downloader API.
+//! Download and record HLS, DASH, and Smooth Streaming (MSS) streams.
+//!
+//! Create a [`DownloadRequest`] from a manifest URL, local path, or direct media
+//! URL. [`DownloadClient::prepare`] creates a session without starting a download.
+//! Call [`DownloadSession::start`] on a Tokio runtime to run it.
+//!
+//! ```no_run
+//! use haki_dl::{DownloadClient, DownloadRequest, StreamSelector};
+//!
+//! #[tokio::main]
+//! async fn main() -> haki_dl::Result<()> {
+//!     let request = DownloadRequest::new("playlist.m3u8")
+//!         .with_stream_selector(StreamSelector::Auto);
+//!     let session = DownloadClient::new().prepare(request)?;
+//!     session.start().await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! Sessions look for FFmpeg on `PATH`. To set its location explicitly, use
+//! [`DownloadOptions::ffmpeg_binary_path`]. Attach a [`ProgressCallback`] to
+//! receive events during the download, or use a [`CancellationToken`] to stop it.
+//! See [`cli`] for command-line usage and the mapping from flags to Rust options.
 
 #![deny(unsafe_code)]
 #![deny(clippy::expect_used)]
@@ -111,10 +133,10 @@ pub use processor::{
 };
 pub use progress::{AggregateProgress, SegmentProgress, StreamProgress};
 pub use selection::{
-    apply_custom_range, apply_stream_filters, auto_select_streams, clean_ad_segments, filter_drop,
-    filter_keep, format_save_pattern, handle_file_collision, handle_file_collision_with_reserved,
-    interactive_default_streams, order_streams, save_name_from_input,
-    save_name_from_input_with_suffix, subtitle_only_streams, valid_file_name,
+    apply_custom_range, apply_stream_filters, auto_select_for_extractor, auto_select_streams,
+    clean_ad_segments, filter_drop, filter_keep, format_save_pattern, handle_file_collision,
+    handle_file_collision_with_reserved, interactive_default_streams, order_streams,
+    save_name_from_input, save_name_from_input_with_suffix, subtitle_only_streams, valid_file_name,
 };
 pub use session::{DownloadSession, SessionState};
 pub use source::{LoadedSource, LoadedSourceKind, SourceLoader, write_raw_files};

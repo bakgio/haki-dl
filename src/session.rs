@@ -66,7 +66,7 @@ use crate::observability::{
 use crate::processor::ParserConfig;
 use crate::progress::AggregateProgress;
 use crate::selection::{
-    apply_custom_range, auto_select_streams, clean_ad_segments, filter_drop, filter_keep,
+    apply_custom_range, auto_select_for_extractor, clean_ad_segments, filter_drop, filter_keep,
     format_save_pattern, handle_file_collision, handle_file_collision_with_reserved,
     interactive_default_streams, order_streams, save_name_from_input, subtitle_only_streams,
     valid_file_name,
@@ -362,7 +362,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         progress_callback.as_ref(),
         &mut emitted_event_count,
     )?;
-    let mut selected = select_streams(&manifest.streams, &request)?;
+    let mut selected = select_streams(&manifest, &request)?;
     if selected_requires_playlist_fetch(loaded.kind, &selected) {
         push_session_log(
             &mut events,
@@ -3159,8 +3159,8 @@ fn selected_requires_playlist_fetch(kind: LoadedSourceKind, selected: &[Stream])
         || matches!(kind, LoadedSourceKind::Dash | LoadedSourceKind::Mss)
 }
 
-fn select_streams(streams: &[Stream], request: &DownloadRequest) -> Result<Vec<Stream>> {
-    let mut streams = streams.to_vec();
+fn select_streams(manifest: &Manifest, request: &DownloadRequest) -> Result<Vec<Stream>> {
+    let mut streams = manifest.streams.clone();
     order_streams(&mut streams);
     let (mut basic_streams, mut audios, mut subtitles) = split_stream_groups(&streams);
     basic_streams = apply_drop_filter_list(basic_streams, &request.options.drop_video)?;
@@ -3188,7 +3188,7 @@ fn select_streams(streams: &[Stream], request: &DownloadRequest) -> Result<Vec<S
             selected
         }
         StreamSelector::Interactive => select_streams_interactively(&filtered, &request.options)?,
-        StreamSelector::Auto => auto_select_streams(&filtered),
+        StreamSelector::Auto => auto_select_for_extractor(&filtered, manifest.extractor_type),
         StreamSelector::SubtitlesOnly => subtitle_only_streams(&filtered),
         StreamSelector::ExplicitIds(ids) => filtered
             .into_iter()
@@ -5450,11 +5450,7 @@ async fn run_external_decrypt_in_place(
         Some(future) => future.await?,
         None => crate::decrypt::Mp4ProtectionInfo::default(),
     };
-    let mut kid = segment
-        .and_then(|segment| segment.encryption.kid.as_ref().map(|kid| bytes_to_hex(kid)))
-        .or_else(|| stream_kid_hex(stream))
-        .or_else(|| init_info.kid.clone())
-        .or_else(|| file_info.kid.clone());
+    let mut kid = preferred_decrypt_kid(stream, segment, &init_info, &file_info);
     let program = options
         .decryption_binary_path
         .clone()
@@ -5464,31 +5460,15 @@ async fn run_external_decrypt_in_place(
     {
         kid = read_shaka_missing_key_id(&program, source_path).await?;
     }
-    let mut keys = custom_keys_to_pairs(&options.keys);
-    if should_log_key_text_search(options.key_text_file.as_deref(), kid.as_deref()).await {
-        events.push(ProgressEvent::DecryptProgress {
-            stream_id: Some(stream_identity(stream)),
-            message: "Trying to search for KEY from text file...".to_string(),
-        });
-    }
-    if let Some(found) =
-        search_key_text_file(options.key_text_file.as_deref(), kid.as_deref()).await?
-    {
-        events.push(ProgressEvent::DecryptProgress {
-            stream_id: Some(stream_identity(stream)),
-            message: format!("OK {found}"),
-        });
-        keys.push(found);
-    }
-    let selected = select_key_pair(
-        &keys,
+    let Some((keys, selected)) = select_supplied_decrypt_key(
+        options,
         kid.as_deref(),
         init_info.is_multi_drm || file_info.is_multi_drm,
-    );
-    let Some(selected) = selected else {
-        events.push(ProgressEvent::Warning {
-            message: "external decrypt key is missing".to_string(),
-        });
+        Some(stream_identity(stream)),
+        events,
+    )
+    .await?
+    else {
         return Ok(());
     };
     let stream_id = Some(stream_identity(stream));
@@ -5513,7 +5493,7 @@ async fn run_external_decrypt_in_place(
             events,
             format!(
                 "Arguments: {}",
-                mp4forge_decrypt_debug_arguments(&keys, &selected, source_path, &dest, init_path)
+                mp4forge_decrypt_debug_arguments(keys.len(), source_path, &dest, init_path)
             ),
         );
         run_mp4forge_decrypt_in_place(source_path, &dest, init_path, &keys, &selected).await?;
@@ -5551,7 +5531,7 @@ async fn run_external_decrypt_in_place(
         &command_dest,
         command_init,
     )?;
-    let command_arguments = command.arguments.join(" ");
+    let command_arguments = redact_secrets(&command.arguments.join(" "));
     push_debug_event(
         events,
         format!(
@@ -5629,16 +5609,71 @@ async fn run_external_decrypt_in_place(
     Ok(())
 }
 
-async fn should_log_key_text_search(path: Option<&Path>, kid: Option<&str>) -> bool {
-    let Some(path) = path else {
-        return false;
-    };
-    if kid.is_none_or(|value| value.is_empty()) {
-        return false;
+fn preferred_decrypt_kid(
+    stream: &Stream,
+    segment: Option<&MediaSegment>,
+    init_info: &crate::decrypt::Mp4ProtectionInfo,
+    file_info: &crate::decrypt::Mp4ProtectionInfo,
+) -> Option<String> {
+    let metadata_kid = init_info.kid.as_ref().or(file_info.kid.as_ref());
+    let encryption = segment
+        .map(|segment| &segment.encryption)
+        .filter(|info| info.kid.is_some() || info.source == crate::manifest::KeySource::Uri)
+        .or_else(|| {
+            stream_encryption_segments(stream)
+                .into_iter()
+                .map(|segment| &segment.encryption)
+                .find(|info| info.kid.is_some())
+        });
+    // Preserve explicit track metadata. An HLS delivery hint cannot override an MP4 KID.
+    if let Some(info) = encryption
+        && let Some(kid) = &info.kid
+        && (metadata_kid.is_none()
+            || !matches!(
+                info.source,
+                crate::manifest::KeySource::Uri | crate::manifest::KeySource::Custom
+            ))
+    {
+        return Some(bytes_to_hex(kid));
     }
-    tokio::fs::metadata(path)
-        .await
-        .is_ok_and(|metadata| metadata.is_file())
+    metadata_kid.cloned()
+}
+
+async fn select_supplied_decrypt_key(
+    options: &DownloadOptions,
+    kid: Option<&str>,
+    is_multi_drm: bool,
+    stream_id: Option<String>,
+    events: &mut Vec<ProgressEvent>,
+) -> Result<Option<(Vec<String>, SelectedKey)>> {
+    let mut keys = custom_keys_to_pairs(&options.keys);
+    if let Some(selected) = select_key_pair(&keys, kid, is_multi_drm) {
+        return Ok(Some((keys, selected)));
+    }
+    if options.key_text_file.is_some() && kid.is_some_and(|id| !id.is_empty()) {
+        events.push(ProgressEvent::DecryptProgress {
+            stream_id: stream_id.clone(),
+            message: "Trying to search for KEY from text file...".to_string(),
+        });
+    }
+    if let Some(found) = search_key_text_file(options.key_text_file.as_deref(), kid).await? {
+        events.push(ProgressEvent::DecryptProgress {
+            stream_id,
+            message: "OK matching key found".to_string(),
+        });
+        keys.push(found);
+    }
+    let Some(selected) = select_key_pair(&keys, kid, is_multi_drm) else {
+        let detail = match kid.filter(|value| !value.is_empty()) {
+            Some(kid) => format!("no supplied --key or key-file entry matches KID {kid}"),
+            None => "no KID in manifest or MP4 tenc/sinf and no bare --key".to_string(),
+        };
+        events.push(ProgressEvent::Warning {
+            message: format!("external decrypt key unresolved: {detail}"),
+        });
+        return Ok(None);
+    };
+    Ok(Some((keys, selected)))
 }
 
 async fn collect_child_stderr(
@@ -5655,16 +5690,14 @@ async fn collect_child_stderr(
 }
 
 fn mp4forge_decrypt_debug_arguments(
-    keys: &[String],
-    selected: &SelectedKey,
+    key_count: usize,
     source_path: &Path,
     dest: &Path,
     init_path: Option<&Path>,
 ) -> String {
     let mut args = Vec::new();
-    for key in normalized_mp4decrypt_keys(keys, selected) {
-        args.push("--key".to_string());
-        args.push(key);
+    for _ in 0..key_count {
+        args.push("--key <redacted>".to_string());
     }
     if let Some(init_path) = init_path {
         args.push("--fragments-info".to_string());
@@ -5855,15 +5888,6 @@ async fn read_shaka_missing_key_id(program: &Path, source_path: &Path) -> Result
         .and_then(|captures| captures.get(1))
         .map(|capture| capture.as_str().to_string())
         .filter(|value| !value.is_empty()))
-}
-
-fn stream_kid_hex(stream: &Stream) -> Option<String> {
-    for segment in stream_encryption_segments(stream) {
-        if let Some(kid) = &segment.encryption.kid {
-            return Some(bytes_to_hex(kid));
-        }
-    }
-    None
 }
 
 fn stream_encryption_methods(stream: &Stream) -> Vec<EncryptionMethod> {
@@ -6138,4 +6162,119 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
         out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     out
+}
+
+#[cfg(test)]
+mod key_resolution_tests {
+    use super::*;
+    use crate::config::CustomKey;
+    use crate::decrypt::Mp4ProtectionInfo;
+    use crate::manifest::{EncryptionInfo, KeySource, Playlist};
+
+    const KID: &str = "000102030405060708090a0b0c0d0e0f";
+    const OTHER: &str = "101112131415161718191a1b1c1d1e1f";
+    const KEY: &str = "11111111111111111111111111111111";
+    const FILE_KEY: &str = "22222222222222222222222222222222";
+
+    #[test]
+    fn delivery_hint_is_secondary_to_mp4_and_does_not_bleed_into_opaque_segments() {
+        let mut segment = MediaSegment {
+            encryption: EncryptionInfo {
+                source: KeySource::Uri,
+                kid: Some((0..16).collect()),
+                ..EncryptionInfo::default()
+            },
+            ..MediaSegment::default()
+        };
+        let stream = Stream {
+            playlist: Some(Playlist {
+                media_init: Some(segment.clone()),
+                ..Playlist::default()
+            }),
+            ..Stream::default()
+        };
+        let empty = Mp4ProtectionInfo::default();
+        let mp4 = |kid: &str| Mp4ProtectionInfo {
+            kid: Some(kid.to_string()),
+            ..Mp4ProtectionInfo::default()
+        };
+        assert_eq!(
+            preferred_decrypt_kid(&stream, None, &empty, &empty).as_deref(),
+            Some(KID)
+        );
+        for id in [KID, OTHER] {
+            assert_eq!(
+                preferred_decrypt_kid(&stream, Some(&segment), &mp4(id), &empty).as_deref(),
+                Some(id)
+            );
+            assert_eq!(
+                preferred_decrypt_kid(&stream, None, &empty, &mp4(id)).as_deref(),
+                Some(id)
+            );
+        }
+        segment.encryption.source = KeySource::Inline;
+        assert_eq!(
+            preferred_decrypt_kid(&stream, Some(&segment), &mp4(OTHER), &empty).as_deref(),
+            Some(KID)
+        );
+        segment.encryption.source = KeySource::Uri;
+        segment.encryption.kid = None;
+        assert!(preferred_decrypt_kid(&stream, Some(&segment), &empty, &empty).is_none());
+        assert_eq!(
+            preferred_decrypt_kid(&stream, Some(&segment), &mp4(OTHER), &empty).as_deref(),
+            Some(OTHER)
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_keys_take_precedence_and_progress_omits_material() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("keys.txt");
+        std::fs::write(&path, format!("{}:{FILE_KEY}", KID.to_ascii_uppercase()))?;
+        let mut options = DownloadOptions {
+            keys: [KID, OTHER]
+                .iter()
+                .map(|id| CustomKey::Kid {
+                    kid_hex: id.to_ascii_uppercase(),
+                    key_hex: KEY.to_string(),
+                })
+                .collect(),
+            key_text_file: Some(path),
+            ..DownloadOptions::default()
+        };
+        let mut events = Vec::new();
+        let (keys, selected) =
+            select_supplied_decrypt_key(&options, Some(KID), false, None, &mut events)
+                .await?
+                .ok_or_else(|| Error::decrypt("expected CLI match"))?;
+        assert_eq!(
+            selected.key_pair,
+            format!("{}:{KEY}", KID.to_ascii_uppercase())
+        );
+        assert_eq!(keys, custom_keys_to_pairs(&options.keys));
+        assert!(events.is_empty());
+        options.keys.clear();
+        let (_, selected) =
+            select_supplied_decrypt_key(&options, Some(KID), false, None, &mut events)
+                .await?
+                .ok_or_else(|| Error::decrypt("expected file match"))?;
+        assert!(selected.key_pair.ends_with(FILE_KEY));
+        assert!(events.iter().all(|event| matches!(event,
+            ProgressEvent::DecryptProgress { message, .. } if !message.contains(FILE_KEY))));
+        assert!(
+            matches!(events.last(), Some(ProgressEvent::DecryptProgress { message, .. }) if message.starts_with("OK "))
+        );
+        for (kid, detail) in [(Some(OTHER), OTHER), (None, "no KID")] {
+            events.clear();
+            assert!(
+                select_supplied_decrypt_key(&options, kid, false, None, &mut events)
+                    .await?
+                    .is_none()
+            );
+            assert!(
+                matches!(events.last(), Some(ProgressEvent::Warning { message }) if message.contains(detail))
+            );
+        }
+        Ok(())
+    }
 }

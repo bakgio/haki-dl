@@ -10,6 +10,36 @@ use std::error::Error;
 mod support;
 use support::TempDirectory;
 
+#[tokio::test]
+async fn key_map_matches_complete_ids_and_skips_malformed_entries() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("keys.txt");
+    let kid = "abcdef0123456789abcdef0123456789";
+    let key = "1234567890abcdef1234567890abcdef";
+    let expected = format!("{}:{key}", kid.to_ascii_uppercase());
+    let mut entries = vec![
+        format!("{kid}extra:{key}"),
+        format!("{kid}:bad"),
+        format!("{kid}:{key}:extra"),
+        format!("{kid}:{}", "g".repeat(32)),
+        format!("{}{expected}", "x".repeat(4096)),
+    ];
+    std::fs::write(&file, entries.join("\n"))?;
+    assert!(
+        haki_dl::search_key_text_file(Some(&file), Some(kid))
+            .await?
+            .is_none()
+    );
+    assert!(haki_dl::select_key_pair(&entries, Some(kid), false).is_none());
+    entries.push(expected.clone());
+    std::fs::write(&file, entries.join("\r\n"))?;
+    let from_file = haki_dl::search_key_text_file(Some(&file), Some(kid)).await?;
+    assert_eq!(from_file.as_ref(), Some(&expected));
+    let found = haki_dl::select_key_pair(&entries, Some(kid), false).ok_or("missing match")?;
+    assert_eq!(found.key_pair, expected);
+    Ok(())
+}
+
 #[test]
 fn aes_cbc_ecb_and_sample_ctr_decrypt_behaviour() -> Result<(), Box<dyn Error>> {
     let key = [7_u8; 16];

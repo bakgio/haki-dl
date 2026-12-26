@@ -7,6 +7,8 @@ fn playlist_derives_duration_counts_ranges_and_encryption_state() {
         key: Some(vec![1; 16]),
         iv: Some(vec![2; 16]),
         kid: None,
+        key_format: None,
+        key_format_versions: None,
         scheme: None,
         protection_data: None,
         source: KeySource::Inline,

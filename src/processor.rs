@@ -437,18 +437,23 @@ impl KeyProcessor for DefaultHlsKeyProcessor {
             let method = hls_attribute(key_line, "METHOD")?;
             let uri = hls_attribute(key_line, "URI")?;
             let iv = hls_attribute(key_line, "IV")?;
+            let key_format = hls_attribute(key_line, "KEYFORMAT")?;
+            let key_format_versions = hls_attribute(key_line, "KEYFORMATVERSIONS")?;
             let original_method = method.as_deref().unwrap_or_default().to_string();
             config.push_diagnostic(
                 LogLevel::Debug,
                 format!(
                     "METHOD:{},URI:{},IV:{}",
                     method.as_deref().unwrap_or_default(),
-                    uri.as_deref().unwrap_or_default(),
+                    key_location_label(uri.as_deref()),
                     iv.as_deref().unwrap_or_default()
                 ),
             );
             let mut info = EncryptionInfo {
                 method: EncryptionMethod::parse(method.as_deref()),
+                kid: uri.as_deref().and_then(skd_kid_hint),
+                key_format,
+                key_format_versions,
                 iv: match iv {
                     Some(value) => Some(hex_to_bytes(strip_hex_prefix(&value))?),
                     None => None,
@@ -465,6 +470,9 @@ impl KeyProcessor for DefaultHlsKeyProcessor {
             {
                 info.key = Some(custom_key.clone());
                 info.source = KeySource::Custom;
+            } else if uri.as_deref().is_some_and(is_skd_uri) {
+                // A delivery identifier is metadata, never an HTTP endpoint.
+                info.source = KeySource::Uri;
             } else if let Some(uri) = uri {
                 match self.load_key(&uri, manifest_url, config).await {
                     Ok(key) => {
@@ -600,37 +608,50 @@ impl DefaultHlsKeyProcessor {
     }
 
     async fn load_http_key_once(&self, key_url: &str, config: &ParserConfig) -> Result<Vec<u8>> {
-        config.push_diagnostic(LogLevel::Debug, format!("Fetch: {key_url}"));
-        config.push_diagnostic(
-            LogLevel::Debug,
-            format_source_http_request_headers(&config.headers),
-        );
+        config.push_diagnostic(LogLevel::Debug, "Fetching HLS key");
         let mut request = HttpRequest::new(key_url);
         request.headers = config.headers.clone();
         let response = self.http.send(request).await?;
-        for debug_log in &response.debug_logs {
-            config.push_diagnostic(LogLevel::Debug, debug_log.clone());
-        }
-        config.push_diagnostic(LogLevel::Debug, bytes_to_spaced_hex(&response.body));
         Ok(response.body)
     }
 }
 
-fn format_source_http_request_headers(headers: &BTreeMap<String, String>) -> String {
-    let mut lines = vec![
-        "Accept-Encoding: gzip, deflate".to_string(),
-        "Cache-Control: no-cache".to_string(),
-    ];
-    lines.extend(headers.iter().map(|(key, value)| format!("{key}: {value}")));
-    lines.join("\n")
+fn key_location_label(uri: Option<&str>) -> &str {
+    match uri {
+        None => "",
+        // Bare relative file names are useful when diagnosing key rotation.
+        Some(name)
+            if name.contains('.')
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')) =>
+        {
+            name
+        }
+        Some(_) => "<redacted>",
+    }
 }
 
-fn bytes_to_spaced_hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+fn is_skd_uri(uri: &str) -> bool {
+    uri.get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("skd://"))
+}
+
+/// Extracts only the conventional linear identifier, without resolving key material.
+fn skd_kid_hint(uri: &str) -> Option<Vec<u8>> {
+    if uri.contains('#') {
+        return None;
+    }
+    let path = uri.split_once('?').map_or(uri, |(path, _)| path);
+    let prefix = "skd://linear/";
+    if !path.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let kid = &path[prefix.len()..];
+    if kid.len() != 32 || !kid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    hex_to_bytes(kid).ok()
 }
 
 fn encryption_method_compat_name(method: EncryptionMethod) -> &'static str {

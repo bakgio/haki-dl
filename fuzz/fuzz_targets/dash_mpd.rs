@@ -1,0 +1,69 @@
+#![no_main]
+
+use haki_dl::{DashParser, ParserConfig};
+use libfuzzer_sys::fuzz_target;
+
+const MAX_INPUT: usize = 64 * 1024;
+
+fuzz_target!(|data: &[u8]| {
+    if data.len() > MAX_INPUT {
+        return;
+    }
+
+    let raw = String::from_utf8_lossy(data);
+    let parser = DashParser::new();
+    let config = ParserConfig::default();
+    let _ = parser.parse(&raw, "https://example.invalid/fuzz/stream.mpd", &config);
+    let synthetic = synthetic_mpd(data);
+    let _ = parser.parse(
+        &synthetic,
+        "https://example.invalid/fuzz/stream.mpd",
+        &config,
+    );
+});
+
+fn synthetic_mpd(data: &[u8]) -> String {
+    let id = ascii_token(data, 0, 24);
+    let bandwidth = number(data, 1, 1, 9_999_999);
+    let width = number(data, 2, 1, 7680);
+    let height = number(data, 3, 1, 4320);
+    let timescale = number(data, 4, 1, 100_000);
+    let duration = number(data, 5, 1, 10_000);
+    let repeat = i32::from(data.get(6).copied().unwrap_or_default() % 6) - 2;
+    format!(
+        r#"<MPD type="static" mediaPresentationDuration="PT{duration}S">
+  <BaseURL>https://cdn.example.invalid/{id}/</BaseURL>
+  <Period id="p0">
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.640028" frameRate="30000/1001">
+      <Representation id="{id}" bandwidth="{bandwidth}" width="{width}" height="{height}">
+        <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" cenc:default_KID="00112233-4455-6677-8899-aabbccddeeff" xmlns:cenc="urn:mpeg:cenc:2013"/>
+        <SegmentTemplate timescale="{timescale}" initialization="init-$RepresentationID$.mp4" media="seg-$Time$.m4s">
+          <SegmentTimeline><S t="0" d="{duration}" r="{repeat}"/></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#
+    )
+}
+
+fn number(data: &[u8], index: usize, min: u32, max: u32) -> u32 {
+    let value = u32::from(data.get(index).copied().unwrap_or_default());
+    min + value % max.saturating_sub(min).saturating_add(1)
+}
+
+fn ascii_token(data: &[u8], start: usize, max_len: usize) -> String {
+    let mut token = String::new();
+    for byte in data.iter().skip(start).take(max_len) {
+        let ch = match byte {
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => char::from(*byte),
+            _ => '_',
+        };
+        token.push(ch);
+    }
+    if token.is_empty() {
+        "fuzz".to_string()
+    } else {
+        token
+    }
+}

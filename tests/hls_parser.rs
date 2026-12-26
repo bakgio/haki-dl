@@ -1,6 +1,125 @@
 use std::error::Error;
 
-use haki_dl::{EncryptionMethod, HlsParser, MediaType, ParserConfig, streams_metadata_json};
+use haki_dl::{
+    DefaultHlsKeyProcessor, EncryptionMethod, HlsParser, KeyProcessor, KeySource, LogLevel,
+    MediaType, ParserConfig, streams_metadata_json,
+};
+
+#[tokio::test]
+async fn delivery_identifiers_are_never_requested_or_logged() -> Result<(), Box<dyn Error>> {
+    let processor = DefaultHlsKeyProcessor::default();
+    let config = ParserConfig {
+        key_retry_count: 0,
+        ..ParserConfig::default()
+    };
+    let id = "000102030405060708090A0B0C0D0E0F";
+    for (uri, hint) in [
+        (
+            format!("SkD://LINEAR/{id}?token=hidden,IV=0xdead&KEYFORMAT=fake"),
+            Some((0..16).collect::<Vec<_>>()),
+        ),
+        (format!("skd://media.example/{id}"), None),
+        (format!("skd://linear/{id}/"), None),
+        (format!("skd://linear/{id}#fragment"), None),
+        (format!("skd://linear/{id}0"), None),
+        ("skd://linear/000102030405060708090a0b0c0d0e0g".into(), None),
+        (format!("skd://opaque/?kid={id}"), None),
+    ] {
+        let line =
+            format!(r#"#EXT-X-KEY:METHOD=SAMPLE-AES,URI="{uri}",IV=0x0102,KEYFORMAT="example""#);
+        let info = processor
+            .process(&line, "https://example.invalid/master.m3u8", "", &config)
+            .await?;
+        assert_eq!(info.source, KeySource::Uri);
+        assert_eq!(info.method, EncryptionMethod::SampleAes);
+        assert_eq!(info.iv.as_deref(), Some([1, 2].as_slice()));
+        assert_eq!(info.key_format.as_deref(), Some("example"));
+        assert_eq!(info.kid, hint);
+        assert!(info.key.is_none());
+        assert!(
+            config
+                .drain_diagnostics()
+                .iter()
+                .all(|d| d.level != LogLevel::Error
+                    && !d.message.contains("Fetch")
+                    && !d.message.contains(&uri)
+                    && !d.message.contains("hidden"))
+        );
+    }
+    let custom = ParserConfig {
+        custom_method: Some(EncryptionMethod::SampleAesCtr),
+        custom_key: Some(vec![7; 16]),
+        custom_iv: Some(vec![9; 16]),
+        ..config
+    };
+    let info = processor
+        .process(
+            r#"#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://opaque/media""#,
+            "",
+            "",
+            &custom,
+        )
+        .await?;
+    assert_eq!(info.source, KeySource::Custom);
+    assert_eq!(info.method, EncryptionMethod::SampleAesCtr);
+    assert_eq!(info.key, Some(vec![7; 16]));
+    assert_eq!(info.iv, Some(vec![9; 16]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn key_format_metadata_survives_skd_and_local_file_playlist_paths()
+-> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let key_path = directory.path().join("content.key");
+    std::fs::write(&key_path, [7_u8; 16])?;
+    let text = format!(
+        "#EXTM3U\n\
+         #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"SkD://LiNeAr/000102030405060708090A0B0C0D0E0F\",IV=0x000102030405060708090a0b0c0d0e0f,KEYFORMAT=\"com.apple.streamingkeydelivery\",KEYFORMATVERSIONS=\"1\"\n\
+         #EXT-X-MAP:URI=\"init.mp4\"\n\
+         #EXTINF:2,\nseg0.m4s\n\
+         #EXT-X-KEY:METHOD=AES-128,URI=\"{}\",IV=0x0102030405060708090a0b0c0d0e0f10,KEYFORMAT=\"identity\",KEYFORMATVERSIONS=\"1/2\"\n\
+         #EXTINF:2,\nseg1.m4s\n\
+         #EXT-X-ENDLIST\n",
+        key_path.display()
+    );
+    let parsed = HlsParser::new()
+        .parse(
+            &text,
+            "file:///unused/playlist.m3u8",
+            &ParserConfig::default(),
+        )
+        .await?;
+    let playlist = parsed.streams[0]
+        .playlist
+        .as_ref()
+        .ok_or("missing playlist")?;
+    let init = &playlist
+        .media_init
+        .as_ref()
+        .ok_or("missing init")?
+        .encryption;
+    let first = &playlist.media_parts[0].media_segments[0].encryption;
+    let second = &playlist.media_parts[0].media_segments[1].encryption;
+    for info in [init, first] {
+        assert_eq!(info.method, EncryptionMethod::SampleAes);
+        assert_eq!(info.iv, Some((0..16).collect()));
+        assert_eq!(info.kid, Some((0..16).collect()));
+        assert_eq!(
+            info.key_format.as_deref(),
+            Some("com.apple.streamingkeydelivery")
+        );
+        assert_eq!(info.key_format_versions.as_deref(), Some("1"));
+        assert_eq!(info.key, None);
+    }
+    assert_eq!(second.method, EncryptionMethod::Aes128);
+    assert_eq!(second.iv, Some((1..=16).collect()));
+    assert_eq!(second.kid, None);
+    assert_eq!(second.key_format.as_deref(), Some("identity"));
+    assert_eq!(second.key_format_versions.as_deref(), Some("1/2"));
+    assert_eq!(second.key, Some(vec![7; 16]));
+    Ok(())
+}
 
 #[tokio::test]
 async fn media_playlist_parses_keys_maps_ranges_discontinuity_and_live()

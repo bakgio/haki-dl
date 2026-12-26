@@ -1,4 +1,17 @@
-//! CLI option parsing.
+//! Command-line usage and option parsing.
+//!
+//! Run `haki-dl [OPTIONS] <INPUT>` with a manifest URL, local path, or direct
+//! media URL. Use `--help` to list options for the installed build and
+//! `--morehelp` to see the syntax for a specific option.
+//!
+//! ```sh
+//! haki-dl --help
+//! haki-dl --morehelp select-video
+//! ```
+//!
+//! [`CLI_SCHEMA`] maps flags and aliases to their defaults and Rust API fields.
+//! Use [`parse_args`] to parse a request or [`run_cli`] to run the command.
+//! Both functions expect arguments after the executable name.
 
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;

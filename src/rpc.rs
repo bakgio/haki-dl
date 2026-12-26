@@ -39,6 +39,7 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tower_service::Service;
 
@@ -250,7 +251,16 @@ fn load_tls_config(config: &RpcTlsConfig) -> Result<ServerConfig> {
             config.private_key.display()
         ))
     })?;
-    ServerConfig::builder()
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()));
+    ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            Error::config(format!(
+                "rpc TLS protocol configuration is invalid: {error}"
+            ))
+        })?
         .with_no_client_auth()
         .with_single_cert(certificates, private_key)
         .map_err(|error| Error::config(format!("rpc TLS configuration is invalid: {error}")))

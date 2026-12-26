@@ -1,0 +1,35 @@
+#![no_main]
+
+use haki_dl::{
+    SubtitleFormat, check_stpp_init, check_wvtt_init, extract_stpp_from_segments,
+    extract_ttml_documents, extract_wvtt_from_segments, format_subtitle, parse_webvtt,
+    parse_webvtt_bytes,
+};
+use libfuzzer_sys::fuzz_target;
+
+const MAX_INPUT: usize = 64 * 1024;
+
+fuzz_target!(|data: &[u8]| {
+    if data.len() > MAX_INPUT {
+        return;
+    }
+
+    let text = String::from_utf8_lossy(data);
+    let base_timestamp_ms = i64::from(data.first().copied().unwrap_or_default()) * 1000;
+    let _ = parse_webvtt(&text, base_timestamp_ms);
+    if let Ok(mut subtitle) = parse_webvtt_bytes(data, base_timestamp_ms) {
+        let _ = format_subtitle(&subtitle, SubtitleFormat::Vtt);
+        let _ = format_subtitle(&subtitle, SubtitleFormat::Srt);
+        subtitle.left_shift_ms(base_timestamp_ms / 2);
+    }
+
+    let documents = vec![text.into_owned()];
+    let _ = extract_ttml_documents(&documents, base_timestamp_ms);
+
+    let timescale = u32::from(data.get(1).copied().unwrap_or(1)).max(1);
+    let segments = vec![data.to_vec()];
+    let _ = check_wvtt_init(data);
+    let _ = check_stpp_init(data);
+    let _ = extract_wvtt_from_segments(&segments, timescale);
+    let _ = extract_stpp_from_segments(&segments, i64::from(timescale), base_timestamp_ms);
+});

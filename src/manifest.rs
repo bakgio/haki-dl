@@ -163,6 +163,10 @@ pub struct EncryptionInfo {
     pub iv: Option<Vec<u8>>,
     /// Key identifier bytes when known.
     pub kid: Option<Vec<u8>>,
+    /// Raw HLS KEYFORMAT attribute, when present.
+    pub key_format: Option<String>,
+    /// Raw HLS KEYFORMATVERSIONS attribute, when present.
+    pub key_format_versions: Option<String>,
     /// Protection scheme such as cenc/cbcs when known.
     pub scheme: Option<String>,
     /// Raw protection data needed by downstream decryptors.

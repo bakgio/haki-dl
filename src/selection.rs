@@ -9,7 +9,9 @@ use time::OffsetDateTime;
 
 use crate::config::{CustomRange, StreamFilter};
 use crate::error::{Error, Result};
-use crate::manifest::{MediaSegment, MediaType, Stream, compare_streams_compatible};
+use crate::manifest::{
+    ExtractorType, MediaSegment, MediaType, Stream, audio_channel_order, compare_streams_compatible,
+};
 
 /// Applies compatibility ordering to a stream list.
 pub fn order_streams(streams: &mut [Stream]) {
@@ -18,6 +20,15 @@ pub fn order_streams(streams: &mut [Stream]) {
 
 /// Selects the default automatic stream set: best basic stream, best audio per language, and all subtitles.
 pub fn auto_select_streams(streams: &[Stream]) -> Vec<Stream> {
+    auto_select_for_extractor(streams, None)
+}
+
+/// Selects streams with protocol-specific audio grouping when the extractor is known.
+/// For HLS, the selected variant's audio group breaks ties between equal bitrates.
+pub fn auto_select_for_extractor(
+    streams: &[Stream],
+    extractor: Option<ExtractorType>,
+) -> Vec<Stream> {
     if streams.len() <= 1 {
         return streams.to_vec();
     }
@@ -38,7 +49,17 @@ pub fn auto_select_streams(streams: &[Stream]) -> Vec<Stream> {
         .filter(|stream| stream.media_type == Some(MediaType::Audio))
         .cloned()
         .collect::<Vec<_>>();
-    order_streams(&mut audios);
+    let linked_group = basic_streams
+        .first()
+        .filter(|_| extractor == Some(ExtractorType::Hls))
+        .and_then(|video| video.audio_id.as_deref());
+    audios.sort_by_key(|audio| {
+        std::cmp::Reverse((
+            audio.bandwidth,
+            linked_group.is_some() && audio.group_id.as_deref() == linked_group,
+            audio_channel_order(audio),
+        ))
+    });
     for stream in audios {
         let language = stream.language.clone().unwrap_or_default();
         if audio_languages.insert(language) {

@@ -6,6 +6,7 @@ use aes::Aes128;
 use chacha20::ChaCha20;
 use cipher::block_padding::Pkcs7;
 use cipher::{BlockDecryptMut, KeyInit, KeyIvInit, StreamCipher};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::config::{CustomKey, DecryptionEngine};
 use crate::error::{Error, Result};
@@ -204,7 +205,17 @@ pub fn custom_keys_to_pairs(keys: &[CustomKey]) -> Vec<String> {
         .collect()
 }
 
-/// Searches a key text file for a line that starts with the requested KID.
+fn matches_key_entry(entry: &str, kid: &str) -> bool {
+    entry.split_once(':').is_some_and(|(id, key)| {
+        !kid.is_empty()
+            && id.eq_ignore_ascii_case(kid)
+            && key.len() == 32
+            && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+/// Searches a key text file for a whole, case-insensitive KID and a 16-byte hex key.
+/// Unreadable files and malformed entries are treated as missing keys.
 pub async fn search_key_text_file(
     path: Option<&Path>,
     kid: Option<&str>,
@@ -221,15 +232,36 @@ pub async fn search_key_text_file(
     if !metadata.is_file() {
         return Ok(None);
     }
-    let Ok(bytes) = tokio::fs::read(path).await else {
+    let Ok(file) = tokio::fs::File::open(path).await else {
         return Ok(None);
     };
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with(kid))
-        .map(str::to_string))
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    // Bound a malformed line independently of the size of the key list.
+    const LINE_LIMIT: u64 = 4096;
+    let mut discarding = false;
+    loop {
+        line.clear();
+        let Ok(count) = (&mut reader)
+            .take(LINE_LIMIT)
+            .read_until(b'\n', &mut line)
+            .await
+        else {
+            return Ok(None);
+        };
+        if count == 0 {
+            return Ok(None);
+        }
+        if discarding || (count as u64 == LINE_LIMIT && !line.ends_with(b"\n")) {
+            discarding = !line.ends_with(b"\n");
+            continue;
+        }
+        if let Ok(entry) = std::str::from_utf8(&line)
+            && matches_key_entry(entry.trim(), kid)
+        {
+            return Ok(Some(entry.trim().to_owned()));
+        }
+    }
 }
 
 /// Reads MP4 protection metadata from initialization bytes.
@@ -254,10 +286,7 @@ pub fn select_key_pair(
         None
     };
     let kid = kid.unwrap_or_default();
-    let mut key_pair = keys
-        .iter()
-        .find(|key| !kid.is_empty() && key.starts_with(kid))
-        .cloned();
+    let mut key_pair = keys.iter().find(|key| matches_key_entry(key, kid)).cloned();
     if kid == ZERO_KID {
         key_pair = keys.first().cloned();
         track_id = Some("1".to_string());
