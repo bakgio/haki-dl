@@ -1,5 +1,11 @@
 //! Session state models.
 
+mod key_resolution;
+
+use key_resolution::{
+    preferred_decrypt_kid, select_supplied_decrypt_key, stream_encryption_segments,
+};
+
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::OsString;
@@ -28,8 +34,7 @@ use crate::config::{
 use crate::dash::DashParser;
 use crate::datetime::{current_local_iso_timestamp, parse_manifest_timestamp_millis};
 use crate::decrypt::{
-    SelectedKey, custom_keys_to_pairs, decrypt_hls_segment_file, read_mp4_protection_info,
-    redact_secrets, search_key_text_file, select_key_pair,
+    SelectedKey, decrypt_hls_segment_file, read_mp4_protection_info, redact_secrets,
 };
 use crate::download::{
     DownloadEventEmitter, DownloadHooks, DownloadScheduler, SegmentCompletedHook,
@@ -5609,73 +5614,6 @@ async fn run_external_decrypt_in_place(
     Ok(())
 }
 
-fn preferred_decrypt_kid(
-    stream: &Stream,
-    segment: Option<&MediaSegment>,
-    init_info: &crate::decrypt::Mp4ProtectionInfo,
-    file_info: &crate::decrypt::Mp4ProtectionInfo,
-) -> Option<String> {
-    let metadata_kid = init_info.kid.as_ref().or(file_info.kid.as_ref());
-    let encryption = segment
-        .map(|segment| &segment.encryption)
-        .filter(|info| info.kid.is_some() || info.source == crate::manifest::KeySource::Uri)
-        .or_else(|| {
-            stream_encryption_segments(stream)
-                .into_iter()
-                .map(|segment| &segment.encryption)
-                .find(|info| info.kid.is_some())
-        });
-    // Preserve explicit track metadata. An HLS delivery hint cannot override an MP4 KID.
-    if let Some(info) = encryption
-        && let Some(kid) = &info.kid
-        && (metadata_kid.is_none()
-            || !matches!(
-                info.source,
-                crate::manifest::KeySource::Uri | crate::manifest::KeySource::Custom
-            ))
-    {
-        return Some(bytes_to_hex(kid));
-    }
-    metadata_kid.cloned()
-}
-
-async fn select_supplied_decrypt_key(
-    options: &DownloadOptions,
-    kid: Option<&str>,
-    is_multi_drm: bool,
-    stream_id: Option<String>,
-    events: &mut Vec<ProgressEvent>,
-) -> Result<Option<(Vec<String>, SelectedKey)>> {
-    let mut keys = custom_keys_to_pairs(&options.keys);
-    if let Some(selected) = select_key_pair(&keys, kid, is_multi_drm) {
-        return Ok(Some((keys, selected)));
-    }
-    if options.key_text_file.is_some() && kid.is_some_and(|id| !id.is_empty()) {
-        events.push(ProgressEvent::DecryptProgress {
-            stream_id: stream_id.clone(),
-            message: "Trying to search for KEY from text file...".to_string(),
-        });
-    }
-    if let Some(found) = search_key_text_file(options.key_text_file.as_deref(), kid).await? {
-        events.push(ProgressEvent::DecryptProgress {
-            stream_id,
-            message: "OK matching key found".to_string(),
-        });
-        keys.push(found);
-    }
-    let Some(selected) = select_key_pair(&keys, kid, is_multi_drm) else {
-        let detail = match kid.filter(|value| !value.is_empty()) {
-            Some(kid) => format!("no supplied --key or key-file entry matches KID {kid}"),
-            None => "no KID in manifest or MP4 tenc/sinf and no bare --key".to_string(),
-        };
-        events.push(ProgressEvent::Warning {
-            message: format!("external decrypt key unresolved: {detail}"),
-        });
-        return Ok(None);
-    };
-    Ok(Some((keys, selected)))
-}
-
 async fn collect_child_stderr(
     handle: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
 ) -> Result<Vec<u8>> {
@@ -5911,22 +5849,6 @@ fn stream_media_segments(stream: &Stream) -> Vec<MediaSegment> {
         .unwrap_or_default()
 }
 
-fn stream_encryption_segments(stream: &Stream) -> Vec<&MediaSegment> {
-    let mut segments = Vec::new();
-    if let Some(playlist) = &stream.playlist {
-        if let Some(init) = &playlist.media_init {
-            segments.push(init);
-        }
-        segments.extend(
-            playlist
-                .media_parts
-                .iter()
-                .flat_map(|part| part.media_segments.iter()),
-        );
-    }
-    segments
-}
-
 fn external_decrypt_command(
     engine: DecryptionEngine,
     keys: &[String],
@@ -6152,129 +6074,4 @@ fn media_type_name(media_type: crate::manifest::MediaType) -> &'static str {
 
 fn i32_from_usize(value: usize) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
-}
-
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
-}
-
-#[cfg(test)]
-mod key_resolution_tests {
-    use super::*;
-    use crate::config::CustomKey;
-    use crate::decrypt::Mp4ProtectionInfo;
-    use crate::manifest::{EncryptionInfo, KeySource, Playlist};
-
-    const KID: &str = "000102030405060708090a0b0c0d0e0f";
-    const OTHER: &str = "101112131415161718191a1b1c1d1e1f";
-    const KEY: &str = "11111111111111111111111111111111";
-    const FILE_KEY: &str = "22222222222222222222222222222222";
-
-    #[test]
-    fn delivery_hint_is_secondary_to_mp4_and_does_not_bleed_into_opaque_segments() {
-        let mut segment = MediaSegment {
-            encryption: EncryptionInfo {
-                source: KeySource::Uri,
-                kid: Some((0..16).collect()),
-                ..EncryptionInfo::default()
-            },
-            ..MediaSegment::default()
-        };
-        let stream = Stream {
-            playlist: Some(Playlist {
-                media_init: Some(segment.clone()),
-                ..Playlist::default()
-            }),
-            ..Stream::default()
-        };
-        let empty = Mp4ProtectionInfo::default();
-        let mp4 = |kid: &str| Mp4ProtectionInfo {
-            kid: Some(kid.to_string()),
-            ..Mp4ProtectionInfo::default()
-        };
-        assert_eq!(
-            preferred_decrypt_kid(&stream, None, &empty, &empty).as_deref(),
-            Some(KID)
-        );
-        for id in [KID, OTHER] {
-            assert_eq!(
-                preferred_decrypt_kid(&stream, Some(&segment), &mp4(id), &empty).as_deref(),
-                Some(id)
-            );
-            assert_eq!(
-                preferred_decrypt_kid(&stream, None, &empty, &mp4(id)).as_deref(),
-                Some(id)
-            );
-        }
-        segment.encryption.source = KeySource::Inline;
-        assert_eq!(
-            preferred_decrypt_kid(&stream, Some(&segment), &mp4(OTHER), &empty).as_deref(),
-            Some(KID)
-        );
-        segment.encryption.source = KeySource::Uri;
-        segment.encryption.kid = None;
-        assert!(preferred_decrypt_kid(&stream, Some(&segment), &empty, &empty).is_none());
-        assert_eq!(
-            preferred_decrypt_kid(&stream, Some(&segment), &mp4(OTHER), &empty).as_deref(),
-            Some(OTHER)
-        );
-    }
-
-    #[tokio::test]
-    async fn explicit_keys_take_precedence_and_progress_omits_material() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("keys.txt");
-        std::fs::write(&path, format!("{}:{FILE_KEY}", KID.to_ascii_uppercase()))?;
-        let mut options = DownloadOptions {
-            keys: [KID, OTHER]
-                .iter()
-                .map(|id| CustomKey::Kid {
-                    kid_hex: id.to_ascii_uppercase(),
-                    key_hex: KEY.to_string(),
-                })
-                .collect(),
-            key_text_file: Some(path),
-            ..DownloadOptions::default()
-        };
-        let mut events = Vec::new();
-        let (keys, selected) =
-            select_supplied_decrypt_key(&options, Some(KID), false, None, &mut events)
-                .await?
-                .ok_or_else(|| Error::decrypt("expected CLI match"))?;
-        assert_eq!(
-            selected.key_pair,
-            format!("{}:{KEY}", KID.to_ascii_uppercase())
-        );
-        assert_eq!(keys, custom_keys_to_pairs(&options.keys));
-        assert!(events.is_empty());
-        options.keys.clear();
-        let (_, selected) =
-            select_supplied_decrypt_key(&options, Some(KID), false, None, &mut events)
-                .await?
-                .ok_or_else(|| Error::decrypt("expected file match"))?;
-        assert!(selected.key_pair.ends_with(FILE_KEY));
-        assert!(events.iter().all(|event| matches!(event,
-            ProgressEvent::DecryptProgress { message, .. } if !message.contains(FILE_KEY))));
-        assert!(
-            matches!(events.last(), Some(ProgressEvent::DecryptProgress { message, .. }) if message.starts_with("OK "))
-        );
-        for (kid, detail) in [(Some(OTHER), OTHER), (None, "no KID")] {
-            events.clear();
-            assert!(
-                select_supplied_decrypt_key(&options, kid, false, None, &mut events)
-                    .await?
-                    .is_none()
-            );
-            assert!(
-                matches!(events.last(), Some(ProgressEvent::Warning { message }) if message.contains(detail))
-            );
-        }
-        Ok(())
-    }
 }

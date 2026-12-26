@@ -4,18 +4,8 @@
 //! URL. [`DownloadClient::prepare`] creates a session without starting a download.
 //! Call [`DownloadSession::start`] on a Tokio runtime to run it.
 //!
-//! ```no_run
-//! use haki_dl::{DownloadClient, DownloadRequest, StreamSelector};
-//!
-//! #[tokio::main]
-//! async fn main() -> haki_dl::Result<()> {
-//!     let request = DownloadRequest::new("playlist.m3u8")
-//!         .with_stream_selector(StreamSelector::Auto);
-//!     let session = DownloadClient::new().prepare(request)?;
-//!     session.start().await?;
-//!     Ok(())
-//! }
-//! ```
+//! For automatic stream selection, pass [`StreamSelector::Auto`] to
+//! [`DownloadRequest::with_stream_selector`] before preparing the session.
 //!
 //! Sessions look for FFmpeg on `PATH`. To set its location explicitly, use
 //! [`DownloadOptions::ffmpeg_binary_path`]. Attach a [`ProgressCallback`] to

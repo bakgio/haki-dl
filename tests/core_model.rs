@@ -1,6 +1,17 @@
 use haki_dl::{EncryptionInfo, EncryptionMethod, KeySource, MediaPart, MediaSegment, Playlist};
 
 #[test]
+fn preparing_a_local_playlist_defers_io_until_start() -> haki_dl::Result<()> {
+    use haki_dl::{DownloadClient, DownloadRequest, SessionState, StreamSelector};
+
+    let request = DownloadRequest::new("playlist.m3u8").with_stream_selector(StreamSelector::Auto);
+    let session = DownloadClient::new().prepare(request)?;
+    assert_eq!(session.state(), SessionState::Planned);
+    assert_eq!(session.request().stream_selector, StreamSelector::Auto);
+    Ok(())
+}
+
+#[test]
 fn playlist_derives_duration_counts_ranges_and_encryption_state() {
     let encrypted = EncryptionInfo {
         method: EncryptionMethod::Aes128,
