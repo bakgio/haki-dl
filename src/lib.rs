@@ -11,6 +11,22 @@
 //! [`DownloadOptions::ffmpeg_binary_path`]. Attach a [`ProgressCallback`] to
 //! receive events during the download, or use a [`CancellationToken`] to stop it.
 //! See [`cli`] for command-line usage and the mapping from flags to Rust options.
+//!
+//! # Updating existing integrations
+//!
+//! [`DownloadOptions`] now exposes transport, recording and section controls.
+//! [`StreamFilter`] can select individual DASH periods. [`Playlist`] retains
+//! section boundaries, [`Stream`] records all recognized roles, and
+//! [`EncryptionInfo`] preserves optional HLS key-format attributes.
+//! Code that lists every field in a struct literal must supply these fields
+//! or end the literal with `..Default::default()`. When matching a struct,
+//! use `..` to ignore fields you do not consume.
+//!
+//! Start with [`DownloadRequest::new`] and adjust its public options or supply
+//! [`DownloadOptions::default`] with the settings you need. Construct filters
+//! with [`StreamFilter::best`] or [`StreamFilter::all`] before setting criteria.
+//! For manifest data, use [`Stream::new`], [`Playlist::new`] and
+//! [`EncryptionInfo::new`]. Existing serialized manifests can omit the new fields.
 
 #![deny(unsafe_code)]
 #![deny(clippy::expect_used)]
@@ -34,6 +50,7 @@ pub mod decrypt;
 pub mod download;
 pub mod error;
 pub mod event;
+mod fragment;
 pub mod hardening;
 pub mod hls;
 pub mod http;

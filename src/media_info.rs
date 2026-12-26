@@ -65,7 +65,7 @@ fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
     let dovi_re =
         regex::Regex::new(r"DOVI configuration record.*profile: (\d).*compatibility id: (\d)")
             .map_err(|error| Error::compatibility(error.to_string()))?;
-    let start_re = regex::Regex::new(r"Duration.*?start: (\d+\.?\d{0,3})")
+    let start_re = regex::Regex::new(r"Duration.*?start: (-?\d+(?:\.\d+)?)")
         .map_err(|error| Error::compatibility(error.to_string()))?;
     let start_time_millis = start_re
         .captures(output)
@@ -136,17 +136,7 @@ fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
     Ok(infos)
 }
 
-fn parse_seconds_to_millis(value: &str) -> Option<i64> {
-    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    let whole_ms = whole.trim().parse::<i64>().ok()?.checked_mul(1000)?;
-    let mut frac = 0_i64;
-    let mut scale = 100_i64;
-    for ch in fraction.chars().take(3) {
-        if !ch.is_ascii_digit() {
-            break;
-        }
-        frac += i64::from(ch as u8 - b'0') * scale;
-        scale /= 10;
-    }
-    whole_ms.checked_add(frac)
+pub(crate) fn parse_seconds_to_millis(value: &str) -> Option<i64> {
+    let ms = value.trim().parse::<f64>().ok()? * 1000.0;
+    (ms.is_finite() && ms >= i64::MIN as f64 && ms < i64::MAX as f64).then(|| ms.round() as i64)
 }

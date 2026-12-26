@@ -215,6 +215,24 @@ pub struct StreamFilter {
     pub role: Option<RoleType>,
 }
 
+impl StreamFilter {
+    /// Keep the highest-bandwidth match for each base language.
+    pub fn best() -> Self {
+        Self {
+            for_choice: "best".into(),
+            ..Self::default()
+        }
+    }
+
+    /// Keep every match, preserving the original order.
+    pub fn all() -> Self {
+        Self {
+            for_choice: "all".into(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Options for final mux-after-done behavior.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MuxAfterDoneOptions {

@@ -150,6 +150,25 @@ impl WebVttSubtitle {
         segment_start_ms: i64,
         segment_duration_ms: i64,
     ) -> Result<()> {
+        self.align_hls_with_decode_time(
+            text,
+            media_start_ms,
+            None,
+            source_start_ms,
+            segment_start_ms,
+            segment_duration_ms,
+        )
+    }
+
+    pub(crate) fn align_hls_with_decode_time(
+        &mut self,
+        text: &str,
+        media_start_ms: Option<i64>,
+        decode_ms: Option<i64>,
+        source_start_ms: i64,
+        segment_start_ms: i64,
+        segment_duration_ms: i64,
+    ) -> Result<()> {
         let origin = media_start_ms.unwrap_or(source_start_ms) as f64;
         let mut timestamp = 0.0;
         let mut delta = -origin;
@@ -173,7 +192,17 @@ impl WebVttSubtitle {
             timestamp += ((origin + segment_start_ms as f64 - timestamp - first + local) / WRAP_MS)
                 .round()
                 * WRAP_MS;
-            delta += timestamp - local;
+            // A reordered video track can present its first frame after the
+            // fragment's decode boundary. Use that boundary only when WebVTT
+            // explicitly maps local zero to it, including clock rollover.
+            let mapped = timestamp - local;
+            if let Some(base) = decode_ms
+                && (mapped - base as f64).abs() <= 0.5
+            {
+                delta = 0.0;
+            } else {
+                delta += mapped;
+            }
         }
         let mut offset = delta.round() as i64;
         if media_start_ms.is_none() {

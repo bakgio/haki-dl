@@ -176,6 +176,14 @@ pub struct EncryptionInfo {
 }
 
 impl EncryptionInfo {
+    /// Start with a method and no key material or delivery metadata.
+    pub fn new(method: EncryptionMethod) -> Self {
+        Self {
+            method,
+            ..Self::default()
+        }
+    }
+
     /// Returns true when the segment uses encryption.
     pub fn is_encrypted(&self) -> bool {
         self.method != EncryptionMethod::None
@@ -360,6 +368,14 @@ impl Default for Playlist {
 }
 
 impl Playlist {
+    /// Start an empty on-demand playlist for a source URL.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ..Self::default()
+        }
+    }
+
     /// Find a segment's section even after range filtering.
     pub fn section(&self, index: i64) -> Option<&MediaSection> {
         self.sections.range(..=index).next_back().map(|(_, s)| s)
@@ -508,6 +524,17 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Create a stream with a stable identifier and an unmodified source URL.
+    pub fn new(id: impl Into<String>, url: impl Into<String>) -> Self {
+        let url = url.into();
+        Self {
+            id: id.into(),
+            original_url: url.clone(),
+            url,
+            ..Self::default()
+        }
+    }
+
     /// Number of media segments in the playlist.
     pub fn segments_count(&self) -> usize {
         self.playlist.as_ref().map_or(0, Playlist::segments_count)

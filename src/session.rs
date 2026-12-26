@@ -2050,6 +2050,7 @@ fn live_display_segment_counts(stream: &Stream, state: &LiveStreamState) -> (u64
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct HlsClock {
     origin_ms: i64,
+    decode_ms: Option<i64>,
     duration_ms: i64,
 }
 
@@ -2120,11 +2121,21 @@ async fn hls_subtitle_clocks(
             } else {
                 probe_hls_pts(&paths, options).await
             };
-            if let Some(origin_ms) = probe {
+            let decode_ms = if let [init, media] = paths.as_slice() {
+                let (init, media) = (init.clone(), media.clone());
+                tokio::task::spawn_blocking(move || crate::fragment::decode_anchor(&init, &media))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if let Some(origin_ms) = probe.or(decode_ms) {
                 clocks.insert(
                     id,
                     HlsClock {
                         origin_ms,
+                        decode_ms,
                         duration_ms,
                     },
                 );
@@ -2225,24 +2236,9 @@ fn parse_ffmpeg_start_ms(output: &str) -> i64 {
         .find_map(|line| {
             let start = line.find("start: ")? + "start: ".len();
             let value = line.get(start..)?.split(',').next()?.trim();
-            parse_seconds_to_ms(value)
+            crate::media_info::parse_seconds_to_millis(value)
         })
         .unwrap_or_default()
-}
-
-fn parse_seconds_to_ms(value: &str) -> Option<i64> {
-    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    let whole_ms = whole.trim().parse::<i64>().ok()?.checked_mul(1000)?;
-    let mut frac = 0_i64;
-    let mut scale = 100_i64;
-    for ch in fraction.chars().take(3) {
-        if !ch.is_ascii_digit() {
-            break;
-        }
-        frac += i64::from(ch as u8 - b'0') * scale;
-        scale /= 10;
-    }
-    whole_ms.checked_add(frac)
 }
 
 async fn apply_media_info_decisions(
@@ -3943,7 +3939,33 @@ async fn merge_stream_files(
             message: "Binary merging...".to_string(),
         });
         let files = merge_input_files(stream, result, options);
-        combine_files(&files, &result.output_path).await?;
+        // Only normalize fragmented VOD media. Raw file tools and live streams
+        // retain their byte-for-byte concatenation semantics.
+        let fragmented = !is_live_session
+            && files.len() > 1
+            && stream.and_then(|s| s.playlist.as_ref()).is_some_and(|p| {
+                p.media_init.is_some()
+                    && (p.media_parts.len() > 1
+                        || p.sections.len() > 1
+                        || options.mp4_real_time_decryption)
+            });
+        let edits = if fragmented {
+            let paths = files.clone();
+            tokio::task::spawn_blocking(move || crate::fragment::plan(&paths))
+                .await
+                .map_err(|_| Error::mux("fragment inspection interrupted"))??
+        } else {
+            None
+        };
+        cancellation_token.check()?;
+        if let Some(edits) = edits {
+            tokio::select! {
+                _ = cancellation_token.cancelled() => return Err(Error::UserCancelled),
+                r = crate::fragment::combine(&files, &result.output_path, &edits) => r?,
+            }
+        } else {
+            combine_files(&files, &result.output_path).await?;
+        }
         return external_decrypt_if_needed(
             stream,
             &result.output_path,
@@ -4548,9 +4570,10 @@ async fn extract_aligned_webvtt(
             let text = String::from_utf8_lossy(&bytes);
             let mut parsed = crate::subtitle::parse_webvtt(&text, 0)?;
             let duration = (segment.duration * 1000.).round() as i64;
-            parsed.align_hls(
+            parsed.align_hls_with_decode_time(
                 &text,
                 clock.map(|c| c.origin_ms),
+                clock.and_then(|c| c.decode_ms),
                 source_start,
                 elapsed,
                 duration,
