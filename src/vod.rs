@@ -118,57 +118,6 @@ fn describe_parts(
     Ok(sections.into_values().collect())
 }
 
-// Separate representations (for example a leading ad with a different
-// codec) still occupy positions in the original, per-media segment range.
-pub(crate) fn index_dash_parts(streams: &mut [Stream]) {
-    for kind in [MediaType::Video, MediaType::Audio, MediaType::Subtitles] {
-        let matches = |s: &Stream| s.media_type.unwrap_or(MediaType::Video) == kind;
-        let mut counts = BTreeMap::<usize, i64>::new();
-        for p in streams
-            .iter()
-            .filter(|s| matches(s))
-            .filter_map(|s| s.playlist.as_ref())
-        {
-            for part in &p.media_parts {
-                if let Some(sec) = part.media_segments.first().and_then(|s| p.section(s.index)) {
-                    let count = counts.entry(sec.id).or_default();
-                    *count = (*count).max(part.media_segments.len() as i64);
-                }
-            }
-        }
-        if counts.len() <= 1 {
-            continue;
-        }
-        for p in streams
-            .iter_mut()
-            .filter(|s| matches(s))
-            .filter_map(|s| s.playlist.as_mut())
-        {
-            let mut missing = counts.iter().peekable();
-            let mut offset = 0i64;
-            let mut sections = BTreeMap::new();
-            for part in &mut p.media_parts {
-                let Some(first) = part.media_segments.first() else {
-                    continue;
-                };
-                let Some(sec) = p.sections.remove(&first.index) else {
-                    continue;
-                };
-                while let Some((&id, &count)) = missing.next_if(|(id, _)| **id <= sec.id) {
-                    if id != sec.id {
-                        offset = offset.saturating_add(count);
-                    }
-                }
-                sections.insert(first.index.saturating_add(offset), sec);
-                for segment in &mut part.media_segments {
-                    segment.index = segment.index.saturating_add(offset);
-                }
-            }
-            p.sections = sections;
-        }
-    }
-}
-
 fn period_ids(s: &Stream) -> BTreeSet<usize> {
     let Some(p) = &s.playlist else {
         return BTreeSet::new();

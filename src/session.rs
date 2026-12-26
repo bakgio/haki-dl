@@ -477,17 +477,8 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         && request.options.custom_range.is_some()
         && crate::vod::list_parts(&manifest.streams)?.len() > 1;
     if dash_vod {
-        if dash_range {
-            crate::vod::index_dash_parts(&mut manifest.streams);
-        }
         if dash_range || !request.options.ad_keywords.is_empty() {
-            for p in manifest
-                .streams
-                .iter_mut()
-                .filter_map(|s| s.playlist.as_mut())
-            {
-                p.capture_vod_timeline();
-            }
+            crate::dash::index_periods(&mut manifest.streams);
         }
         crate::vod::drop_parts(&mut manifest.streams, &request.options.vod_drop_parts)?;
         if dash_range && let Some(range) = &request.options.custom_range {
@@ -505,6 +496,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             .await?;
             manifest.streams.retain(|s| s.segments_count() > 0);
         }
+        manifest.streams = plan_dash_vod(manifest.streams, &request)?;
         if request.stream_selector == StreamSelector::Auto
             || (request.stream_selector == StreamSelector::Interactive
                 && request.options.auto_select
@@ -573,15 +565,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             if loaded.kind == LoadedSourceKind::Dash && !p.is_live {
                 p.refresh_interval_ms = crate::Playlist::default().refresh_interval_ms;
             }
-            if !dash_range
-                && (!dash_vod
-                    || request.options.ad_keywords.is_empty()
-                    || p.sections.values().any(|s| {
-                        s.period
-                            .as_ref()
-                            .is_some_and(|period| period.index_range.is_some())
-                    }))
-            {
+            if !dash_range {
                 p.capture_vod_timeline();
             }
         }
@@ -3667,10 +3651,11 @@ fn direct_output_path(
     if stem.is_empty() {
         stem = "download".into();
     }
-    while stem.len() + 1 + ext.len() > 200 {
-        stem.pop();
-    }
-    dir.join(format!("{stem}.{ext}"))
+    dir.join(crate::selection::bounded_name(
+        &stem,
+        &format!(".{ext}"),
+        200,
+    ))
 }
 
 fn direct_http_live_save_name(
@@ -3733,7 +3718,10 @@ async fn write_source_sidecars(
     raw_streams: &[Stream],
 ) -> Result<Vec<PathBuf>> {
     let mut files = raw_files.clone();
-    files.insert("meta.json".to_string(), streams_metadata_json(raw_streams));
+    files.insert(
+        "meta.json".to_string(),
+        crate::observability::raw_metadata_json(raw_streams),
+    );
     write_raw_files(&files, directory).await
 }
 
@@ -3805,7 +3793,7 @@ fn prepare_work_directories(options: &DownloadOptions) -> Result<WorkDirectories
         .map(|value| valid_file_name(value, "_", false))
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "haki-dl".to_string());
-    let temp_root = temp_base.join(temp_name);
+    let temp_root = temp_base.join(crate::selection::bounded_name(&temp_name, "", 200));
     Ok(WorkDirectories {
         temp_root,
         save_dir,
@@ -3845,24 +3833,11 @@ async fn parse_loaded_manifest(
                 config,
                 std::time::SystemTime::now(),
             )?;
-            if !parsed.is_dynamic && !request.options.vod_list_parts && has_track_filters(request) {
-                // IDs, labels and quality ranks belong to a representation in
-                // one period. A joined track may inherit its neighbour's label.
-                let ordinal = |s: &Stream| {
-                    s.playlist
-                        .as_ref()?
-                        .sections
-                        .values()
-                        .next()
-                        .map(|sec| sec.id)
-                };
-                let mut filtered = Vec::new();
-                for period in parsed.streams.chunk_by(|a, b| ordinal(a) == ordinal(b)) {
-                    filtered.extend(filter_candidates(period, request)?);
-                }
-                parsed.streams = filtered;
+            // Keep each VOD representation intact until source positions and
+            // exclusions have been resolved across the entire presentation.
+            if parsed.is_dynamic || request.options.vod_list_parts {
+                parsed.streams = crate::dash::plan_tracks(parsed.streams, parsed.is_dynamic);
             }
-            parsed.streams = crate::dash::plan_tracks(parsed.streams, parsed.is_dynamic);
             Ok(Manifest {
                 extractor_type: Some(ExtractorType::MpegDash),
                 source: Some(final_url.to_string()),
@@ -3893,13 +3868,65 @@ fn selected_requires_playlist_fetch(kind: LoadedSourceKind, selected: &[Stream])
         || matches!(kind, LoadedSourceKind::Dash | LoadedSourceKind::Mss)
 }
 
-fn has_track_filters(request: &DownloadRequest) -> bool {
-    let options = &request.options;
-    has_keep_filters(options)
-        || !options.drop_video.is_empty()
-        || !options.drop_audio.is_empty()
-        || !options.drop_subtitle.is_empty()
-        || matches!(request.stream_selector, StreamSelector::ExplicitIds(_))
+fn plan_dash_vod(mut streams: Vec<Stream>, request: &DownloadRequest) -> Result<Vec<Stream>> {
+    let o = &request.options;
+    if !o.drop_video.is_empty() || !o.drop_audio.is_empty() || !o.drop_subtitle.is_empty() {
+        let ordinal = |s: &Stream| {
+            s.playlist
+                .as_ref()?
+                .sections
+                .values()
+                .next()
+                .map(|sec| sec.id)
+        };
+        let mut retained = Vec::new();
+        for period in streams.chunk_by(|a, b| ordinal(a) == ordinal(b)) {
+            let (video, audio, subs) = split_stream_groups(period);
+            for (group, drop) in [
+                (video, &o.drop_video),
+                (audio, &o.drop_audio),
+                (subs, &o.drop_subtitle),
+            ] {
+                retained.extend(apply_drop_filter_list(group, drop)?);
+            }
+        }
+        streams = retained;
+    }
+    if let StreamSelector::ExplicitIds(ids) = &request.stream_selector {
+        streams.retain(|stream| ids.iter().any(|id| stream_matches_id(stream, id)));
+    }
+    if request.stream_selector != StreamSelector::Interactive || !has_keep_filters(o) {
+        return Ok(crate::dash::plan_tracks(streams, false));
+    }
+
+    // Match IDs, names and constraints on the original representations. A
+    // faster incompatible rendition must not displace a valid continuation.
+    let (video, audio, subs) = split_stream_groups(&streams);
+    let mut selected = Vec::new();
+    for (group, filters) in [
+        (video, &o.select_video),
+        (audio, &o.select_audio),
+        (subs, &o.select_subtitle),
+    ] {
+        for filter in filters {
+            let candidates = crate::selection::matching_streams(&group, filter)?;
+            let choice = &filter.for_choice;
+            let mut tracks = crate::dash::ranked_tracks(candidates, choice);
+            if !choice.is_empty() && choice != "all" {
+                crate::vod::prefer_complete_tracks(&mut tracks);
+                let ranked = crate::selection::apply_for_choice(tracks.clone(), choice);
+                crate::vod::check_dash_coverage(&tracks, &ranked, o)?;
+                tracks = ranked;
+            }
+            for track in tracks {
+                if !selected.contains(&track) {
+                    selected.push(track);
+                }
+            }
+        }
+    }
+    crate::dash::apply_dash_default_external_tracks(&mut selected);
+    Ok(selected)
 }
 
 fn filter_candidates(streams: &[Stream], request: &DownloadRequest) -> Result<Vec<Stream>> {
@@ -4819,11 +4846,7 @@ fn subtitle_base_timestamp_ms(
         return value;
     }
     if timing.is_live_session
-        && (should_format_ttml_subtitle(stream)
-            || stream
-                .codecs
-                .as_deref()
-                .is_some_and(|codecs| codecs.eq_ignore_ascii_case("stpp")))
+        && should_format_ttml_subtitle(stream)
         && let Some(value) = stream
             .publish_time
             .as_deref()
@@ -5169,10 +5192,7 @@ fn should_format_subtitle(stream: &Stream, options: &DownloadOptions) -> bool {
 }
 
 fn should_format_ttml_subtitle(stream: &Stream) -> bool {
-    stream
-        .codecs
-        .as_deref()
-        .is_some_and(|codecs| codecs.eq_ignore_ascii_case("stpp"))
+    stream.codecs.as_deref().is_some_and(crate::dash::is_stpp)
         || stream.extension.as_deref().is_some_and(|extension| {
             extension.eq_ignore_ascii_case("ttml") || extension.eq_ignore_ascii_case("dfxp")
         })
@@ -5185,11 +5205,13 @@ fn should_format_raw_webvtt_subtitle(stream: &Stream) -> bool {
 }
 
 fn should_format_mp4_subtitle(stream: &Stream) -> bool {
-    stream.codecs.as_deref().is_some_and(|codecs| {
-        codecs.eq_ignore_ascii_case("wvtt") || codecs.eq_ignore_ascii_case("stpp")
-    }) || stream.extension.as_deref().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("m4s") || extension.eq_ignore_ascii_case("mp4")
-    })
+    stream
+        .codecs
+        .as_deref()
+        .is_some_and(|codecs| codecs.eq_ignore_ascii_case("wvtt") || crate::dash::is_stpp(codecs))
+        || stream.extension.as_deref().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("m4s") || extension.eq_ignore_ascii_case("mp4")
+        })
 }
 
 struct LivePipeMuxSession {
@@ -6090,7 +6112,11 @@ fn mux_output_base(generated_outputs: &[OutputFile], options: &DownloadOptions) 
             .map(str::to_string)
             .unwrap_or_else(|| "output".to_string()),
     };
-    Ok(directory.join(format!("{name}.MUX")))
+    Ok(directory.join(crate::selection::bounded_name(
+        &valid_file_name(&name, "_", true),
+        ".MUX",
+        232,
+    )))
 }
 
 fn output_file_from_stream(

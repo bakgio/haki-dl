@@ -15,14 +15,18 @@ pub(super) fn normalize(p: &mut Playlist, clock: PeriodClock) {
     for part in &mut p.media_parts {
         let mut seen = std::collections::HashSet::new();
         let mut elapsed = 0.0;
+        let section = p.sections.entry(0).or_default();
+        let mut times = std::mem::take(&mut section.segment_times).into_iter();
         let mut next = 0;
         part.media_segments.retain_mut(|s| {
+            let local = times.next().map_or(elapsed, |(t, _)| t);
             if !seen.insert((s.url.clone(), s.start_range, s.expected_length)) {
                 return false;
             }
             if !clock.dynamic {
                 s.index = next;
             }
+            section.segment_times.push((local, 0.));
             next += 1;
             if s.program_date_time.is_none() {
                 s.program_date_time = dash_timestamp(clock.start, elapsed);
@@ -118,7 +122,68 @@ pub(super) fn refreshed<'a>(old: &Stream, streams: &'a [Stream]) -> Option<&'a S
     streams.get(i)
 }
 
-pub(super) fn plan(mut streams: Vec<Stream>, live: bool) -> Vec<Stream> {
+// Source indexes belong to a representation chain. Parallel tracks can have
+// different segment durations, even within the same media type. A removed
+// period still consumes its original positions, including incompatible ads.
+pub(crate) fn index_periods(streams: &mut [Stream]) {
+    let mut offsets = vec![0i64; streams.len()];
+    for kind in [
+        crate::MediaType::Video,
+        crate::MediaType::Audio,
+        crate::MediaType::Subtitles,
+    ] {
+        let mut previous: Vec<(&Stream, i64)> = Vec::new();
+        let mut pos = 0;
+        for period in streams.chunk_by(|a, b| ordinal(a) == ordinal(b)) {
+            let mut next = Vec::new();
+            for (i, s) in period.iter().enumerate() {
+                if s.media_type.unwrap_or(crate::MediaType::Video) != kind {
+                    continue;
+                }
+                let offset = previous
+                    .iter()
+                    .max_by_key(|(old, _)| {
+                        (
+                            rank(old, s),
+                            old.language == s.language,
+                            old.resolution == s.resolution,
+                            std::cmp::Reverse(
+                                old.bandwidth
+                                    .unwrap_or_default()
+                                    .abs_diff(s.bandwidth.unwrap_or_default()),
+                            ),
+                        )
+                    })
+                    .map_or(0, |(_, end)| *end);
+                offsets[pos + i] = offset;
+                next.push((s, offset.saturating_add(s.segments_count() as i64)));
+            }
+            pos += period.len();
+            if !next.is_empty() {
+                previous = next;
+            }
+        }
+    }
+    for (s, offset) in streams.iter_mut().zip(offsets) {
+        if offset == 0 {
+            continue;
+        }
+        if let Some(p) = s.playlist.as_mut()
+            && let Some(section) = p.sections.remove(&0)
+        {
+            p.sections.insert(offset, section);
+            for seg in p
+                .media_parts
+                .iter_mut()
+                .flat_map(|part| &mut part.media_segments)
+            {
+                seg.index = seg.index.saturating_add(offset);
+            }
+        }
+    }
+}
+
+pub(super) fn plan(mut streams: Vec<Stream>, live: bool, choice: &str) -> Vec<Stream> {
     let latest = streams
         .iter()
         .filter(|s| s.segments_count() > 0)
@@ -138,31 +203,13 @@ pub(super) fn plan(mut streams: Vec<Stream>, live: bool) -> Vec<Stream> {
                 group.push(s);
             }
         }
-        let choices = group
-            .iter()
-            .map(|s| {
-                unique_best(
-                    tracks
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, t)| rank(t, s).map(|score| (i, score))),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut winners = std::collections::HashMap::new();
-        for (i, candidate) in choices.iter().enumerate() {
-            if let Some(t) = candidate {
-                let score = rank(&tracks[*t], &group[i]).unwrap_or_default();
-                let winner = winners.entry(*t).or_insert((0, None));
-                if score > winner.0 {
-                    *winner = (score, Some(i));
-                } else if score == winner.0 {
-                    winner.1 = None;
-                }
-            }
-        }
+        let choices = if choice.starts_with("best") || choice.starts_with("worst") {
+            ranked_matches(&tracks, &mut group, choice.starts_with("worst"))
+        } else {
+            unambiguous_matches(&tracks, &group)
+        };
         for (i, mut s) in group.into_iter().enumerate() {
-            if let Some(t) = choices[i].filter(|k| winners.get(k).and_then(|w| w.1) == Some(i)) {
+            if let Some(t) = choices[i] {
                 let track = &mut tracks[t];
                 if let (Some(p), Some(next)) = (track.playlist.as_mut(), s.playlist.take()) {
                     append(p, next, live);
@@ -187,6 +234,65 @@ pub(super) fn plan(mut streams: Vec<Stream>, live: bool) -> Vec<Stream> {
     tracks
 }
 
+// Allocate each continuation at most once, in requested bitrate order.
+// Identity breaks bitrate ties only within a compatible ladder.
+fn ranked_matches(tracks: &[Stream], group: &mut [Stream], worst: bool) -> Vec<Option<usize>> {
+    let key = |s: &Stream| {
+        if worst {
+            s.bandwidth.unwrap_or_default()
+        } else {
+            s.bandwidth.unwrap_or_default().saturating_neg()
+        }
+    };
+    group.sort_by_key(key);
+    let mut choices = vec![None; group.len()];
+    let mut order = (0..tracks.len()).collect::<Vec<_>>();
+    order.sort_by_key(|&i| key(&tracks[i]));
+    for t in order {
+        if let Some((i, _)) = group
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| choices[*i].is_none())
+            .filter_map(|(i, s)| Some((i, (key(s), std::cmp::Reverse(rank(&tracks[t], s)?)))))
+            .min_by_key(|(_, score)| *score)
+        {
+            choices[i] = Some(t);
+        }
+    }
+    choices
+}
+
+fn unambiguous_matches(tracks: &[Stream], group: &[Stream]) -> Vec<Option<usize>> {
+    let choices = group
+        .iter()
+        .map(|s| {
+            unique_best(
+                tracks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| rank(t, s).map(|score| (i, score))),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut winners = std::collections::HashMap::new();
+    for (i, candidate) in choices.iter().enumerate() {
+        if let Some(t) = candidate {
+            let score = rank(&tracks[*t], &group[i]).unwrap_or_default();
+            let winner = winners.entry(*t).or_insert((0, None));
+            if score > winner.0 {
+                *winner = (score, Some(i));
+            } else if score == winner.0 {
+                winner.1 = None;
+            }
+        }
+    }
+    choices
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| t.filter(|k| winners.get(k).and_then(|w| w.1) == Some(i)))
+        .collect()
+}
+
 fn append(p: &mut Playlist, mut next: Playlist, live: bool) {
     let last = p
         .media_parts
@@ -202,29 +308,46 @@ fn append(p: &mut Playlist, mut next: Playlist, live: bool) {
             .and_then(|s| s.init.as_ref())
             .map(resource);
         let same_init = old_init == next.media_init.as_ref().map(resource);
-        if same_init && let Some(part) = next.media_parts.first_mut() {
-            if !live
-                && last.media_segments.len() == 1
-                && part.media_segments.len() == 1
-                && resource(&last.media_segments[0]) == resource(&part.media_segments[0])
-            {
-                last.media_segments[0].duration += part.media_segments[0].duration;
-                return;
-            }
-            if live {
-                let seen = last
-                    .media_segments
-                    .iter()
-                    .map(resource)
-                    .collect::<std::collections::HashSet<_>>();
-                part.media_segments.retain(|s| !seen.contains(&resource(s)));
+        if live
+            && same_init
+            && let Some(part) = next.media_parts.first_mut()
+        {
+            let seen = last
+                .media_segments
+                .iter()
+                .map(resource)
+                .collect::<std::collections::HashSet<_>>();
+            let mut times = next
+                .sections
+                .values_mut()
+                .next()
+                .map(|sec| std::mem::take(&mut sec.segment_times).into_iter());
+            let mut retained = Vec::new();
+            part.media_segments.retain(|s| {
+                let time = times.as_mut().and_then(Iterator::next);
+                let keep = !seen.contains(&resource(s));
+                if keep && let Some(time) = time {
+                    retained.push(time);
+                }
+                keep
+            });
+            if let Some(sec) = next.sections.values_mut().next() {
+                sec.segment_times = retained;
             }
         }
         if let Some(s) = last.media_segments.last() {
             index = s.index.saturating_add(1);
         }
     }
-    if let Some(section) = next.sections.remove(&0) {
+    if let Some((base, section)) = next.sections.pop_first() {
+        // A pre-indexed VOD period may have gaps from exclusions. Keep
+        // the original offsets into its presentation clock.
+        if !live && base >= index {
+            p.sections.insert(base, section);
+            p.media_parts.extend(next.media_parts);
+            p.select_initialization();
+            return;
+        }
         p.sections.insert(index, section);
     }
     for s in next

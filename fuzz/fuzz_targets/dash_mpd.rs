@@ -14,7 +14,22 @@ fuzz_target!(|data: &[u8]| {
     let parser = DashParser::new();
     let config = ParserConfig::default();
     if let Ok(mut parsed) = parser.parse(&raw, "https://example.invalid/fuzz/stream.mpd", &config) {
-        let _ = haki_dl::vod::list_parts(&parsed.streams);
+        if parsed.is_dynamic {
+            haki_dl::sync_live_startup_windows(
+                &mut parsed.streams,
+                i32::from(data.first().copied().unwrap_or_default()),
+            );
+        } else {
+            for p in parsed
+                .streams
+                .iter_mut()
+                .filter_map(|s| s.playlist.as_mut())
+            {
+                p.capture_vod_timeline();
+            }
+            let _ = haki_dl::vod::list_parts(&parsed.streams);
+            let _ = haki_dl::vod::drop_parts(&mut parsed.streams, &[0]);
+        }
         let _ = haki_dl::selection::clean_ad_segments(&mut parsed.streams, &["advert".into()]);
     }
     let synthetic = synthetic_mpd(data);

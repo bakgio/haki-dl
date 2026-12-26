@@ -143,9 +143,7 @@ pub(super) fn live_path(
     if name.to_ascii_lowercase().ends_with(".ts") {
         name.truncate(name.len() - 3);
     }
-    while name.len() > 180 {
-        name.pop();
-    }
+    let name = crate::selection::bounded_name(&name, "", 180);
     let base = name.trim_matches([' ', '.']);
     let base = if base.is_empty() { "recording" } else { base };
     handle_file_collision_with_reserved(&dir.join(format!("{base}.ts")), stream, reserved)

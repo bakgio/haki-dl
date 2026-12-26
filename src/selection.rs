@@ -135,6 +135,13 @@ pub fn filter_keep(streams: &[Stream], filter: Option<&StreamFilter>) -> Result<
     let Some(filter) = filter else {
         return Ok(Vec::new());
     };
+    Ok(apply_for_choice(
+        matching_streams(streams, filter)?,
+        &filter.for_choice,
+    ))
+}
+
+pub(crate) fn matching_streams(streams: &[Stream], filter: &StreamFilter) -> Result<Vec<Stream>> {
     let mut inputs = streams.to_vec();
     if let Some(pattern) = &filter.period {
         let regex = Regex::new(pattern).map_err(|error| Error::config(error.to_string()))?;
@@ -195,7 +202,7 @@ pub fn filter_keep(streams: &[Stream], filter: Option<&StreamFilter>) -> Result<
     if let Some(role) = filter.role {
         inputs.retain(|stream| stream.role == Some(role) || stream.roles.contains(&role));
     }
-    Ok(apply_for_choice(inputs, &filter.for_choice))
+    Ok(inputs)
 }
 
 /// Drops streams matching a filter.
@@ -408,6 +415,39 @@ pub fn valid_file_name(input: &str, replacement: &str, filter_slash: bool) -> St
     output.trim_matches('.').to_string()
 }
 
+// Leave room for temporary suffixes on filesystems with 255-byte components.
+// Hash the entire original name so equal prefixes still produce distinct paths.
+pub(crate) fn bounded_name(stem: &str, suffix: &str, budget: usize) -> String {
+    use md5::{Digest, Md5};
+    let full = format!("{stem}{suffix}");
+    if full.len() <= budget {
+        return full;
+    }
+    let digest = format!("{:x}", Md5::digest(full.as_bytes()));
+    let tag = &digest[..8];
+    let (base, tail) = if suffix.len() + 9 <= budget {
+        (stem, suffix)
+    } else {
+        (full.as_str(), "")
+    };
+    let mut end = budget.saturating_sub(tail.len() + 9);
+    while !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}_{tag}{tail}", &base[..end])
+}
+
+fn bounded_stem(name: &str, stream: &Stream, budget: usize) -> String {
+    let (stem, suffix) = stream
+        .language
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .and_then(|lang| name.strip_suffix(lang))
+        .and_then(|base| base.strip_suffix(['.', '_', '-']))
+        .map_or((name, ""), |stem| (stem, &name[stem.len()..]));
+    bounded_name(stem, suffix, budget)
+}
+
 /// Derives a save name from a local path or URL.
 pub fn save_name_from_input(input: &str, add_suffix: bool) -> String {
     save_name_from_input_with_suffix(input, suffix_now(), add_suffix)
@@ -430,7 +470,13 @@ pub fn save_name_from_input_with_suffix(input: &str, suffix: String, add_suffix:
             .to_string()
     };
     if add_suffix {
-        valid_file_name(&format!("{base}_{suffix}"), "_", false)
+        let name = valid_file_name(&format!("{base}_{suffix}"), "_", false);
+        let suffix = format!("_{suffix}");
+        if let Some(stem) = name.strip_suffix(&suffix) {
+            bounded_name(stem, &suffix, 200)
+        } else {
+            bounded_name(&name, "", 200)
+        }
     } else {
         valid_file_name(&format!("{base}_"), "_", false)
     }
@@ -549,7 +595,8 @@ pub fn format_save_pattern(
         result = result.replace(from, &to);
     }
     result = result.replace("__", "_").replace("..", ".");
-    valid_file_name(result.trim_matches('_').trim_matches('.'), "_", false)
+    let name = valid_file_name(result.trim_matches('_').trim_matches('.'), "_", false);
+    bounded_stem(&name, stream, 232)
 }
 
 /// Returns a collision-free output path using stream metadata attempts before copy suffixes.
@@ -563,7 +610,8 @@ pub fn handle_file_collision_with_reserved(
     stream: &Stream,
     reserved: &HashSet<PathBuf>,
 ) -> PathBuf {
-    if !original_path.exists() && !reserved.contains(original_path) {
+    let available = |path: &Path| !reserved.contains(path) && !path.exists();
+    if original_path.file_name().is_none_or(|n| n.len() <= 240) && available(original_path) {
         return original_path.to_path_buf();
     }
     let dir = original_path.parent().unwrap_or_else(|| Path::new(""));
@@ -576,26 +624,39 @@ pub fn handle_file_collision_with_reserved(
         .and_then(|value| value.to_str())
         .map(|value| format!(".{value}"))
         .unwrap_or_default();
-    for candidate in collision_attempts(name, &ext, stream) {
-        let path = dir.join(candidate);
-        if !path.exists() && !reserved.contains(&path) {
+    let candidate = |stem: &str| {
+        let file = if ext.len() > 200 {
+            bounded_name(stem, &ext, 240)
+        } else {
+            format!("{}{ext}", bounded_stem(stem, stream, 240 - ext.len()))
+        };
+        dir.join(file)
+    };
+    let first = candidate(name);
+    if available(&first) {
+        return first;
+    }
+    for attempt in collision_attempts(name, stream) {
+        let path = candidate(&valid_file_name(&attempt, "_", true));
+        if available(&path) {
             return path;
         }
     }
-    let mut output = original_path.to_path_buf();
-    while output.exists() || reserved.contains(&output) {
-        let stem = output
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default();
-        let ext = output
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(|value| format!(".{value}"))
-            .unwrap_or_default();
-        output = dir.join(format!("{stem}.copy{ext}"));
+    let mut count = 1usize;
+    loop {
+        // Preserve repeated copy suffixes while they fit. Bound the suffix
+        // itself even if a large batch reserves the same output name.
+        let suffix = if count <= 240 / ".copy".len() {
+            ".copy".repeat(count)
+        } else {
+            format!(".copy{count}")
+        };
+        let path = dir.join(bounded_name(name, &format!("{suffix}{ext}"), 240));
+        if available(&path) {
+            return path;
+        }
+        count += 1;
     }
-    output
 }
 
 fn apply_keep_filters_to_group(
@@ -650,7 +711,7 @@ fn filter_regex_owned(
         .collect())
 }
 
-fn apply_for_choice(streams: Vec<Stream>, choice: &str) -> Vec<Stream> {
+pub(crate) fn apply_for_choice(streams: Vec<Stream>, choice: &str) -> Vec<Stream> {
     if choice.is_empty() || choice == "all" {
         return streams;
     }
@@ -727,41 +788,38 @@ fn display_identity(stream: &Stream) -> String {
     )
 }
 
-fn collision_attempts(name: &str, ext: &str, stream: &Stream) -> Vec<String> {
+fn collision_attempts(name: &str, stream: &Stream) -> Vec<String> {
     let mut attempts = Vec::new();
     if stream.media_type == Some(MediaType::Video) {
         if let Some(resolution) = &stream.resolution {
-            attempts.push(format!("{name}.{resolution}{ext}"));
+            attempts.push(format!("{name}.{resolution}"));
         }
         if let Some(bandwidth) = stream.bandwidth {
-            attempts.push(format!(
-                "{name}.{:.1}Mbps{ext}",
-                bandwidth as f64 / 1_000_000.0
-            ));
+            attempts.push(format!("{name}.{:.1}Mbps", bandwidth as f64 / 1_000_000.0));
         }
         if let (Some(resolution), Some(bandwidth)) = (&stream.resolution, stream.bandwidth) {
             attempts.push(format!(
-                "{name}.{resolution}.{:.1}Mbps{ext}",
+                "{name}.{resolution}.{:.1}Mbps",
                 bandwidth as f64 / 1_000_000.0
             ));
         }
     } else if stream.media_type == Some(MediaType::Audio) {
         if let Some(language) = &stream.language {
-            attempts.push(format!("{name}.{language}{ext}"));
+            attempts.push(format!("{name}.{language}"));
         }
         if let Some(channels) = &stream.channels {
-            attempts.push(format!("{name}.{channels}ch{ext}"));
+            attempts.push(format!("{name}.{channels}ch"));
         }
         if let (Some(language), Some(channels)) = (&stream.language, &stream.channels) {
-            attempts.push(format!("{name}.{language}.{channels}ch{ext}"));
+            attempts.push(format!("{name}.{language}.{channels}ch"));
         }
         if let Some(bandwidth) = stream.bandwidth {
-            attempts.push(format!("{name}.{}kbps{ext}", bandwidth / 1000));
+            attempts.push(format!("{name}.{}kbps", bandwidth / 1000));
         }
     } else if stream.media_type == Some(MediaType::Subtitles)
         && let Some(language) = &stream.language
     {
-        attempts.push(format!("{name}.{language}{ext}"));
+        attempts.push(format!("{name}.{language}"));
     }
     attempts
 }

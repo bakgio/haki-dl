@@ -371,3 +371,72 @@ fn segment(index: i64, url: &str) -> MediaSegment {
         ..MediaSegment::default()
     }
 }
+
+#[test]
+fn long_file_names_preserve_suffixes_and_distinguish_collisions() -> Result<(), Box<dyn Error>> {
+    use haki_dl::{
+        DownloadOptions, handle_file_collision_with_reserved, planned_output_path,
+        save_name_from_input_with_suffix, stream_temp_dir,
+    };
+    use std::collections::HashSet;
+    let root = tempfile::tempdir()?;
+    let title = "\u{1f3a5}\u{4e16}\u{754c}".repeat(50);
+    let dated = save_name_from_input_with_suffix(
+        &format!("https://example.test/{title}.mpd"),
+        "date".into(),
+        true,
+    );
+    assert!(dated.len() <= 200 && dated.ends_with("_date"));
+    let mut reserved = HashSet::new();
+    for lang in ["fr", "en"] {
+        let stream = Stream {
+            group_id: Some(title.clone()),
+            media_type: Some(MediaType::Subtitles),
+            language: Some(lang.into()),
+            ..Default::default()
+        };
+        assert!(
+            stream_temp_dir(root.path(), 0, &stream)
+                .file_name()
+                .is_some_and(|s| s.len() <= 200)
+        );
+        for tail in ["a", "b"] {
+            let options = DownloadOptions {
+                save_name: Some(format!("{title}{tail}")),
+                ..Default::default()
+            };
+            let output = planned_output_path(root.path(), &stream, 0, &options);
+            assert_eq!(
+                output,
+                planned_output_path(root.path(), &stream, 0, &options)
+            );
+            let name = output.file_name().and_then(|s| s.to_str()).ok_or("file")?;
+            assert!(
+                name.len() <= 240 && name.ends_with(&format!(".{lang}.srt")),
+                "{name}"
+            );
+            assert!(reserved.insert(output.clone()));
+            for _ in 0..3 {
+                let next = handle_file_collision_with_reserved(&output, &stream, &reserved);
+                assert!(next.file_name().is_some_and(|s| s.len() <= 240));
+                assert_eq!(next.extension().and_then(|s| s.to_str()), Some("srt"));
+                assert!(reserved.insert(next));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_collisions_keep_the_original_copy_suffix() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("captions.srt");
+    let reserved = [path.clone(), dir.path().join("captions.copy.srt")]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        haki_dl::handle_file_collision_with_reserved(&path, &Stream::default(), &reserved),
+        dir.path().join("captions.copy.copy.srt")
+    );
+    Ok(())
+}

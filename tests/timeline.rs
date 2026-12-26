@@ -283,13 +283,15 @@ fn live_templates_skip_expired_fragments_and_wait_for_complete_media() -> Result
           </Representation></AdaptationSet></Period></MPD>"#
         );
         assert_eq!(at(&xml, 9)?.streams[0].segments_count(), 0);
-        let manifest = at(&xml, 21)?;
+        let mut manifest = at(&xml, 21)?;
         let p = manifest.streams[0]
             .playlist
             .as_ref()
             .ok_or_else(|| Error::config("playlist missing"))?;
         let segments = &p.media_parts[0].media_segments;
         assert_eq!(segments.len(), 3);
+        assert!(p.sections.contains_key(&0));
+        assert_eq!(p.segment_time(segments[0].index), Some((6., 14.)));
         for (i, (segment, id)) in segments.iter().zip(expected).enumerate() {
             assert_eq!(segment.url, format!("https://example.test/{id}.m4s"));
             assert_eq!(
@@ -297,6 +299,16 @@ fn live_templates_skip_expired_fragments_and_wait_for_complete_media() -> Result
                 Some(format!("2000-01-01T00:00:{}.0000000+00:00", 14 + 2 * i).as_str())
             );
         }
+        haki_dl::sync_live_startup_windows(&mut manifest.streams, 2);
+        let p = manifest.streams[0]
+            .playlist
+            .as_ref()
+            .ok_or_else(|| Error::config("playlist missing"))?;
+        assert_eq!(p.segments_count(), 2);
+        assert_eq!(
+            p.segment_time(p.media_parts[0].media_segments[0].index),
+            Some((8., 16.))
+        );
     }
     Ok(())
 }
@@ -437,5 +449,157 @@ fn compatible_periods_allow_sparse_labels_role_order_and_changed_bitrates() -> R
         assert_eq!(tracks.len(), expected, "{xml}");
         assert_eq!(tracks.iter().map(Stream::segments_count).sum::<usize>(), 4);
     }
+    Ok(())
+}
+
+#[test]
+fn dash_explicit_timeline_survives_recapture_and_uses_media_time() -> Result<()> {
+    use haki_dl::{CustomRange, apply_custom_range};
+    let xml = r#"<MPD type="static" mediaPresentationDuration="PT6S"><Period duration="PT6S">
+        <AdaptationSet mimeType="video/mp4"><Representation id="v">
+        <SegmentTemplate timescale="1000" presentationTimeOffset="10000" media="$Number$.m4s">
+        <SegmentTimeline><S t="10000" d="2000"/><S t="14000" d="2000"/></SegmentTimeline>
+        </SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+    let mut tracks = DashParser::new()
+        .parse(xml, "https://example.test/t.mpd", &ParserConfig::default())?
+        .streams;
+    let p = tracks[0]
+        .playlist
+        .as_mut()
+        .ok_or_else(|| Error::config("playlist"))?;
+    p.capture_vod_timeline();
+    assert_eq!(p.segment_time(1), Some((4., 4.)));
+    for (start, expected) in [(2., 0), (4., 1)] {
+        let mut cut = tracks.clone();
+        apply_custom_range(
+            &mut cut,
+            Some(&CustomRange::Time {
+                input: String::new(),
+                start_seconds: start,
+                end_seconds: start + 1.,
+            }),
+        );
+        assert_eq!(cut[0].segments_count(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn dash_live_window_uses_fractional_overlap_and_skips_stale_periods() -> Result<()> {
+    use haki_dl::sync_live_startup_windows;
+    let xml = r#"<MPD type="dynamic">
+        <Period start="PT0S" duration="PT8S"><AdaptationSet mimeType="video/mp4"><Representation id="v">
+        <SegmentTemplate media="old-$Time$.m4s" initialization="old.mp4"><SegmentTimeline><S t="0" d="2" r="3"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period>
+        <Period start="PT100S" duration="PT8S">
+        <AdaptationSet mimeType="video/mp4"><Representation id="v">
+        <SegmentTemplate presentationTimeOffset="8" media="v-$Time$.m4s" initialization="new.mp4"><SegmentTimeline><S t="8" d="2" r="3"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet>
+        <AdaptationSet mimeType="audio/mp4"><Representation id="a">
+        <SegmentTemplate timescale="1000" presentationTimeOffset="8000" media="a-$Time$.m4s"><SegmentTimeline><S t="12032" d="1000" r="3"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet>
+        </Period></MPD>"#;
+    let mut tracks = DashParser::new()
+        .parse(xml, "https://example.test/t.mpd", &ParserConfig::default())?
+        .streams;
+    let mut video = tracks[..1].to_vec();
+    for (take, count) in [(16, 4), (3, 3), (0, 1)] {
+        video.clone_from_slice(&tracks[..1]);
+        sync_live_startup_windows(&mut video, take);
+        assert_eq!(video[0].segments_count(), count);
+    }
+    sync_live_startup_windows(&mut tracks, 3);
+    assert_eq!(tracks[0].segments_count(), 2);
+    assert_eq!(tracks[1].segments_count(), 3);
+    let p = tracks[0]
+        .playlist
+        .as_ref()
+        .ok_or_else(|| Error::config("playlist"))?;
+    assert!(p.media_parts[0].media_segments[0].url.ends_with("v-12.m4s"));
+    assert!(
+        p.media_init
+            .as_ref()
+            .is_some_and(|s| s.url.ends_with("new.mp4"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hls_audio_scope_recognizes_only_unambiguous_variants() -> Result<()> {
+    use haki_dl::{CustomHlsScope, EncryptionMethod};
+    let root = tempfile::tempdir()?;
+    let media = root.path().join("media.m3u8");
+    std::fs::write(&media, "#EXTM3U\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST\n")?;
+    for scope in [CustomHlsScope::Audio, CustomHlsScope::Video] {
+        let mut config = ParserConfig {
+            custom_hls_scope: scope,
+            custom_method: Some(EncryptionMethod::Unknown),
+            ..Default::default()
+        };
+        let mut variants = [
+            "mp4a.40.2",
+            "EC-3",
+            "opus,flac",
+            "mp4a.40.2,avc1.4d",
+            "unknown",
+            "mp4a.40.2",
+            "",
+        ]
+        .map(|value| Stream {
+            url: media.to_string_lossy().to_string(),
+            codecs: Some(value.into()),
+            ..Default::default()
+        });
+        variants[5].resolution = Some("1280x720".into());
+        HlsParser::new()
+            .fetch_playlists(&mut variants, &mut config)
+            .await?;
+        for (i, s) in variants.iter().enumerate() {
+            let p = s
+                .playlist
+                .as_ref()
+                .ok_or_else(|| Error::config("playlist"))?;
+            assert_eq!(
+                p.media_parts[0].media_segments[0].encryption.method == EncryptionMethod::Unknown,
+                (i < 3) == (scope == CustomHlsScope::Audio)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dash_profiled_subtitle_codec_respects_explicit_media_types() -> Result<()> {
+    use haki_dl::MediaType;
+    for (content, expected) in [
+        ("", Some(MediaType::Subtitles)),
+        ("audio", Some(MediaType::Audio)),
+        ("video", None),
+    ] {
+        let xml = format!(
+            r#"<MPD mediaPresentationDuration="PT4S"><Period duration="PT4S"><AdaptationSet mimeType="application/mp4" contentType="{content}" codecs="stpp.ttml.im1t"><Representation id="s"><BaseURL>sub.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#
+        );
+        let xml = xml.replace(" contentType=\"\"", "");
+        let tracks = DashParser::new()
+            .parse(&xml, "https://example.test/m.mpd", &ParserConfig::default())?
+            .streams;
+        assert_eq!(tracks[0].media_type, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_sidecars_expose_source_times_only_after_selection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let xml = r#"<MPD type="static" mediaPresentationDuration="PT6S"><Period duration="PT6S"><AdaptationSet mimeType="video/mp4">
+        <Representation id="v"><SegmentTemplate timescale="1000" presentationTimeOffset="10000" media="$Time$.m4s">
+        <SegmentTimeline><S t="10000" d="2000"/><S t="14000" d="2000"/></SegmentTimeline>
+        </SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+    let streams = DashParser::new()
+        .parse(xml, "https://example.test/t.mpd", &ParserConfig::default())?
+        .streams;
+    haki_dl::write_metadata_jsons(dir.path(), &streams, &streams).await?;
+    let raw = std::fs::read_to_string(dir.path().join("meta.json"))?;
+    let selected = std::fs::read_to_string(dir.path().join("meta_selected.json"))?;
+    assert!(!raw.contains("SourceTime"));
+    assert!(raw.contains("\"PresentationTime\": 14"));
+    assert!(selected.contains("\"SourceTime\": 4"));
     Ok(())
 }

@@ -172,6 +172,7 @@ async fn resolve(
         section.init = Some(init.clone());
         playlist.media_init = Some(init);
     }
+    section.segment_times.clear();
     part.media_segments = segments;
     Some(())
 }

@@ -1704,7 +1704,11 @@ pub fn stream_temp_dir(dir_prefix: &Path, task_id: usize, stream: &Stream) -> Pa
             .unwrap_or_default(),
         stream.language.as_deref().unwrap_or_default()
     );
-    dir_prefix.join(valid_file_name(&dir_name, "-", false))
+    dir_prefix.join(crate::selection::bounded_name(
+        &valid_file_name(&dir_name, "-", false),
+        "",
+        200,
+    ))
 }
 
 /// Returns the planned output extension for a stream.
@@ -1765,7 +1769,8 @@ pub fn planned_output_path(
         dir_name
     };
     let output = save_dir.join(format!(
-        "{save_name}{}",
+        "{}{}",
+        valid_file_name(&save_name, "_", false),
         stream_output_extension(stream, options)
     ));
     handle_file_collision(&output, stream)

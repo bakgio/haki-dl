@@ -1078,3 +1078,159 @@ async fn skip_merge_keeps_original_ttml_and_writes_only_requested_repairs() -> R
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn dash_ranks_continuations_and_preserves_positions_before_exclusions() -> Result<()> {
+    use haki_dl::{CustomRange, StreamFilter};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("source.mpd");
+    let rep = |id: &str, codec: &str, width: u32, rate: u32| {
+        format!(
+            r#"<Representation id="{id}" codecs="{codec}" bandwidth="{rate}" width="{width}" height="360"><SegmentTemplate duration="2" media="{id}-$Number$.m4s"/></Representation>"#
+        )
+    };
+    let source = |first, second: String| {
+        format!(
+            r#"<MPD type="static" mediaPresentationDuration="PT8S">
+        <Period duration="PT4S"><AdaptationSet mimeType="video/mp4">{first}</AdaptationSet></Period>
+        <Period duration="PT4S"><AdaptationSet mimeType="video/mp4">{second}</AdaptationSet></Period></MPD>"#
+        )
+    };
+    let first = rep("v0", "avc1", 640, 3000000);
+    let second = rep("v1", "avc1", 640, 500000);
+    let hevc = rep("other", "hvc1", 640, 2000000);
+    for id in ["v0", "v1", "new"] {
+        for i in [1, 2] {
+            std::fs::write(root.join(format!("{id}-{i}.m4s")), format!("{id}{i}"))?;
+        }
+    }
+    let download = async |name: &str, mut options: DownloadOptions, expected: &str| -> Result<()> {
+        options.save_name = Some(name.into());
+        options.binary_merge = true;
+        options.auto_select = options.select_video.is_empty();
+        let events =
+            complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await?;
+        let output = artifact_paths(&events)
+            .next()
+            .ok_or_else(|| Error::http("missing video"))?;
+        assert_eq!(std::fs::read_to_string(output)?, expected, "{name}");
+        Ok(())
+    };
+    std::fs::write(&list, source(first.clone(), second.clone() + &hevc))?;
+    for choice in ["best", "worst", "best2"] {
+        let options = DownloadOptions {
+            select_video: vec![StreamFilter {
+                for_choice: choice.into(),
+                resolution: Some("640".into()),
+                ..StreamFilter::all()
+            }],
+            ..local_options(root)?
+        };
+        download(choice, options, "v01v02v11v12").await?;
+    }
+    std::fs::write(
+        &list,
+        source(
+            first.clone(),
+            second.clone() + &rep("new", "avc1", 640, 1500000) + &hevc,
+        ),
+    )?;
+    for (choice, expected) in [("best", "v01v02new1new2"), ("worst", "v01v02v11v12")] {
+        let options = DownloadOptions {
+            select_video: vec![StreamFilter {
+                for_choice: choice.into(),
+                ..StreamFilter::all()
+            }],
+            ..local_options(root)?
+        };
+        download(&format!("ladder-{choice}"), options, expected).await?;
+    }
+    // A parallel representation with four shorter fragments must not
+    // change the source numbers of the two-fragment video track.
+    let parallel = rep("short", "avc1", 1280, 2000000).replace("duration=\"2\"", "duration=\"1\"");
+    std::fs::write(
+        &list,
+        source(first.clone() + &parallel, second.clone() + &hevc),
+    )?;
+    for (name, drop, range) in [
+        ("drop", vec![0], None),
+        (
+            "range",
+            vec![],
+            Some(CustomRange::Segment {
+                input: "2-3".into(),
+                start_index: 2,
+                end_index: 3,
+            }),
+        ),
+    ] {
+        let options = DownloadOptions {
+            select_video: vec![StreamFilter {
+                id: Some("^v1$".into()),
+                ..StreamFilter::all()
+            }],
+            vod_drop_parts: drop,
+            custom_range: range,
+            ..local_options(root)?
+        };
+        download(name, options, "v11v12").await?;
+    }
+    std::fs::write(
+        &list,
+        source(rep("v0", "avc1", 640, 1000000), second.clone() + &hevc),
+    )?;
+    download("auto", local_options(root)?, "v01v02v11v12").await?;
+    std::fs::write(
+        &list,
+        source(first, second + &rep("new", "avc1", 1280, 2000000)),
+    )?;
+    for (name, drop, ads) in [
+        ("removed", vec![0], vec![]),
+        ("advert", vec![], vec!["v0-".into()]),
+    ] {
+        let options = DownloadOptions {
+            vod_drop_parts: drop,
+            ad_keywords: ads,
+            ..local_options(root)?
+        };
+        download(name, options, "new1new2").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_ttml_without_role_formats_as_subtitles() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("text.mpd");
+    std::fs::write(
+        &list,
+        r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period duration="PT4S">
+      <AdaptationSet mimeType="application/ttml+xml" lang="en"><Representation id="caption"><BaseURL>c.ttml</BaseURL></Representation></AdaptationSet></Period></MPD>"#,
+    )?;
+    std::fs::write(
+        root.join("c.ttml"),
+        r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="00:00:01.000" end="00:00:02.000">Hello</p></div></body></tt>"#,
+    )?;
+    let options = DownloadOptions {
+        save_name: Some("text".into()),
+        sub_format: haki_dl::SubtitleFormat::Vtt,
+        ..local_options(root)?
+    };
+    let events = complete(
+        DownloadRequest::new(list.to_string_lossy())
+            .with_options(options)
+            .with_stream_selector(haki_dl::StreamSelector::SubtitlesOnly),
+    )
+    .await?;
+    let path = artifact_paths(&events)
+        .next()
+        .ok_or_else(|| Error::http("missing caption"))?;
+    let text = std::fs::read_to_string(path)?;
+    assert!(
+        text.contains("00:00:01.000 --> 00:00:02.000") && text.contains("Hello"),
+        "{text}"
+    );
+    Ok(())
+}

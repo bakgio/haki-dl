@@ -351,7 +351,7 @@ pub struct MediaSection {
     /// Initialization resource in effect for the section.
     pub init: Option<MediaSegment>,
     /// Original (section, source) times in seconds, in segment index order.
-    /// Populated at VOD selection, before any cuts or ad removal.
+    /// Captured during DASH parsing or before HLS cuts and ad removal.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Vec::is_empty")
@@ -414,6 +414,13 @@ impl Playlist {
     /// Original time within an HLS discontinuity or DASH period and within the presentation.
     pub fn segment_time(&self, index: i64) -> Option<(f64, f64)> {
         let (&start, section) = self.sections.range(..=index).next_back()?;
+        // Numbered live templates keep the published sequence number. Their
+        // clock is dense and starts with the first published segment.
+        let start = if start == 0 && self.is_live && section.period.is_some() {
+            self.media_parts.first()?.media_segments.first()?.index
+        } else {
+            start
+        };
         section
             .segment_times
             .get(usize::try_from(index.checked_sub(start)?).ok()?)
@@ -436,6 +443,10 @@ impl Playlist {
                 local = 0.;
             }
             if let Some(period) = &section.period {
+                // A DASH timeline may start late or contain explicit gaps.
+                if !section.segment_times.is_empty() {
+                    continue;
+                }
                 source = period.start;
             }
             previous = Some(section.id);
@@ -457,6 +468,8 @@ impl Playlist {
             && let Some(section) = self.section(first.index)
         {
             self.media_init = section.init.clone();
+        } else if !self.sections.is_empty() && self.segments_count() == 0 {
+            self.media_init = None;
         }
     }
 

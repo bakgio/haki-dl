@@ -416,6 +416,14 @@ pub fn summarize_events(events: &[ProgressEvent]) -> ProgressSummary {
 
 /// Serializes stream metadata into a stable JSON document.
 pub fn streams_metadata_json(streams: &[Stream]) -> String {
+    metadata_json(streams, true)
+}
+
+pub(crate) fn raw_metadata_json(streams: &[Stream]) -> String {
+    metadata_json(streams, false)
+}
+
+fn metadata_json(streams: &[Stream], selected: bool) -> String {
     if streams.is_empty() {
         return "[]".to_string();
     }
@@ -425,7 +433,7 @@ pub fn streams_metadata_json(streams: &[Stream]) -> String {
             output.push_str(",\n");
         }
         output.push_str("  ");
-        output.push_str(&stream_metadata_json(stream, 2));
+        output.push_str(&stream_metadata_json(stream, 2, selected));
     }
     output.push_str("\n]");
     n_json_line_endings(output)
@@ -440,12 +448,12 @@ pub async fn write_metadata_jsons(
     tokio::fs::create_dir_all(directory).await?;
     let raw = directory.join("meta.json");
     let selected = directory.join("meta_selected.json");
-    write_n_utf8_text_file(&raw, &streams_metadata_json(raw_streams)).await?;
+    write_n_utf8_text_file(&raw, &raw_metadata_json(raw_streams)).await?;
     write_n_utf8_text_file(&selected, &streams_metadata_json(selected_streams)).await?;
     Ok(vec![raw, selected])
 }
 
-fn stream_metadata_json(stream: &Stream, indent: usize) -> String {
+fn stream_metadata_json(stream: &Stream, indent: usize, selected: bool) -> String {
     let mut fields = Vec::new();
     push_option_enum(
         &mut fields,
@@ -503,7 +511,10 @@ fn stream_metadata_json(stream: &Stream, indent: usize) -> String {
         json_string(&metadata_stream_url(&stream.original_url)),
     ));
     if let Some(playlist) = &stream.playlist {
-        fields.push(("Playlist".to_string(), playlist_json(playlist, indent + 2)));
+        fields.push((
+            "Playlist".to_string(),
+            playlist_json(playlist, indent + 2, selected),
+        ));
     }
     fields.push((
         "SegmentsCount".to_string(),
@@ -512,7 +523,7 @@ fn stream_metadata_json(stream: &Stream, indent: usize) -> String {
     object_json(&fields, indent)
 }
 
-fn playlist_json(playlist: &Playlist, indent: usize) -> String {
+fn playlist_json(playlist: &Playlist, indent: usize, selected: bool) -> String {
     let mut fields = vec![
         ("Url".to_string(), json_string("")),
         ("IsLive".to_string(), playlist.is_live.to_string()),
@@ -533,7 +544,7 @@ fn playlist_json(playlist: &Playlist, indent: usize) -> String {
             &playlist
                 .media_parts
                 .iter()
-                .map(|part| media_part_json(playlist, part, indent + 4))
+                .map(|part| media_part_json(playlist, part, indent + 4, selected))
                 .collect::<Vec<_>>(),
             indent + 2,
         ),
@@ -541,7 +552,7 @@ fn playlist_json(playlist: &Playlist, indent: usize) -> String {
     object_json(&fields, indent)
 }
 
-fn media_part_json(playlist: &Playlist, part: &MediaPart, indent: usize) -> String {
+fn media_part_json(playlist: &Playlist, part: &MediaPart, indent: usize, selected: bool) -> String {
     let mut fields = Vec::new();
     let section = part
         .media_segments
@@ -588,7 +599,14 @@ fn media_part_json(playlist: &Playlist, part: &MediaPart, indent: usize) -> Stri
                         _ => value,
                     },
                 );
-            let entry = segment_json(segment, indent + 4, presentation, timings);
+            // The manifest supplies presentation times. Only selected
+            // metadata also exposes the source positions used for cuts.
+            let positions = if selected && !playlist.is_live {
+                timings
+            } else {
+                None
+            };
+            let entry = segment_json(segment, indent + 4, presentation, positions);
             if let Some(t) = &mut time {
                 *t += segment.duration;
             }

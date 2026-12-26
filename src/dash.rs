@@ -2,6 +2,7 @@
 
 mod index;
 mod tracks;
+pub(crate) use tracks::index_periods;
 
 use crate::datetime::{parse_manifest_timestamp, parse_manifest_timestamp_millis};
 use crate::error::{Error, Result};
@@ -253,15 +254,16 @@ impl DashParser {
                             representation_id: attr(representation, "id").map(str::to_owned),
                             codecs: stream.codecs.clone(),
                         };
-                        playlist.sections.insert(
-                            0,
-                            crate::manifest::MediaSection {
-                                id: ordinal,
-                                init: playlist.media_init.clone(),
-                                period: Some(period),
-                                ..Default::default()
-                            },
-                        );
+                        let mut section = playlist.sections.remove(&0).unwrap_or_default();
+                        section.id = ordinal;
+                        section.init = playlist.media_init.clone();
+                        section.period = Some(period);
+                        for (local, source) in &mut section.segment_times {
+                            *source = period_start + *local;
+                        }
+                        // The first section starts at the playlist boundary even
+                        // when a live template publishes large segment numbers.
+                        playlist.sections.insert(0, section);
                     }
                     streams.push(stream);
                 }
@@ -368,14 +370,20 @@ impl DashParser {
         let codecs = attr(representation, "codecs")
             .or_else(|| attr(adaptation, "codecs"))
             .map(str::to_string);
-        let mut media_type = media_type(carried_media_type, codecs.as_deref());
+        let content_type =
+            attr(representation, "contentType").or_else(|| attr(adaptation, "contentType"));
+        let mut media_type = media_type(
+            content_type.or(carried_media_type),
+            mime_type,
+            codecs.as_deref(),
+        );
         let (role, roles) = track_roles(representation, adaptation, media_type);
         let forces_subtitle_role =
             matches!(role, Some(RoleType::Subtitle | RoleType::ForcedSubtitle));
         if forces_subtitle_role {
             media_type = Some(MediaType::Subtitles);
         }
-        let extension = extension_from_mime(mime_type, forces_subtitle_role);
+        let extension = extension_from_mime(mime_type, media_type == Some(MediaType::Subtitles));
         let mut playlist = Playlist {
             url: url.to_string(),
             is_live: clock.dynamic,
@@ -665,12 +673,18 @@ impl DashParser {
                     Some(number),
                     None,
                 );
+                let local = number.saturating_sub(start_number) as f64 * duration / timescale;
+                if clock.dynamic {
+                    playlist
+                        .sections
+                        .entry(0)
+                        .or_default()
+                        .segment_times
+                        .push((local, 0.));
+                }
                 playlist.media_parts[0].media_segments.push(MediaSegment {
                     index: if clock.dynamic { number } else { offset },
-                    program_date_time: dash_timestamp(
-                        clock.start,
-                        number.saturating_sub(start_number) as f64 * duration / timescale,
-                    ),
+                    program_date_time: dash_timestamp(clock.start, local),
                     duration: duration / timescale,
                     name_from_var: if media_template.contains("$Number") {
                         Some(number.to_string())
@@ -758,12 +772,16 @@ impl DashParser {
                     Some(number),
                     Some(current_time),
                 );
+                let local = (current_time as f64 - presentation_time_offset as f64) / timescale;
+                playlist
+                    .sections
+                    .entry(0)
+                    .or_default()
+                    .segment_times
+                    .push((local, 0.));
                 playlist.media_parts[0].media_segments.push(MediaSegment {
                     index: segment_index,
-                    program_date_time: dash_timestamp(
-                        clock.start,
-                        (current_time as f64 - presentation_time_offset as f64) / timescale,
-                    ),
+                    program_date_time: dash_timestamp(clock.start, local),
                     duration: duration as f64 / timescale,
                     name_from_var: if media_template.contains("$Time") {
                         Some(current_time.to_string())
@@ -874,13 +892,19 @@ fn filter_language(value: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn plan_tracks(streams: Vec<Stream>, live: bool) -> Vec<Stream> {
-    let mut tracks = tracks::plan(streams, live);
+    let mut tracks = tracks::plan(streams, live, "");
     apply_dash_default_external_tracks(&mut tracks);
     normalize_dash_extensions(&mut tracks);
     tracks
 }
 
-fn apply_dash_default_external_tracks(streams: &mut [Stream]) {
+pub(crate) fn ranked_tracks(streams: Vec<Stream>, choice: &str) -> Vec<Stream> {
+    let mut tracks = tracks::plan(streams, false, choice);
+    normalize_dash_extensions(&mut tracks);
+    tracks
+}
+
+pub(crate) fn apply_dash_default_external_tracks(streams: &mut [Stream]) {
     let audio_id = streams
         .iter()
         .filter(|stream| stream.media_type == Some(MediaType::Audio))
@@ -1091,20 +1115,33 @@ fn apply_range(segment: &mut MediaSegment, range: &str) -> Result<()> {
     Ok(())
 }
 
-fn media_type(source_type: Option<&str>, codecs: Option<&str>) -> Option<MediaType> {
-    if matches!(codecs, Some("stpp" | "wvtt")) {
-        return Some(MediaType::Subtitles);
-    }
-    let value = source_type.unwrap_or_default();
-    match value.split('/').next().unwrap_or_default() {
-        "audio" => Some(MediaType::Audio),
-        "text" => Some(MediaType::Subtitles),
+pub(crate) fn is_stpp(codec: &str) -> bool {
+    codec
+        .split('.')
+        .next()
+        .is_some_and(|id| id.eq_ignore_ascii_case("stpp"))
+}
+
+fn media_type(
+    source_type: Option<&str>,
+    mime: Option<&str>,
+    codecs: Option<&str>,
+) -> Option<MediaType> {
+    match source_type.and_then(|value| value.split('/').next()) {
+        Some("audio") => Some(MediaType::Audio),
+        Some("video") => None,
+        Some("text") => Some(MediaType::Subtitles),
+        _ if mime == Some("application/ttml+xml")
+            || codecs.is_some_and(|c| is_stpp(c) || c == "wvtt") =>
+        {
+            Some(MediaType::Subtitles)
+        }
         _ => None,
     }
 }
 
-fn extension_from_mime(mime_type: Option<&str>, forces_subtitle_role: bool) -> Option<String> {
-    if forces_subtitle_role && mime_type.is_some_and(|value| value.contains("ttml")) {
+fn extension_from_mime(mime_type: Option<&str>, subtitle: bool) -> Option<String> {
+    if subtitle && mime_type.is_some_and(|value| value.contains("ttml")) {
         return Some("ttml".to_string());
     }
     mime_type.and_then(|value| value.split('/').nth(1).map(str::to_string))

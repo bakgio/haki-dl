@@ -173,9 +173,12 @@ impl HlsParser {
             push_allow_hls_multi_ext_map_warning(config);
             let apply = match config.custom_hls_scope {
                 crate::CustomHlsScope::All => true,
-                crate::CustomHlsScope::Audio => stream.media_type == Some(MediaType::Audio),
+                crate::CustomHlsScope::Audio => {
+                    stream.media_type == Some(MediaType::Audio) || audio_only_variant(stream)
+                }
                 crate::CustomHlsScope::Video => {
                     matches!(stream.media_type, None | Some(MediaType::Video))
+                        && !audio_only_variant(stream)
                 }
             };
             if !loaded.text.starts_with("#EXTM3U") || is_master_playlist(&loaded.text) {
@@ -658,6 +661,27 @@ fn stream_refresh_identity_matches(left: &Stream, right: &Stream) -> bool {
 fn is_master_playlist(text: &str) -> bool {
     text.lines()
         .any(|line| line.trim_start().starts_with("#EXT-X-STREAM-INF:"))
+}
+
+// Infer the scope only for unambiguous, standalone audio variants.
+// Mixed or unspecified codec lists retain the primary video scope.
+fn audio_only_variant(stream: &Stream) -> bool {
+    const AUDIO: &[&str] = &[
+        "mp4a", "ac-3", "ec-3", "ec+3", "alac", "flac", "opus", "mp3", "dtsc", "dtse", "dtsh",
+        "dtsl", "mha1", "mha2", "mhm1", "mhm2",
+    ];
+    stream.media_type.is_none()
+        && stream.resolution.is_none()
+        && stream.frame_rate.is_none()
+        && stream.video_range.is_none()
+        && stream.video_id.is_none()
+        && stream.audio_id.is_none()
+        && stream.codecs.as_deref().is_some_and(|codecs| {
+            codecs.split(',').all(|codec| {
+                let id = codec.trim().split('.').next().unwrap_or_default();
+                AUDIO.iter().any(|audio| audio.eq_ignore_ascii_case(id))
+            })
+        })
 }
 
 fn deduplicate_master_streams(streams: Vec<Stream>) -> Vec<Stream> {

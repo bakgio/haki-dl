@@ -180,6 +180,9 @@ pub struct LiveOptionEffects {
 
 /// Synchronizes streams by trimming each stream to the live startup window.
 pub fn sync_live_startup_windows(streams: &mut [Stream], take_last_count: i32) {
+    if sync_dash_startup(streams, take_last_count.max(1) as usize) {
+        return;
+    }
     for s in streams.iter_mut() {
         if let Some(p) = s.playlist.as_mut().filter(|p| p.media_parts.len() > 1) {
             let media_segments = p
@@ -243,6 +246,78 @@ pub fn sync_live_startup_windows(streams: &mut [Stream], take_last_count: i32) {
             p.select_initialization();
         }
     }
+}
+
+// DASH sequence numbers restart at period boundaries. Work in presentation
+// time and keep whole overlapping segments when audio and video differ.
+fn sync_dash_startup(streams: &mut [Stream], take: usize) -> bool {
+    let mut windows = Vec::new();
+    let mut common = f64::NEG_INFINITY;
+    for (i, p) in streams
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| Some((i, s.playlist.as_ref()?)))
+    {
+        if p.segments_count() == 0 {
+            continue;
+        }
+        if !p.is_live || p.sections.is_empty() || p.sections.values().any(|s| s.period.is_none()) {
+            return false;
+        }
+        let mut tail = Vec::new();
+        let mut longest = 0.0_f64;
+        for seg in p
+            .media_parts
+            .iter()
+            .flat_map(|part| &part.media_segments)
+            .rev()
+            .take(take)
+        {
+            let Some((_, start)) = p.segment_time(seg.index) else {
+                return false;
+            };
+            longest = longest.max(seg.duration);
+            tail.push((seg.index, start, start + seg.duration));
+        }
+        // Do not fill the window with expired segments from an older period.
+        let Some(&(_, _, end)) = tail.first() else {
+            continue;
+        };
+        let earliest = end - longest * take as f64;
+        tail.retain(|&(_, start, _)| start + 1e-9 >= earliest);
+        if let Some(&(_, start, _)) = tail.last() {
+            common = common.max(start);
+        }
+        windows.push((i, tail));
+    }
+    for (i, tail) in windows {
+        let Some(p) = streams[i].playlist.as_mut() else {
+            continue;
+        };
+        let keep = tail
+            .into_iter()
+            .filter(|&(_, _, end)| end > common)
+            .map(|(index, _, _)| index)
+            .collect::<std::collections::HashSet<_>>();
+        for part in &mut p.media_parts {
+            if let Some(first) = part.media_segments.first()
+                && let Some((&0, section)) = p.sections.range_mut(..=first.index).next_back()
+            {
+                let skipped = part
+                    .media_segments
+                    .iter()
+                    .take_while(|s| !keep.contains(&s.index))
+                    .count();
+                section
+                    .segment_times
+                    .drain(..skipped.min(section.segment_times.len()));
+            }
+            part.media_segments.retain(|seg| keep.contains(&seg.index));
+        }
+        p.media_parts.retain(|part| !part.media_segments.is_empty());
+        p.select_initialization();
+    }
+    true
 }
 
 pub(crate) mod catchup;
@@ -369,6 +444,7 @@ pub fn filter_new_live_segments(
             }
         }
     }
+    let first_index = part.media_segments.first().map_or(0, |s| s.index);
     let mut new_segments = part.media_segments.split_off(start);
     if let Some(last) = new_segments.last() {
         state.tracking.last = Some(SourceIdentity::new(last));
@@ -383,7 +459,8 @@ pub fn filter_new_live_segments(
     let mut boundaries = std::collections::BTreeMap::new();
     let mut previous_boundary = None;
     for (i, segment) in new_segments.iter_mut().enumerate() {
-        let section = playlist.sections.range(..=segment.index).next_back();
+        let original = segment.index;
+        let section = playlist.sections.range(..=original).next_back();
         if (state.refreshed_segments != 0 || i != 0) && segment.index <= state.max_index {
             segment.index = state
                 .max_index
@@ -394,7 +471,15 @@ pub fn filter_new_live_segments(
         if let Some((&key, section)) = section
             && previous_boundary != Some(key)
         {
-            boundaries.insert(segment.index, section.clone());
+            let mut section = section.clone();
+            if section.period.is_some() {
+                let base = if key == 0 { first_index } else { key };
+                let skip = original.saturating_sub(base).max(0) as usize;
+                section
+                    .segment_times
+                    .drain(..skip.min(section.segment_times.len()));
+            }
+            boundaries.insert(segment.index, section);
             previous_boundary = Some(key);
         }
     }

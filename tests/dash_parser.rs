@@ -765,7 +765,8 @@ fn dash_static_periods_with_same_stream_merge_into_parts() -> Result<(), Box<dyn
 }
 
 #[test]
-fn dash_static_periods_with_same_last_url_extend_duration() -> Result<(), Box<dyn Error>> {
+fn dash_static_periods_with_same_resource_remain_independently_selectable()
+-> Result<(), Box<dyn Error>> {
     let mpd = r#"<MPD mediaPresentationDuration="PT4S">
   <Period id="p0" duration="PT2S">
     <AdaptationSet mimeType="video/mp4">
@@ -794,9 +795,14 @@ fn dash_static_periods_with_same_last_url_extend_duration() -> Result<(), Box<dy
         .ok_or("missing playlist")?;
 
     assert_eq!(parsed.streams.len(), 1);
-    assert_eq!(playlist.media_parts.len(), 1);
-    assert_eq!(playlist.segments_count(), 1);
-    assert_eq!(playlist.media_parts[0].media_segments[0].duration, 4.0);
+    assert_eq!(playlist.media_parts.len(), 2);
+    assert_eq!(playlist.segments_count(), 2);
+    for id in [0, 1] {
+        let mut tracks = parsed.streams.clone();
+        haki_dl::vod::drop_parts(&mut tracks, &[id])?;
+        assert_eq!(tracks[0].total_duration(), Some(2.));
+        assert_eq!(haki_dl::vod::list_parts(&tracks)?[0].id, 1 - id);
+    }
     Ok(())
 }
 

@@ -40,6 +40,16 @@ impl DashTimeline {
             || options.custom_range.is_some()
             || streams.iter().filter_map(|s| s.playlist.as_ref()).any(|p| {
                 p.sections.len() > 1
+                    || p.media_parts.iter().any(|part| {
+                        let mut expected = 0.;
+                        part.media_segments.iter().any(|seg| {
+                            let gap = p
+                                .segment_time(seg.index)
+                                .is_some_and(|(local, _)| (local - expected).abs() > 0.0005);
+                            expected += seg.duration;
+                            gap
+                        })
+                    })
                     || p.sections.values().any(|s| {
                         s.period.as_ref().is_some_and(|period| {
                             period.presentation_time_offset != 0. || period.start > 0.
