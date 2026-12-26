@@ -1,5 +1,7 @@
 //! DASH MPD parsing.
 
+mod index;
+
 use crate::datetime::{parse_manifest_timestamp, parse_manifest_timestamp_millis};
 use crate::error::{Error, Result};
 use crate::manifest::{
@@ -211,7 +213,15 @@ impl DashParser {
                             .and_then(|s| s.parse::<f64>().ok())
                             .unwrap_or_default()
                             / scale;
+                        let base = segment_base_for(adaptation, representation);
                         let period = crate::manifest::DashPeriod {
+                            index_range: base
+                                .and_then(|b| attr(b, "indexRange"))
+                                .and_then(index::range),
+                            initialization_range: base
+                                .and_then(|b| first_child(b, "Initialization"))
+                                .and_then(|i| attr(i, "range"))
+                                .and_then(index::range),
                             id: period_id.clone(),
                             start: period_start,
                             duration: period_duration,
@@ -279,6 +289,20 @@ impl DashParser {
             }
         }
         self.process_stream_urls(streams, config)?;
+        Ok(())
+    }
+
+    /// Resolve flat single-file segment indexes for selected VOD representations.
+    ///
+    /// Call after URL processing and before clipping. Unsupported or unavailable
+    /// indexes leave the original whole-file addressing intact.
+    pub async fn resolve_segment_indexes(
+        &self,
+        streams: &mut [Stream],
+        client: &crate::http::DefaultHttpClient,
+        config: &ParserConfig,
+    ) -> Result<()> {
+        index::resolve_selected(streams, &client.async_client().await?, config).await;
         Ok(())
     }
 
@@ -423,14 +447,31 @@ impl DashParser {
         clock: PeriodClock,
         playlist: &mut Playlist,
     ) -> Result<()> {
-        if let Some(segment_base) = first_child(representation, "SegmentBase") {
+        if let Some(segment_base) = segment_base_for(adaptation, representation) {
             self.parse_segment_base(segment_base, base_url, period_duration, playlist)?;
         }
         if let Some(segment_list) = first_child(representation, "SegmentList") {
             self.parse_segment_list(segment_list, base_url, playlist)?;
+        } else if !has_addressing(representation)
+            && let Some(list) = first_child(adaptation, "SegmentList")
+        {
+            let mut inherited = playlist.clone();
+            self.parse_segment_list(list, base_url, &mut inherited)?;
+            let part = &inherited.media_parts[0];
+            // Do not replace a complete representation with an incomplete fallback list.
+            if !part.media_segments.is_empty()
+                && period_duration.is_none_or(|d| {
+                    part.total_duration() == 0.0 || part.total_duration() + 0.001 >= d
+                })
+            {
+                *playlist = inherited;
+            }
         }
-        if let Some(segment_template) = first_child(representation, "SegmentTemplate")
-            .or_else(|| first_child(adaptation, "SegmentTemplate"))
+        if let Some(segment_template) =
+            first_child(representation, "SegmentTemplate").or_else(|| {
+                first_child(adaptation, "SegmentTemplate")
+                    .filter(|_| !has_addressing(representation))
+            })
         {
             let outer = first_child(adaptation, "SegmentTemplate").unwrap_or(segment_template);
             self.parse_segment_template(
@@ -485,6 +526,9 @@ impl DashParser {
         }
         let timescale =
             parse_optional_i32(attr(segment_list, "timescale"), "SegmentList timescale", 1)? as f64;
+        if timescale <= 0.0 {
+            return Err(Error::protocol("invalid SegmentList timescale"));
+        }
         let duration =
             parse_optional_i64(attr(segment_list, "duration"), "SegmentList duration", 0)? as f64;
         for (index, segment_url) in children(segment_list, "SegmentURL").enumerate() {
@@ -837,6 +881,21 @@ fn stream_identity(stream: &Stream) -> String {
     )
 }
 
+fn has_addressing(node: roxmltree::Node<'_, '_>) -> bool {
+    ["SegmentList", "SegmentBase", "SegmentTemplate"]
+        .iter()
+        .any(|name| first_child(node, name).is_some())
+}
+
+fn segment_base_for<'a>(
+    adaptation: roxmltree::Node<'a, 'a>,
+    representation: roxmltree::Node<'a, 'a>,
+) -> Option<roxmltree::Node<'a, 'a>> {
+    first_child(representation, "SegmentBase").or_else(|| {
+        first_child(adaptation, "SegmentBase").filter(|_| !has_addressing(representation))
+    })
+}
+
 fn dash_group_id(representation: roxmltree::Node<'_, '_>) -> Option<String> {
     let mut id = attr(representation, "id").map(str::to_string)?;
     if let Some(volume_adjust) = attr(representation, "volumeAdjust") {
@@ -1059,7 +1118,14 @@ fn apply_range(segment: &mut MediaSegment, range: &str) -> Result<()> {
         .parse::<i64>()
         .map_err(|_| Error::protocol("range stop is invalid"))?;
     segment.start_range = Some(start);
-    segment.expected_length = Some(stop - start + 1);
+    if start < 0 || stop < start {
+        return Err(Error::protocol("invalid DASH range"));
+    }
+    segment.expected_length = Some(
+        (stop - start)
+            .checked_add(1)
+            .ok_or_else(|| Error::protocol("DASH range overflow"))?,
+    );
     Ok(())
 }
 

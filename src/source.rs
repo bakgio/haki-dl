@@ -27,6 +27,8 @@ pub enum LoadedSourceKind {
     HttpLiveTs,
     /// Direct binary input that is not a supported streaming manifest.
     BinaryData,
+    /// Extended M3U channel list.
+    Iptv,
 }
 
 impl LoadedSourceKind {
@@ -36,13 +38,14 @@ impl LoadedSourceKind {
             Self::Hls => ExtractorType::Hls,
             Self::Dash => ExtractorType::MpegDash,
             Self::Mss => ExtractorType::Mss,
-            Self::HttpLiveTs => ExtractorType::HttpLive,
+            Self::Iptv | Self::HttpLiveTs => ExtractorType::HttpLive,
             Self::BinaryData => ExtractorType::HttpLive,
         }
     }
 
     fn raw_file_name(self) -> &'static str {
         match self {
+            Self::Iptv => "raw.m3u",
             Self::Hls => "raw.m3u8",
             Self::Dash => "raw.mpd",
             Self::Mss => "raw.ism",
@@ -246,7 +249,11 @@ fn n_utf8_text_file_bytes(text: &str) -> Vec<u8> {
 fn detect_source_kind(text: &str) -> Result<LoadedSourceKind> {
     let trimmed = text.trim();
     if trimmed.starts_with("#EXTM3U") {
-        Ok(LoadedSourceKind::Hls)
+        Ok(if crate::iptv::is_channel_list(trimmed) {
+            LoadedSourceKind::Iptv
+        } else {
+            LoadedSourceKind::Hls
+        })
     } else if trimmed.contains("</MPD>") && trimmed.contains("<MPD") {
         Ok(LoadedSourceKind::Dash)
     } else if trimmed.contains("</SmoothStreamingMedia>")

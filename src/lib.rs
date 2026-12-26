@@ -1,4 +1,4 @@
-//! Download and record HLS, DASH, and Smooth Streaming (MSS) streams.
+//! Download and record HLS, DASH, Smooth Streaming (MSS) and IPTV channels.
 //!
 //! Create a [`DownloadRequest`] from a manifest URL, local path, or direct media
 //! URL. [`DownloadClient::prepare`] creates a session without starting a download.
@@ -12,12 +12,22 @@
 //! receive events during the download, or use a [`CancellationToken`] to stop it.
 //! See [`cli`] for command-line usage and the mapping from flags to Rust options.
 //!
+//! Use [`iptv::parse`] to inspect an extended M3U list offline. Select channels
+//! by identifier with [`StreamSelector::ExplicitIds`]. Automatic selection uses
+//! the first remaining channel. HLS variables are resolved per playlist.
+//!
+//! Finite HTTP downloads with a strong entity tag and known size can keep a
+//! hidden partial file on interruption. A retry appends only after the server
+//! confirms the same entity and exact remaining byte range.
+//!
 //! # Updating existing integrations
 //!
 //! [`DownloadOptions`] now exposes transport, recording and section controls.
 //! [`StreamFilter`] can select individual DASH periods. [`Playlist`] retains
 //! section boundaries, [`Stream`] records all recognized roles, and
 //! [`EncryptionInfo`] preserves optional HLS key-format attributes.
+//! [`LiveStreamState`] keeps a recording cursor across sequence resets.
+//! Match [`source::LoadedSourceKind::Iptv`] when handling source kinds.
 //! Code that lists every field in a struct literal must supply these fields
 //! or end the literal with `..Default::default()`. When matching a struct,
 //! use `..` to ignore fields you do not consume.
@@ -50,12 +60,14 @@ pub mod decrypt;
 pub mod download;
 pub mod error;
 pub mod event;
+mod file_path;
 mod fragment;
 pub mod hardening;
 pub mod hls;
 pub mod http;
 #[cfg(feature = "cli")]
 mod interactive_prompt;
+pub mod iptv;
 pub mod live;
 pub mod manifest;
 mod media_info;
@@ -73,6 +85,7 @@ pub mod source;
 mod stream_label;
 pub mod subtitle;
 pub mod traits;
+mod transfer;
 pub mod vod;
 
 pub use api::{DownloadClient, DownloadRequest, LiveRecorder, ProgressCallback};

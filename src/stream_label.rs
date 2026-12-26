@@ -5,6 +5,16 @@ use std::collections::BTreeSet;
 use crate::manifest::{EncryptionMethod, MediaType, RoleType, Stream};
 
 pub(crate) fn stream_short_label(stream: &Stream) -> String {
+    if stream.playlist.is_none() && stream.id.starts_with("channel-") {
+        return compact_label(
+            "IPTV",
+            [
+                stream.name.clone(),
+                stream.group_title.clone(),
+                stream.language.clone(),
+            ],
+        );
+    }
     match stream.media_type {
         Some(MediaType::Audio) => compact_label(
             "Aud",
@@ -40,6 +50,16 @@ pub(crate) fn stream_short_label(stream: &Stream) -> String {
 }
 
 pub(crate) fn stream_full_label(stream: &Stream) -> String {
+    if stream.playlist.is_none() && stream.id.starts_with("channel-") {
+        return compact_label(
+            "IPTV",
+            [
+                stream.name.clone(),
+                stream.group_title.clone(),
+                stream.language.clone(),
+            ],
+        );
+    }
     match stream.media_type {
         Some(MediaType::Audio) => compact_label_with_encryption(
             "Aud",
@@ -91,6 +111,16 @@ pub(crate) fn stream_full_label(stream: &Stream) -> String {
 }
 
 pub(crate) fn stream_download_label(stream: &Stream) -> String {
+    if stream.playlist.is_none() && stream.id.starts_with("channel-") {
+        return compact_label(
+            "IPTV",
+            [
+                stream.name.clone(),
+                stream.group_title.clone(),
+                stream.language.clone(),
+            ],
+        );
+    }
     match stream.media_type {
         Some(MediaType::Audio) => compact_label(
             "Aud",

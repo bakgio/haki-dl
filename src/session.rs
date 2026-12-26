@@ -1,6 +1,8 @@
 //! Session state models.
 
 mod key_resolution;
+mod output;
+use output::{cleanup_mux_inputs, finalize_mux_output_path, install_processed_file};
 
 use key_resolution::{
     preferred_decrypt_kid, select_supplied_decrypt_key, stream_encryption_segments,
@@ -305,7 +307,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     )?;
     if !matches!(
         loaded.kind,
-        LoadedSourceKind::HttpLiveTs | LoadedSourceKind::BinaryData
+        LoadedSourceKind::Iptv | LoadedSourceKind::HttpLiveTs | LoadedSourceKind::BinaryData
     ) {
         ensure_session_save_name(&mut request.options, &request.input);
     }
@@ -317,7 +319,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     }
     if matches!(
         loaded.kind,
-        LoadedSourceKind::HttpLiveTs | LoadedSourceKind::BinaryData
+        LoadedSourceKind::Iptv | LoadedSourceKind::HttpLiveTs | LoadedSourceKind::BinaryData
     ) && (opts.vod_list_parts
         || !opts.vod_drop_parts.is_empty()
         || opts.vod_select_parts == Some(true))
@@ -329,9 +331,9 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     let dirs = prepare_work_directories(&request.options)?;
     if matches!(
         loaded.kind,
-        LoadedSourceKind::HttpLiveTs | LoadedSourceKind::BinaryData
+        LoadedSourceKind::Iptv | LoadedSourceKind::HttpLiveTs | LoadedSourceKind::BinaryData
     ) {
-        if !is_http_url(&loaded.original_url) {
+        if loaded.kind != LoadedSourceKind::Iptv && !is_http_url(&loaded.original_url) {
             return Err(Error::config("direct binary input requires HTTP"));
         }
         if !opts.skip_download
@@ -345,6 +347,19 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             return Err(Error::config(
                 "Range, mux, decryption, and save-pattern options do not apply to binary direct downloads.",
             ));
+        }
+        if loaded.kind == LoadedSourceKind::Iptv {
+            return execute_iptv(
+                &loaded,
+                &request,
+                &config,
+                &session_http_client,
+                &dirs,
+                &log_plan,
+                events,
+                emitted_event_count,
+            )
+            .await;
         }
         if request.options.write_meta_json {
             let stream = direct_http_live_stream(&loaded.final_url, &loaded.original_url);
@@ -378,14 +393,16 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         return Ok(events);
     }
 
-    let mut manifest = parse_loaded_manifest(
-        &loaded.text,
-        loaded.kind,
-        &loaded.final_url,
-        &config,
-        &transport,
-    )
-    .await?;
+    let mut manifest = request
+        .cancellation_token
+        .until_cancelled(parse_loaded_manifest(
+            &loaded.text,
+            loaded.kind,
+            &loaded.final_url,
+            &config,
+            &transport,
+        ))
+        .await??;
     push_parser_diagnostics(&mut events, &log_plan, request.options.log_level, &config).await;
     for warning in &manifest.warnings {
         events.push(ProgressEvent::Warning {
@@ -435,9 +452,13 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         .await;
         match loaded.kind {
             LoadedSourceKind::Hls => {
-                hls_parser_for_transport(&transport)
-                    .fetch_playlists(&mut selected, &mut config)
-                    .await?;
+                request
+                    .cancellation_token
+                    .until_cancelled(
+                        hls_parser_for_transport(&transport)
+                            .fetch_playlists(&mut selected, &mut config),
+                    )
+                    .await??;
             }
             LoadedSourceKind::Dash => {
                 DashParser::new().process_stream_urls(&mut selected, &config)?;
@@ -448,6 +469,17 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             LoadedSourceKind::BinaryData => {}
             _ => {}
         }
+        push_parser_diagnostics(&mut events, &log_plan, request.options.log_level, &config).await;
+    }
+    if loaded.kind == LoadedSourceKind::Dash && request.options.custom_range.is_some() {
+        request
+            .cancellation_token
+            .until_cancelled(DashParser::new().resolve_segment_indexes(
+                &mut selected,
+                &transport,
+                &config,
+            ))
+            .await??;
         push_parser_diagnostics(&mut events, &log_plan, request.options.log_level, &config).await;
     }
     let selected_is_live = selected.iter().any(stream_is_live);
@@ -674,19 +706,23 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         &mut emitted_event_count,
     )?;
     let realtime_hooks = realtime_decrypt_hooks(&request.options, &request.cancellation_token);
-    let (download_result, download_events) = DownloadScheduler::new()
-        .download_streams_with_first_media_probe_and_http_client_capture_with_hooks(
-            &selected,
-            &dirs.temp_root,
-            &dirs.save_dir,
-            &request.options,
-            &config.headers,
-            loaded.kind == LoadedSourceKind::Mss,
-            &session_http_client,
-            progress_callback.as_ref(),
-            &realtime_hooks,
+    let (download_result, download_events) = request
+        .cancellation_token
+        .until_cancelled(
+            DownloadScheduler::new()
+                .download_streams_with_first_media_probe_and_http_client_capture_with_hooks(
+                    &selected,
+                    &dirs.temp_root,
+                    &dirs.save_dir,
+                    &request.options,
+                    &config.headers,
+                    loaded.kind == LoadedSourceKind::Mss,
+                    &session_http_client,
+                    progress_callback.as_ref(),
+                    &realtime_hooks,
+                ),
         )
-        .await;
+        .await?;
     append_extra_log_events(&log_plan, &download_events).await;
     events.extend(download_events);
     emitted_event_count = events.len();
@@ -1767,6 +1803,7 @@ fn source_content_label(kind: LoadedSourceKind) -> &'static str {
         LoadedSourceKind::Hls => "HTTP Live Streaming",
         LoadedSourceKind::Dash => "Dynamic Adaptive Streaming over HTTP",
         LoadedSourceKind::Mss => "Microsoft Smooth Streaming",
+        LoadedSourceKind::Iptv => "IPTV M3U",
         LoadedSourceKind::HttpLiveTs => "HTTP Live MPEG2-TS",
         LoadedSourceKind::BinaryData => "Binary Data",
     }
@@ -2024,8 +2061,8 @@ fn record_live_downloaded_durations(
         events.push(ProgressEvent::LiveRefresh {
             stream_id: Some(live_stream_task_id(stream, stream_index)),
             label: Some(stream_short_label(stream)),
-            refreshed_duration: Duration::from_secs(state.refreshed_duration_secs),
-            recorded_duration: Duration::from_secs(state.recorded_duration_secs),
+            refreshed_duration: state.refreshed_duration(),
+            recorded_duration: state.recorded_duration(),
             recorded_segments,
             total_segments,
             is_waiting: recorded_segments >= total_segments,
@@ -2254,6 +2291,7 @@ async fn apply_media_info_decisions(
         .ffmpeg_binary_path
         .clone()
         .ok_or_else(|| Error::config("ffmpeg runtime tool was not found"))?;
+    let mut supports_dv = None;
     for (index, (stream, result)) in streams.iter_mut().zip(results.iter_mut()).enumerate() {
         let media_infos = if result.media_infos.is_empty() {
             probe_download_media_info(stream, result, source_kind, &ffmpeg).await?
@@ -2270,7 +2308,17 @@ async fn apply_media_info_decisions(
             )
             .await;
         }
-        apply_change_spec_info(stream, result, options, &media_infos, events);
+        if supports_dv.is_none() && media_infos.iter().any(|i| i.dolby_vision) {
+            supports_dv = Some(crate::media_info::supports_dolby_vision(&ffmpeg).await);
+        }
+        apply_change_spec_info(
+            stream,
+            result,
+            options,
+            &media_infos,
+            supports_dv.unwrap_or(false),
+            events,
+        );
         result.media_infos = media_infos;
         result.output_path = planned_output_path(save_dir, stream, index, options);
     }
@@ -2320,12 +2368,14 @@ fn apply_change_spec_info(
     result: &mut StreamDownloadResult,
     options: &mut DownloadOptions,
     media_infos: &[MediaInfo],
+    supports_dv: bool,
     events: &mut Vec<ProgressEvent>,
 ) {
     if media_infos.is_empty() {
         return;
     }
-    if !options.binary_merge && media_infos.iter().any(|info| info.dolby_vision) {
+    let legacy_dv = !supports_dv && media_infos.iter().any(|info| info.dolby_vision);
+    if legacy_dv && !options.binary_merge {
         options.binary_merge = true;
         result.binary_merge_required = true;
         events.push(ProgressEvent::Warning {
@@ -2333,7 +2383,12 @@ fn apply_change_spec_info(
                 .to_string(),
         });
     }
-    if options.mux_after_done.is_some() && media_infos.iter().any(|info| info.dolby_vision) {
+    if legacy_dv
+        && options
+            .mux_after_done
+            .as_ref()
+            .is_some_and(|mux| mux.muxer == MuxerKind::Ffmpeg)
+    {
         options.mux_after_done = None;
         events.push(ProgressEvent::Warning {
             message: "Dolby Vision content is detected, mux after done is automatically disabled"
@@ -2400,6 +2455,7 @@ async fn download_live_refreshes(
     let mut live_pipe_session = live_pipe_session;
     let mut refresh_wait_seconds =
         compute_live_wait_seconds(base_streams, request.options.live_wait_time);
+    let mut timeouts = crate::live::live_timeouts(base_streams, &request.options);
     let mut last_new = Instant::now();
     while states.iter().any(|state| !state.record_limit_reached) {
         request.cancellation_token.check()?;
@@ -2412,14 +2468,18 @@ async fn download_live_refreshes(
             let mut attempt = 0_usize;
             loop {
                 attempt = attempt.saturating_add(1);
-                match refresh_live_streams(
-                    &mut refreshed_streams,
-                    source_kind,
-                    request,
-                    config,
-                    transport,
+                match tokio::time::timeout(
+                    timeouts.0,
+                    refresh_live_streams(
+                        &mut refreshed_streams,
+                        source_kind,
+                        request,
+                        config,
+                        transport,
+                    ),
                 )
                 .await
+                .unwrap_or_else(|_| Err(Error::http("live refresh timed out")))
                 {
                     Ok(()) => break,
                     Err(error) if attempt < LIVE_REFRESH_RETRY_ATTEMPTS => {
@@ -2440,6 +2500,7 @@ async fn download_live_refreshes(
             }
             Ok::<(), Error>(())
         };
+        let refresh = async { request.cancellation_token.until_cancelled(refresh).await? };
         if let Some(limit) = remaining() {
             match tokio::time::timeout(limit, refresh).await {
                 Ok(result) => result?,
@@ -2457,6 +2518,7 @@ async fn download_live_refreshes(
         retry_events.extend(parser_diagnostic_events(config));
         refresh_wait_seconds =
             compute_live_wait_seconds(&refreshed_streams, request.options.live_wait_time);
+        timeouts = crate::live::live_timeouts(&refreshed_streams, &request.options);
         let mut batches = Vec::new();
         for (stream_index, (stream, state)) in refreshed_streams
             .iter_mut()
@@ -2486,7 +2548,6 @@ async fn download_live_refreshes(
             batches.push(LiveQueuedSegments {
                 stream_index,
                 stream: stream.clone(),
-                state: state.clone(),
                 events: queued_events,
             });
         }
@@ -2499,17 +2560,33 @@ async fn download_live_refreshes(
         for batch in &batches {
             events.extend(batch.events.clone());
         }
-        let downloaded = download_live_batches(
-            &mut batches,
-            request,
-            source_kind,
-            dirs,
-            &config.headers,
-            &http_client,
-            &output_paths,
-            events,
-        )
-        .await?;
+        let download = request
+            .cancellation_token
+            .until_cancelled(download_live_batches(
+                &mut batches,
+                request,
+                source_kind,
+                dirs,
+                &config.headers,
+                &http_client,
+                &output_paths,
+                events,
+                timeouts,
+            ));
+        let downloaded = if let Some(limit) = remaining() {
+            match tokio::time::timeout(limit, download).await {
+                Ok(result) => result??,
+                Err(_) => {
+                    events.push(ProgressEvent::Log {
+                        level: LogLevel::Info,
+                        message: "Live idle timeout reached".into(),
+                    });
+                    break;
+                }
+            }
+        } else {
+            download.await??
+        };
         if let Some(session) = live_pipe_session.as_deref_mut() {
             stream_indexed_downloads_to_live_pipe(
                 &downloaded,
@@ -2554,14 +2631,12 @@ async fn download_live_refreshes(
 struct LiveQueuedSegments {
     stream_index: usize,
     stream: Stream,
-    state: LiveStreamState,
     events: Vec<ProgressEvent>,
 }
 
 struct LiveDownloadedBatch {
     stream_index: usize,
     stream: Stream,
-    state: LiveStreamState,
     result: StreamDownloadResult,
 }
 
@@ -2575,16 +2650,16 @@ async fn download_live_batches(
     http_client: &reqwest::Client,
     output_paths: &[PathBuf],
     events: &mut Vec<ProgressEvent>,
+    timeouts: (Duration, Duration),
 ) -> Result<Vec<LiveDownloadedBatch>> {
     clean_ad_segments_in_batches(batches, &request.options.ad_keywords)?;
     let shared_events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let emitter = DownloadEventEmitter::default();
+    let emitter = DownloadEventEmitter::default().with_live_timeouts(timeouts);
     let realtime_hooks = realtime_decrypt_hooks(&request.options, &request.cancellation_token);
     let mut handles = tokio::task::JoinSet::new();
     for batch in batches.iter() {
         let scheduler = DownloadScheduler::new();
         let stream = batch.stream.clone();
-        let state = batch.state.clone();
         let stream_index = batch.stream_index;
         let dirs = dirs.clone();
         let options = request.options.clone();
@@ -2616,7 +2691,6 @@ async fn download_live_batches(
             result.map(|result| LiveDownloadedBatch {
                 stream_index,
                 stream,
-                state,
                 result,
             })
         });
@@ -2668,19 +2742,14 @@ fn record_live_downloaded_indexed(
         let Some(state) = states.get_mut(item.stream_index) else {
             continue;
         };
-        let recorded_duration_secs = state.recorded_duration_secs;
-        let recorded_segments = state.recorded_segments;
-        *state = item.state.clone();
-        state.recorded_duration_secs = recorded_duration_secs;
-        state.recorded_segments = recorded_segments;
         let segments = stream_media_segments(&item.stream);
         add_recorded_duration(state, &segments);
         let (recorded_segments, total_segments) = live_display_segment_counts(&item.stream, state);
         events.push(ProgressEvent::LiveRefresh {
             stream_id: Some(item.result.stream_id.clone()),
             label: Some(stream_short_label(&item.stream)),
-            refreshed_duration: Duration::from_secs(state.refreshed_duration_secs),
-            recorded_duration: Duration::from_secs(state.recorded_duration_secs),
+            refreshed_duration: state.refreshed_duration(),
+            recorded_duration: state.recorded_duration(),
             recorded_segments,
             total_segments,
             is_waiting: recorded_segments >= total_segments,
@@ -2709,7 +2778,7 @@ async fn refresh_live_streams(
             let loaded = reload_live_manifest(source_kind, request, config, transport).await?;
             MssParser::new().refresh_streams(streams, &loaded.text, &loaded.final_url, config)
         }
-        LoadedSourceKind::HttpLiveTs => Ok(()),
+        LoadedSourceKind::Iptv | LoadedSourceKind::HttpLiveTs => Ok(()),
         LoadedSourceKind::BinaryData => Ok(()),
     }
 }
@@ -2883,7 +2952,7 @@ async fn append_files(files: &[PathBuf], output_path: &Path) -> Result<()> {
     }
     let mut output = tokio::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .append(true) // The staged prefix, if present, was validated against the server.
         .open(output_path)
         .await?;
     for file in files {
@@ -2891,6 +2960,138 @@ async fn append_files(files: &[PathBuf], output_path: &Path) -> Result<()> {
         tokio::io::copy(&mut input, &mut output).await?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_iptv(
+    loaded: &crate::source::LoadedSource,
+    request: &DownloadRequest,
+    config: &ParserConfig,
+    session_http_client: &reqwest::Client,
+    dirs: &WorkDirectories,
+    log_plan: &LogFilePlan,
+    mut events: Vec<ProgressEvent>,
+    mut emitted_event_count: usize,
+) -> Result<Vec<ProgressEvent>> {
+    let opts = &request.options;
+    let progress_callback = &request.progress_callback;
+    let channels = crate::iptv::parse(&loaded.text, &loaded.final_url, config)?;
+    if opts.sub_only
+        || !opts.select_audio.is_empty()
+        || !opts.select_subtitle.is_empty()
+        || request.stream_selector == StreamSelector::SubtitlesOnly
+    {
+        return Err(Error::config("IPTV selection requires a video filter"));
+    }
+    let available = apply_drop_filter_list(channels.clone(), &opts.drop_video)?;
+    let chosen = match &request.stream_selector {
+        StreamSelector::ExplicitIds(ids) => available
+            .into_iter()
+            .filter(|s| ids.iter().any(|id| stream_matches_id(s, id)))
+            .collect(),
+        StreamSelector::Auto => available.into_iter().take(1).collect(),
+        _ if opts.auto_select => available.into_iter().take(1).collect(),
+        _ if !opts.select_video.is_empty() => {
+            apply_keep_filter_list(&available, &opts.select_video)?
+        }
+        _ => select_streams_interactively(&available, opts)?,
+    };
+    if chosen.is_empty() {
+        return Err(Error::config("no IPTV channels selected"));
+    }
+    if opts.write_meta_json {
+        write_source_sidecars(&dirs.temp_root, &loaded.raw_files, &channels).await?;
+        write_raw_files(
+            &BTreeMap::from([("meta_selected.json".into(), streams_metadata_json(&chosen))]),
+            &dirs.temp_root,
+        )
+        .await?;
+    }
+    events.push(ProgressEvent::ManifestParsed {
+        stream_count: channels.len(),
+    });
+    push_extracted_stream_logs(&mut events, log_plan, opts.log_level, &channels).await;
+    for stream in &chosen {
+        events.push(ProgressEvent::StreamSelected {
+            stream_id: stream_identity(stream),
+        });
+    }
+    push_selected_stream_logs(&mut events, log_plan, opts.log_level, &chosen).await;
+    emit_new_progress_events(
+        &events,
+        progress_callback.as_ref(),
+        &mut emitted_event_count,
+    )?;
+    if !opts.skip_download {
+        let count = chosen.len();
+        let mut tasks = tokio::task::JoinSet::<Result<Vec<ProgressEvent>>>::new();
+        if chosen.iter().any(|s| !is_http_url(&s.url)) {
+            return Err(Error::config(
+                "IPTV recording requires HTTP or HTTPS channels",
+            ));
+        }
+        for (i, stream) in chosen.into_iter().enumerate() {
+            request.cancellation_token.check()?;
+            if tasks.len() >= opts.thread_count.max(1) as usize
+                && let Some(joined) = tasks.join_next().await
+            {
+                events.extend(joined.map_err(|_| Error::live("IPTV recording worker failed"))??);
+            }
+            let client = session_http_client.clone();
+            let mut job = request.clone();
+            let name = opts
+                .save_name
+                .as_deref()
+                .or(stream.name.as_deref())
+                .unwrap_or("channel");
+            let name = name.strip_suffix(".ts").unwrap_or(name);
+            job.options.save_name = Some(if count > 1 {
+                format!("{name}-{}.ts", i + 1)
+            } else {
+                format!("{name}.ts")
+            });
+            let dirs = dirs.clone();
+            let log = log_plan.clone();
+            let mut headers = config.headers.clone();
+            if is_http_url(&loaded.final_url) {
+                crate::http::redirect_headers(
+                    &mut headers,
+                    &loaded.final_url,
+                    &stream.url,
+                    &mut 0,
+                )?;
+            }
+            tasks.spawn(async move {
+                let mut emitted = 0;
+                let results = record_http_stream(
+                    &client,
+                    &job,
+                    stream,
+                    LoadedSourceKind::HttpLiveTs,
+                    &mut emitted,
+                    &headers,
+                    &dirs,
+                    Vec::new(),
+                    &log,
+                )
+                .await?;
+                emit_new_progress_events(&results, job.progress_callback.as_ref(), &mut emitted)?;
+                Ok::<_, Error>(results)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            events.extend(joined.map_err(|_| Error::live("IPTV recording worker failed"))??);
+        }
+        emitted_event_count = events.len();
+    }
+    events.push(ProgressEvent::Finished { success: true });
+    emit_new_progress_events(
+        &events,
+        progress_callback.as_ref(),
+        &mut emitted_event_count,
+    )?;
+
+    Ok(events)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2951,6 +3152,35 @@ async fn execute_http_live_ts(
         request.options.save_name.as_deref(),
     )
     .await;
+    let mut results = record_http_stream(
+        client,
+        request,
+        stream,
+        kind,
+        emitted_event_count,
+        headers,
+        dirs,
+        events,
+        log_plan,
+    )
+    .await?;
+    results.push(ProgressEvent::Finished { success: true });
+    Ok(results)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_http_stream(
+    client: &reqwest::Client,
+    request: &DownloadRequest,
+    stream: Stream,
+    kind: LoadedSourceKind,
+    emitted_event_count: &mut usize,
+    headers: &BTreeMap<String, String>,
+    dirs: &WorkDirectories,
+    mut events: Vec<ProgressEvent>,
+    log_plan: &LogFilePlan,
+) -> Result<Vec<ProgressEvent>> {
+    let final_url = &stream.url;
     let mut url = final_url.to_owned();
     let mut request_headers = headers.clone();
     let mut redirects = 0;
@@ -3000,7 +3230,6 @@ async fn execute_http_live_ts(
             level: LogLevel::Info,
             message: "Output already exists, skipping download".into(),
         });
-        events.push(ProgressEvent::Finished { success: true });
         return Ok(events);
     }
     let dir_name = direct_http_live_dir_name(&request.options, &stream, 0);
@@ -3039,20 +3268,33 @@ async fn execute_http_live_ts(
         segment_index: 0,
     });
     tokio::fs::create_dir_all(&dirs.save_dir).await?;
-    let staging = tempfile::NamedTempFile::new_in(&dirs.save_dir)?.into_temp_path();
+    if response.status() == 206 {
+        return Err(Error::http(
+            "unexpected partial response for direct download",
+        ));
+    }
+    let (staging, response) = request
+        .cancellation_token
+        .until_cancelled(crate::transfer::Transfer::start(
+            client,
+            &request_headers,
+            response,
+            &output_path,
+            !live,
+        ))
+        .await??;
     record_direct_to_file(
         response,
         request,
         live,
+        &stream,
         &staging,
         &mut events,
         emitted_event_count,
     )
     .await?;
     request.cancellation_token.check()?;
-    staging
-        .persist_noclobber(&output_path)
-        .map_err(|e| Error::Io(e.error))?;
+    staging.finish(&output_path)?;
     if let Ok(metadata) = tokio::fs::metadata(&output_path).await {
         push_session_log(
             &mut events,
@@ -3070,7 +3312,6 @@ async fn execute_http_live_ts(
     events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(
         output_path,
     )));
-    events.push(ProgressEvent::Finished { success: true });
     Ok(events)
 }
 
@@ -3078,13 +3319,15 @@ async fn record_direct_to_file(
     mut reader: reqwest::Response,
     request: &DownloadRequest,
     live: bool,
-    output_path: &Path,
+    stream: &Stream,
+    staging: &crate::transfer::Transfer,
     events: &mut Vec<ProgressEvent>,
     emitted_event_count: &mut usize,
 ) -> Result<()> {
     let cancellation_token = &request.cancellation_token;
     let callback = request.progress_callback.as_ref();
-    let total_bytes = reader.content_length();
+    let total_bytes = staging.total;
+    let output_path = staging.path()?;
     let limit = request.options.live_record_limit.filter(|_| live);
     let idle = request.options.live_idle_timeout.filter(|_| live);
     emit_new_progress_events(events, callback, emitted_event_count)?;
@@ -3095,13 +3338,16 @@ async fn record_direct_to_file(
     let mut output = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
-        .truncate(false)
+        .append(true)
         .open(output_path)
         .await?;
     let started = Instant::now();
     let mut last_progress = started;
-    let mut last_progress_bytes = 0_u64;
-    let mut state = HttpLiveTsState::default();
+    let mut last_progress_bytes = staging.offset;
+    let mut state = HttpLiveTsState {
+        recording_size_bytes: staging.offset,
+        ..Default::default()
+    };
     let mut info_buffer = Vec::new();
     let mut service_info_emitted = false;
     loop {
@@ -3134,6 +3380,7 @@ async fn record_direct_to_file(
         let elapsed = started.elapsed();
         update_http_live_ts_state(&mut state, size, elapsed, limit);
         emit_direct_progress(
+            stream,
             events,
             &state,
             live,
@@ -3148,6 +3395,7 @@ async fn record_direct_to_file(
         }
     }
     emit_direct_progress(
+        stream,
         events,
         &state,
         live,
@@ -3157,6 +3405,9 @@ async fn record_direct_to_file(
         true,
     );
     tokio::io::AsyncWriteExt::flush(&mut output).await?;
+    if total_bytes.is_some_and(|expected| state.recording_size_bytes != expected) {
+        return Err(Error::http("direct response length mismatch"));
+    }
     emit_new_progress_events(events, callback, emitted_event_count)
 }
 
@@ -3220,7 +3471,9 @@ fn non_empty_string(value: String) -> Option<String> {
     if value.is_empty() { None } else { Some(value) }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_direct_progress(
+    stream: &Stream,
     events: &mut Vec<ProgressEvent>,
     state: &HttpLiveTsState,
     live: bool,
@@ -3251,8 +3504,12 @@ fn emit_direct_progress(
     }
     let duration = Duration::from_secs(state.recording_duration_secs);
     events.push(ProgressEvent::LiveRefresh {
-        stream_id: Some(HTTP_LIVE_TS_MARKER.to_string()),
-        label: Some(format!("Vid Kbps | {HTTP_LIVE_TS_MARKER}")),
+        stream_id: Some(stream_identity(stream)),
+        label: Some(if stream.name.is_some() {
+            stream_short_label(stream)
+        } else {
+            format!("Vid Kbps | {HTTP_LIVE_TS_MARKER}")
+        }),
         refreshed_duration: duration,
         recorded_duration: duration,
         recorded_segments: 0,
@@ -3536,7 +3793,7 @@ async fn parse_loaded_manifest(
                 warnings: parsed.warnings,
             })
         }
-        LoadedSourceKind::HttpLiveTs => Err(Error::live(
+        LoadedSourceKind::Iptv | LoadedSourceKind::HttpLiveTs => Err(Error::live(
             "direct HTTP live TS execution requires the live recorder pipeline",
         )),
         LoadedSourceKind::BinaryData => Err(Error::compatibility("Input not supported")),
@@ -4033,6 +4290,7 @@ async fn merge_stream_files(
             metadata: &metadata,
         },
         local.as_ref().map(|input| input.url.as_str()),
+        &result.media_infos,
     )?;
     run_mux_command_plan(&plan, cancellation_token, events).await?;
     drop(local);
@@ -5258,71 +5516,60 @@ async fn run_mux_after_done(
         mux_options.format,
         mux_options.muxer,
     );
-    if mux_options.muxer == MuxerKind::Mp4forge {
-        let output_path = output_base.with_extension("mp4");
-        if let Err(mp4forge_error) = run_mp4forge_mux_after_done(&files, &output_path).await {
-            let Some(fallback_muxer) = mux_options.fallback_muxer else {
-                events.push(ProgressEvent::Log {
-                    level: LogLevel::Error,
-                    message: "Mux failed".to_string(),
+    let staging = tempfile::tempdir_in(output_base.parent().unwrap_or(Path::new(".")))?;
+    let staged_base = staging.path().join("output");
+    let staged_path = if mux_options.muxer == MuxerKind::Mp4forge {
+        let path = staged_base.with_extension("mp4");
+        match run_mp4forge_mux_after_done(&files, &path).await {
+            Ok(()) => path,
+            Err(error) => {
+                let Some(fallback) = mux_options.fallback_muxer else {
+                    return Err(error);
+                };
+                events.push(ProgressEvent::MuxProgress {
+                    message: format!(
+                        "mp4forge mux-after-done failed; falling back to {}",
+                        muxer_name(fallback)
+                    ),
                 });
-                return Err(mp4forge_error);
-            };
-            events.push(ProgressEvent::MuxProgress {
-                message: format!(
-                    "mp4forge mux-after-done failed; falling back to {}",
-                    muxer_name(fallback_muxer)
-                ),
-            });
-            let plan = mp4forge_fallback_mux_command_plan(
-                mux_options,
-                fallback_muxer,
-                options,
-                &files,
-                &output_base,
-            )?;
-            if let Err(error) = run_mux_command_plan(&plan, cancellation_token, events).await {
-                events.push(ProgressEvent::Log {
-                    level: LogLevel::Error,
-                    message: "Mux failed".to_string(),
-                });
-                return Err(Error::mux(format!(
-                    "mp4forge mux-after-done failed; {} fallback failed: {error}",
-                    muxer_name(fallback_muxer)
-                )));
+                let plan = mp4forge_fallback_mux_command_plan(
+                    mux_options,
+                    fallback,
+                    options,
+                    &files,
+                    &staging.path().join("fallback"),
+                )?;
+                run_mux_command_plan(&plan, cancellation_token, events).await?;
+                plan.output_path
             }
-            if !mux_options.keep {
-                cleanup_mux_inputs(&files, &plan.output_path, events).await?;
-            }
-            let output_path = finalize_mux_output_path(plan.output_path.clone(), events).await?;
-            events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(
-                output_path.clone(),
-            )));
-            return Ok(());
         }
-        if !mux_options.keep {
-            cleanup_mux_inputs(&files, &output_path, events).await?;
-        }
-        let output_path = finalize_mux_output_path(output_path, events).await?;
-        events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(
-            output_path.clone(),
-        )));
-        return Ok(());
-    }
-    let plan = mux_command_plan(mux_options, options, &files, &output_base)?;
-    if let Err(error) = run_mux_command_plan(&plan, cancellation_token, events).await {
-        events.push(ProgressEvent::Log {
-            level: LogLevel::Error,
-            message: "Mux failed".to_string(),
-        });
-        return Err(error);
-    }
+    } else {
+        let plan = mux_command_plan(mux_options, options, &files, &staged_base)?;
+        run_mux_command_plan(&plan, cancellation_token, events).await?;
+        plan.output_path
+    };
+    cancellation_token.check()?;
+    let mut cleanup = Vec::new();
     if !mux_options.keep {
-        cleanup_mux_inputs(&files, &plan.output_path, events).await?;
+        let mut imports = HashSet::new();
+        for import in &options.mux_imports {
+            imports.insert(tokio::fs::canonicalize(&import.path).await?);
+        }
+        for file in generated_outputs {
+            if mux_options.skip_sub && file.media_type == Some(MediaType::Subtitles) {
+                continue;
+            }
+            if !imports.contains(&tokio::fs::canonicalize(&file.file_path).await?) {
+                cleanup.push(file.clone());
+            }
+        }
     }
-    let output_path = finalize_mux_output_path(plan.output_path.clone(), events).await?;
+    let output_path = finalize_mux_output_path(staged_path, &output_base, &cleanup, events).await?;
+    if !cleanup.is_empty() {
+        cleanup_mux_inputs(&cleanup, &output_path, events).await?;
+    }
     events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(
-        output_path.clone(),
+        output_path,
     )));
     Ok(())
 }
@@ -5496,6 +5743,7 @@ async fn run_mux_command_plan(
     );
     let args = split_command_arguments(&plan.arguments)?;
     let mut child = Command::new(&plan.program)
+        .kill_on_drop(true)
         .args(args)
         .current_dir(&plan.working_directory)
         .stdin(Stdio::null())
@@ -5656,33 +5904,6 @@ fn mux_output_base(generated_outputs: &[OutputFile], options: &DownloadOptions) 
     Ok(directory.join(format!("{name}.MUX")))
 }
 
-async fn finalize_mux_output_path(
-    output_path: PathBuf,
-    events: &mut Vec<ProgressEvent>,
-) -> Result<PathBuf> {
-    let Some(stem) = output_path.file_stem().and_then(|value| value.to_str()) else {
-        return Ok(output_path);
-    };
-    let Some(base_stem) = stem.strip_suffix(".MUX") else {
-        return Ok(output_path);
-    };
-    let mut final_path = output_path.clone();
-    final_path.set_file_name(base_stem);
-    if let Some(extension) = output_path.extension() {
-        final_path.set_extension(extension);
-    }
-    if tokio::fs::try_exists(&final_path).await? {
-        return Ok(output_path);
-    }
-    tokio::fs::rename(&output_path, &final_path).await?;
-    if let Some(name) = final_path.file_name().and_then(|value| value.to_str()) {
-        events.push(ProgressEvent::MuxProgress {
-            message: format!("Rename to {name}"),
-        });
-    }
-    Ok(final_path)
-}
-
 fn output_file_from_stream(
     index: usize,
     stream: &Stream,
@@ -5707,25 +5928,6 @@ fn output_file_from_stream(
     output
 }
 
-async fn cleanup_mux_inputs(
-    generated_outputs: &[OutputFile],
-    mux_output: &Path,
-    events: &mut Vec<ProgressEvent>,
-) -> Result<()> {
-    events.push(ProgressEvent::MuxProgress {
-        message: "Cleaning files...".to_string(),
-    });
-    for output in generated_outputs {
-        if output.file_path != mux_output && tokio::fs::try_exists(&output.file_path).await? {
-            tokio::fs::remove_file(&output.file_path).await?;
-            events.push(ProgressEvent::Cleanup {
-                path: output.file_path.clone(),
-            });
-        }
-    }
-    Ok(())
-}
-
 fn realtime_decrypt_hooks(
     options: &DownloadOptions,
     cancellation_token: &CancellationToken,
@@ -5735,7 +5937,10 @@ fn realtime_decrypt_hooks(
     }
     let options = Arc::new(options.clone());
     let cancellation_token = cancellation_token.clone();
-    let mp4forge_fragment_info_paths = Arc::new(Mutex::new(BTreeMap::<String, PathBuf>::new()));
+    let mp4forge_fragment_info_paths = Arc::new(Mutex::new(BTreeMap::<
+        String,
+        Arc<tempfile::TempPath>,
+    >::new()));
 
     let segment_options = Arc::clone(&options);
     let segment_cancellation = cancellation_token.clone();
@@ -5763,7 +5968,7 @@ fn realtime_decrypt_hooks(
                         let mut guard = fragment_info_paths.lock().map_err(|_| {
                             Error::config("realtime decrypt state lock was poisoned")
                         })?;
-                        guard.insert(context.stream_id.clone(), copy_path);
+                        guard.insert(context.stream_id.clone(), Arc::new(copy_path));
                     }
                 }
                 let decrypt_result = run_external_decrypt_in_place(
@@ -5779,17 +5984,10 @@ fn realtime_decrypt_hooks(
                 if decrypt_result.is_err()
                     && options.decryption_engine == DecryptionEngine::Mp4forge
                 {
-                    let path = {
-                        let mut guard = fragment_info_paths.lock().map_err(|_| {
-                            Error::config("realtime decrypt state lock was poisoned")
-                        })?;
-                        guard.remove(&context.stream_id)
-                    };
-                    if let Some(path) = path
-                        && tokio::fs::try_exists(&path).await?
-                    {
-                        tokio::fs::remove_file(path).await?;
-                    }
+                    fragment_info_paths
+                        .lock()
+                        .map_err(|_| Error::config("realtime decrypt state lock was poisoned"))?
+                        .remove(&context.stream_id);
                 }
                 decrypt_result?;
                 return Ok(events);
@@ -5812,6 +6010,7 @@ fn realtime_decrypt_hooks(
             let init_path = if options.decryption_engine == DecryptionEngine::Mp4forge {
                 stored_fragment_info
                     .as_deref()
+                    .map(|path| path.as_ref())
                     .or(context.init_file_path.as_deref())
             } else {
                 context.init_file_path.as_deref()
@@ -5834,17 +6033,10 @@ fn realtime_decrypt_hooks(
     let stream_completed: StreamCompletedHook = Arc::new(move |stream_id| {
         let fragment_info_paths = Arc::clone(&cleanup_fragment_info_paths);
         Box::pin(async move {
-            let path = {
-                let mut guard = fragment_info_paths
-                    .lock()
-                    .map_err(|_| Error::config("realtime decrypt state lock was poisoned"))?;
-                guard.remove(&stream_id)
-            };
-            if let Some(path) = path
-                && tokio::fs::try_exists(&path).await?
-            {
-                tokio::fs::remove_file(path).await?;
-            }
+            fragment_info_paths
+                .lock()
+                .map_err(|_| Error::config("realtime decrypt state lock was poisoned"))?
+                .remove(&stream_id);
             Ok(Vec::new())
         })
     });
@@ -5883,14 +6075,9 @@ async fn decrypt_stream_files(
     Ok(())
 }
 
-async fn copy_mp4forge_fragment_info_init(init_path: &Path) -> Result<PathBuf> {
-    let parent = init_path.parent().unwrap_or_else(|| Path::new(""));
-    let extension = init_path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| format!(".{value}"))
-        .unwrap_or_default();
-    let copy_path = parent.join(format!("{}_mp4forge_init{}", unique_temp_stem(), extension));
+async fn copy_mp4forge_fragment_info_init(init_path: &Path) -> Result<tempfile::TempPath> {
+    let parent = init_path.parent().unwrap_or_else(|| Path::new("."));
+    let copy_path = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
     tokio::fs::copy(init_path, &copy_path).await?;
     Ok(copy_path)
 }
@@ -5976,7 +6163,11 @@ async fn run_external_decrypt_in_place(
             decryption_engine_name(options.decryption_engine)
         ),
     });
-    let dest = decrypted_output_path(source_path);
+    let staging = tempfile::tempdir_in(source_path.parent().unwrap_or(Path::new(".")))?;
+    let dest = staging
+        .path()
+        .join("output")
+        .with_extension(source_path.extension().unwrap_or_default());
     if options.decryption_engine == DecryptionEngine::Mp4forge {
         push_debug_event(events, "FileName: mp4forge (in-process)");
         push_debug_event(
@@ -5987,30 +6178,31 @@ async fn run_external_decrypt_in_place(
             ),
         );
         run_mp4forge_decrypt_in_place(source_path, &dest, init_path, &keys, &selected).await?;
-        tokio::fs::remove_file(source_path).await?;
-        tokio::fs::rename(&dest, source_path).await?;
-        return Ok(());
+        return install_processed_file(&dest, source_path).await;
     }
-    let prepared_source =
-        prepare_external_decrypt_source(options.decryption_engine, source_path, init_path).await?;
-    let mut command_source = prepared_source
-        .as_deref()
-        .unwrap_or(source_path)
-        .to_path_buf();
-    let mut command_dest = dest.clone();
-    let mp4decrypt_temp = if options.decryption_engine == DecryptionEngine::Mp4decrypt {
-        let temp = prepare_mp4decrypt_temp_paths(source_path);
-        tokio::fs::rename(source_path, &temp.encrypted).await?;
-        command_source = temp.encrypted.clone();
-        command_dest = temp.decrypted.clone();
-        Some(temp)
-    } else {
-        None
-    };
-    let command_init = if options.decryption_engine == DecryptionEngine::Mp4decrypt {
-        init_path
-    } else {
-        None
+    let command_source = staging
+        .path()
+        .join("input")
+        .with_extension(source_path.extension().unwrap_or_default());
+    let command_init = match (options.decryption_engine, init_path) {
+        (DecryptionEngine::Mp4decrypt, init) => {
+            stage_input(source_path, &command_source).await?;
+            if let Some(path) = init {
+                let copy = staging.path().join("init.mp4");
+                stage_input(path, &copy).await?;
+                Some(copy)
+            } else {
+                None
+            }
+        }
+        (_, Some(init)) => {
+            combine_files(&[init.to_owned(), source_path.to_owned()], &command_source).await?;
+            None
+        }
+        (_, None) => {
+            stage_input(source_path, &command_source).await?;
+            None
+        }
     };
     let command = external_decrypt_command(
         options.decryption_engine,
@@ -6018,8 +6210,8 @@ async fn run_external_decrypt_in_place(
         &selected,
         kid.as_deref(),
         &command_source,
-        &command_dest,
-        command_init,
+        &dest,
+        command_init.as_deref(),
     )?;
     let command_arguments = redact_secrets(&command.arguments.join(" "));
     push_debug_event(
@@ -6034,82 +6226,28 @@ async fn run_external_decrypt_in_place(
     if let Some(directory) = &command.working_directory {
         process.current_dir(directory);
     }
-    let mut child = match process
+    let mut child = process
         .args(&command.arguments)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
-    {
-        Ok(child) => child,
-        Err(_error) => {
-            restore_mp4decrypt_temp(source_path, mp4decrypt_temp.as_ref()).await?;
-            cleanup_prepared_decrypt_source(prepared_source.as_deref()).await?;
-            events.push(ProgressEvent::Log {
-                level: LogLevel::Error,
-                message: "Decryption failed".to_string(),
-            });
-            return Ok(());
-        }
-    };
-    let stderr_handle = child.stderr.take().map(|mut stderr| {
-        tokio::spawn(async move {
-            let mut stderr_bytes = Vec::new();
-            stderr
-                .read_to_end(&mut stderr_bytes)
-                .await
-                .map(|_| stderr_bytes)
-        })
-    });
-    let status = match wait_child_with_cancellation(&mut child, cancellation_token).await {
-        Ok(status) => status,
-        Err(error) => {
-            let _ = collect_child_stderr(stderr_handle).await;
-            restore_mp4decrypt_temp(source_path, mp4decrypt_temp.as_ref()).await?;
-            cleanup_prepared_decrypt_source(prepared_source.as_deref()).await?;
-            return Err(error);
-        }
-    };
-    let _ = collect_child_stderr(stderr_handle).await?;
+        .map_err(|error| Error::decrypt(format!("cannot start decryption tool: {error}")))?;
+    let status = wait_child_with_cancellation(&mut child, cancellation_token).await?;
     if !status.success() {
-        restore_mp4decrypt_temp(source_path, mp4decrypt_temp.as_ref()).await?;
-        cleanup_prepared_decrypt_source(prepared_source.as_deref()).await?;
-        events.push(ProgressEvent::Log {
-            level: LogLevel::Error,
-            message: "Decryption failed".to_string(),
-        });
-        return Ok(());
+        return Err(Error::decrypt(format!(
+            "decryption tool exited with {status}"
+        )));
     }
-    let produced_dest = mp4decrypt_temp
-        .as_ref()
-        .map(|temp| temp.decrypted.as_path())
-        .unwrap_or(dest.as_path());
-    if !tokio::fs::try_exists(produced_dest).await? {
-        restore_mp4decrypt_temp(source_path, mp4decrypt_temp.as_ref()).await?;
-        cleanup_prepared_decrypt_source(prepared_source.as_deref()).await?;
-        events.push(ProgressEvent::Log {
-            level: LogLevel::Error,
-            message: "Decryption failed".to_string(),
-        });
-        return Ok(());
-    }
-    finalize_mp4decrypt_temp(source_path, &dest, mp4decrypt_temp.as_ref()).await?;
-    cleanup_prepared_decrypt_source(prepared_source.as_deref()).await?;
-    tokio::fs::remove_file(source_path).await?;
-    tokio::fs::rename(&dest, source_path).await?;
-    Ok(())
+    install_processed_file(&dest, source_path).await
 }
 
-async fn collect_child_stderr(
-    handle: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
-) -> Result<Vec<u8>> {
-    match handle {
-        Some(handle) => match handle.await {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(error)) => Err(Error::Io(error)),
-            Err(_) => Err(Error::decrypt("external decrypt stderr reader failed")),
-        },
-        None => Ok(Vec::new()),
+async fn stage_input(source: &Path, dest: &Path) -> Result<()> {
+    if tokio::fs::hard_link(source, dest).await.is_err() {
+        tokio::fs::copy(source, dest).await?;
     }
+    Ok(())
 }
 
 fn mp4forge_decrypt_debug_arguments(
@@ -6177,99 +6315,10 @@ async fn run_mp4forge_decrypt_in_place(
     ))
 }
 
-struct Mp4decryptTempPaths {
-    encrypted: PathBuf,
-    decrypted: PathBuf,
-}
-
-fn prepare_mp4decrypt_temp_paths(source_path: &Path) -> Mp4decryptTempPaths {
-    let work_dir = source_path.parent().unwrap_or_else(|| Path::new(""));
-    let extension = source_path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| format!(".{value}"))
-        .unwrap_or_default();
-    let stem = unique_temp_stem();
-    Mp4decryptTempPaths {
-        encrypted: work_dir.join(format!("{stem}{extension}")),
-        decrypted: work_dir.join(format!("{stem}_dec{extension}")),
-    }
-}
-
-async fn restore_mp4decrypt_temp(
-    source_path: &Path,
-    temp: Option<&Mp4decryptTempPaths>,
-) -> Result<()> {
-    let Some(temp) = temp else {
-        return Ok(());
-    };
-    if tokio::fs::try_exists(&temp.encrypted).await? && !tokio::fs::try_exists(source_path).await? {
-        tokio::fs::rename(&temp.encrypted, source_path).await?;
-    }
-    if tokio::fs::try_exists(&temp.decrypted).await? {
-        tokio::fs::remove_file(&temp.decrypted).await?;
-    }
-    Ok(())
-}
-
-async fn finalize_mp4decrypt_temp(
-    source_path: &Path,
-    dest: &Path,
-    temp: Option<&Mp4decryptTempPaths>,
-) -> Result<()> {
-    let Some(temp) = temp else {
-        return Ok(());
-    };
-    if tokio::fs::try_exists(&temp.encrypted).await? && !tokio::fs::try_exists(source_path).await? {
-        tokio::fs::rename(&temp.encrypted, source_path).await?;
-    }
-    if tokio::fs::try_exists(dest).await? {
-        tokio::fs::remove_file(dest).await?;
-    }
-    tokio::fs::rename(&temp.decrypted, dest).await?;
-    Ok(())
-}
-
-fn unique_temp_stem() -> String {
-    let process = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    format!("haki-dl-dec-{process}-{nanos}")
-}
-
 fn stream_requires_external_decrypt(stream: &Stream) -> bool {
     stream_encryption_methods(stream)
         .into_iter()
         .any(|method| matches!(method, EncryptionMethod::Cenc | EncryptionMethod::SampleAes))
-}
-
-async fn prepare_external_decrypt_source(
-    engine: DecryptionEngine,
-    source_path: &Path,
-    init_path: Option<&Path>,
-) -> Result<Option<PathBuf>> {
-    if engine == DecryptionEngine::Mp4decrypt || init_path.is_none() {
-        return Ok(None);
-    }
-    let prepared = source_path.with_extension("itmp");
-    let init_path = init_path.ok_or_else(|| Error::decrypt("missing init path"))?;
-    combine_files(
-        &[init_path.to_path_buf(), source_path.to_path_buf()],
-        &prepared,
-    )
-    .await?;
-    Ok(Some(prepared))
-}
-
-async fn cleanup_prepared_decrypt_source(path: Option<&Path>) -> Result<()> {
-    if let Some(path) = path
-        && tokio::fs::try_exists(path).await?
-    {
-        tokio::fs::remove_file(path).await?;
-    }
-    Ok(())
 }
 
 async fn read_mp4_protection_info_from_path(
@@ -6283,16 +6332,15 @@ async fn read_mp4_protection_info_from_path(
 }
 
 async fn read_shaka_missing_key_id(program: &Path, source_path: &Path) -> Result<Option<String>> {
-    let tmp_output = source_path.with_extension("tmp.webm");
+    let staging = tempfile::tempdir_in(source_path.parent().unwrap_or(Path::new(".")))?;
+    stage_input(source_path, &staging.path().join("input.webm")).await?;
     let key_id = "00000000000000000000000000000000";
     let output = Command::new(program)
         .arg("--quiet")
         .arg("--enable_raw_key_decryption")
-        .arg(format!(
-            "input={},stream=0,output={}",
-            source_path.display(),
-            tmp_output.display()
-        ))
+        .current_dir(staging.path())
+        .kill_on_drop(true)
+        .arg("input=input.webm,stream=0,output=output.webm")
         .arg("--keys")
         .arg(format!("key_id={key_id}:key={key_id}"))
         .stdout(Stdio::null())
@@ -6300,9 +6348,6 @@ async fn read_shaka_missing_key_id(program: &Path, source_path: &Path) -> Result
         .output()
         .await
         .map_err(|error| Error::decrypt(error.to_string()))?;
-    if tokio::fs::try_exists(&tmp_output).await? {
-        tokio::fs::remove_file(&tmp_output).await?;
-    }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let regex = regex::Regex::new(r"Key for key_id=([0-9a-f]+) was not found")
         .map_err(|error| Error::decrypt(error.to_string()))?;
@@ -6396,8 +6441,8 @@ fn external_decrypt_command(
                 "--enable_raw_key_decryption".to_string(),
                 format!(
                     "input={},stream=0,output={}",
-                    source.display(),
-                    dest.display()
+                    mp4decrypt_path_arg(source),
+                    mp4decrypt_path_arg(dest)
                 ),
                 "--keys".to_string(),
                 format!("{label}key_id={key_id}:key={key_value}"),
@@ -6418,7 +6463,10 @@ fn external_decrypt_command(
     };
     Ok(ExternalDecryptCommand {
         arguments,
-        working_directory: if engine == DecryptionEngine::Mp4decrypt {
+        working_directory: if matches!(
+            engine,
+            DecryptionEngine::Mp4decrypt | DecryptionEngine::ShakaPackager
+        ) {
             source
                 .parent()
                 .filter(|path| !path.as_os_str().is_empty())
@@ -6466,20 +6514,6 @@ fn default_decrypt_program(engine: DecryptionEngine) -> PathBuf {
         DecryptionEngine::ShakaPackager => PathBuf::from("shaka-packager"),
         DecryptionEngine::Ffmpeg => PathBuf::from("ffmpeg"),
     }
-}
-
-fn decrypted_output_path(source_path: &Path) -> PathBuf {
-    let parent = source_path.parent().unwrap_or_else(|| Path::new(""));
-    let stem = source_path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("output");
-    let extension = source_path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| format!(".{value}"))
-        .unwrap_or_default();
-    parent.join(format!("{stem}_dec{extension}"))
 }
 
 async fn decrypt_segment_file(segment: &MediaSegment, path: &Path) -> Result<()> {

@@ -440,6 +440,8 @@ pub struct DownloadOptions {
     pub download_retry_count: i32,
     /// HTTP request timeout.
     pub http_request_timeout: Duration,
+    /// Keep a manually chosen request timeout even when it equals the default.
+    pub http_request_timeout_explicit: bool,
     pub max_speed: Option<u64>,
     pub auto_select: bool,
     /// Download selected streams concurrently.
@@ -543,6 +545,7 @@ impl Default for DownloadOptions {
             thread_count: default_thread_count(),
             download_retry_count: 3,
             http_request_timeout: Duration::from_secs(100),
+            http_request_timeout_explicit: false,
             max_speed: None,
             auto_select: false,
             concurrent_download: false,

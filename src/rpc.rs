@@ -2814,6 +2814,7 @@ fn apply_options_object(
                 options.max_speed = Some(option_speed(key, value)?);
             }
             "httprequesttimeout" | "timeout" => {
+                options.http_request_timeout_explicit = true;
                 options.http_request_timeout = Duration::from_secs(option_u64(key, value)?);
             }
             "ffmpegbinarypath" => {

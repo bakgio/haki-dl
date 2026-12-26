@@ -453,6 +453,9 @@ fn stream_metadata_json(stream: &Stream, indent: usize) -> String {
         stream.media_type.map(media_type_text),
     );
     push_option_string(&mut fields, "GroupId", stream.group_id.as_deref());
+    if let Some(title) = stream.group_title.as_deref() {
+        push_option_string(&mut fields, "GroupTitle", Some(title));
+    }
     push_option_string(&mut fields, "Language", stream.language.as_deref());
     push_option_string(&mut fields, "Name", stream.name.as_deref());
     push_option_enum(&mut fields, "Default", stream.default.map(choice_text));

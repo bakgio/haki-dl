@@ -1,5 +1,7 @@
 //! HLS manifest parsing.
 
+pub(crate) mod variables;
+
 use crate::attribute::{hls_attribute, non_empty_hls_attribute};
 use crate::config::LogLevel;
 use crate::datetime::parse_manifest_timestamp;
@@ -83,7 +85,9 @@ impl HlsParser {
             return Err(Error::protocol("HLS input must start with #EXTM3U"));
         }
         if is_master_playlist(text) {
-            let streams = self.parse_master(text, url, &effective_config)?;
+            let (text, variables) = variables::expand(text, url, None)?;
+            let streams = self.parse_master(&text, url, &effective_config)?;
+            config.diagnostics.master.set(url, variables)?;
             Ok(HlsManifest {
                 streams,
                 is_master: true,
@@ -96,8 +100,10 @@ impl HlsParser {
                 effective_config.custom_key = None;
                 effective_config.custom_iv = None;
             }
+            let (text, _) = variables::expand(text, url, None)?;
+            config.diagnostics.master.set(url, Default::default())?;
             let playlist = self
-                .parse_media_playlist(text, url, &effective_config)
+                .parse_media_playlist(&text, url, &effective_config)
                 .await?;
             let extension = if playlist.media_init.is_some() {
                 "mp4"
@@ -133,13 +139,18 @@ impl HlsParser {
         config: &mut ParserConfig,
         force_refresh: bool,
     ) -> Result<bool> {
-        let master_url = config.url.clone();
         let mut requires_binary_merge = false;
         for stream in streams {
             if !force_refresh && stream.playlist.is_some() {
                 continue;
             }
-            let loaded = match self.source_loader.load_source(&stream.url, config).await {
+            let master_url = config.url.clone();
+            let mut child = config.clone();
+            let loaded = match self
+                .source_loader
+                .load_source(&stream.url, &mut child)
+                .await
+            {
                 Ok(loaded) => loaded,
                 Err(error) if should_refresh_from_master(&master_url, stream) => {
                     config.push_diagnostic(
@@ -150,7 +161,9 @@ impl HlsParser {
                         .refresh_stream_url_from_master(stream, &master_url, config)
                         .await?
                     {
-                        self.source_loader.load_source(&stream.url, config).await?
+                        self.source_loader
+                            .load_source(&stream.url, &mut child)
+                            .await?
                     } else {
                         return Err(error);
                     }
@@ -165,18 +178,25 @@ impl HlsParser {
                     matches!(stream.media_type, None | Some(MediaType::Video))
                 }
             };
+            if !loaded.text.starts_with("#EXTM3U") || is_master_playlist(&loaded.text) {
+                return Err(Error::protocol(
+                    "expected an HLS media playlist for selected stream",
+                ));
+            }
+            let parent = config.diagnostics.master.get(&config.url)?;
+            let (media, _) = variables::expand(&loaded.text, &loaded.final_url, Some(&parent))?;
             let mut scoped;
             let effective = if apply {
-                &*config
+                &child
             } else {
-                scoped = config.clone();
+                scoped = child.clone();
                 scoped.custom_method = None;
                 scoped.custom_key = None;
                 scoped.custom_iv = None;
                 &scoped
             };
             let playlist = self
-                .parse_media_playlist(&loaded.text, &loaded.final_url, effective)
+                .parse_media_playlist(&media, &loaded.final_url, effective)
                 .await?;
             requires_binary_merge |= playlist_has_unknown_encryption(&playlist);
             if stream.media_type == Some(MediaType::Subtitles) {
@@ -319,10 +339,14 @@ impl HlsParser {
         url: &str,
         config: &ParserConfig,
     ) -> Result<Playlist> {
-        let allow_multi_map = config
-            .custom_parser_args
-            .get("AllowHlsMultiExtMap")
-            .is_some_and(|value| value == "true");
+        let vod = text
+            .lines()
+            .any(|line| matches!(line.trim(), "#EXT-X-ENDLIST" | "#EXT-X-PLAYLIST-TYPE:VOD"));
+        let allow_multi_map = vod
+            || config
+                .custom_parser_args
+                .get("AllowHlsMultiExtMap")
+                .is_some_and(|value| value == "true");
         let mut playlist = Playlist {
             url: url.to_string(),
             ..Playlist::default()
@@ -528,23 +552,34 @@ impl HlsParser {
         &self,
         stream: &mut Stream,
         master_url: &str,
-        config: &ParserConfig,
+        config: &mut ParserConfig,
     ) -> Result<bool> {
         if master_url.is_empty() {
             return Ok(false);
         }
         let mut master_config = config.clone();
-        let loaded = self
+        let loaded = match self
             .source_loader
             .load_source(master_url, &mut master_config)
-            .await?;
-        let refreshed = self.parse_master(&loaded.text, &loaded.final_url, &master_config)?;
+            .await
+        {
+            Err(first) if !config.original_url.is_empty() && master_url != config.original_url => {
+                self.source_loader
+                    .load_source(&config.original_url, &mut master_config)
+                    .await
+                    .map_err(|_| first)?
+            }
+            other => other?,
+        };
+        let (text, vars) = variables::expand(&loaded.text, &loaded.final_url, None)?;
+        let refreshed = self.parse_master(&text, &loaded.final_url, &master_config)?;
         if let Some(replacement) = refreshed
             .into_iter()
             .find(|candidate| stream_refresh_identity_matches(stream, candidate))
         {
-            let old_url = stream.url.clone();
-            config.push_diagnostic(LogLevel::Debug, format!("{old_url} => {}", replacement.url));
+            config.diagnostics.master.set(&loaded.final_url, vars)?;
+            config.url = loaded.final_url;
+            config.push_diagnostic(LogLevel::Debug, "Refreshed HLS rendition URL");
             stream.url = replacement.url;
             return Ok(true);
         }
@@ -593,7 +628,8 @@ fn stream_refresh_identity_matches(left: &Stream, right: &Stream) -> bool {
 }
 
 fn is_master_playlist(text: &str) -> bool {
-    text.contains("#EXT-X-STREAM-INF")
+    text.lines()
+        .any(|line| line.trim_start().starts_with("#EXT-X-STREAM-INF:"))
 }
 
 fn deduplicate_master_streams(streams: Vec<Stream>) -> Vec<Stream> {

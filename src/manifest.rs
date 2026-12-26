@@ -304,6 +304,18 @@ pub struct DashPeriod {
     pub duration: Option<f64>,
     /// Media time origin in seconds.
     pub presentation_time_offset: f64,
+    /// Inclusive byte range of a single-file DASH segment index.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub index_range: Option<(u64, u64)>,
+    /// Initialization range advertised alongside the index.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub initialization_range: Option<(u64, u64)>,
     /// Identifier of this period's representation.
     pub representation_id: Option<String>,
     /// Codec declaration for the representation.
@@ -474,6 +486,12 @@ pub struct Stream {
     pub group_id: Option<String>,
     /// Language tag when known.
     pub language: Option<String>,
+    /// Channel category from an extended M3U list.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub group_title: Option<String>,
     /// Human-readable stream name when known.
     pub name: Option<String>,
     /// Default flag when known.

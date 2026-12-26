@@ -32,6 +32,7 @@ pub struct ParserDiagnostic {
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
 pub struct ParserDiagnostics {
+    pub(crate) master: crate::hls::variables::MasterVariables,
     inner: Arc<Mutex<Vec<ParserDiagnostic>>>,
 }
 
@@ -469,6 +470,10 @@ impl KeyProcessor for DefaultHlsKeyProcessor {
             {
                 info.iv = Some(custom_iv.clone());
             }
+            let aes = matches!(
+                config.custom_method.unwrap_or(info.method),
+                EncryptionMethod::Aes128 | EncryptionMethod::Aes128Ecb
+            );
             if let Some(custom_key) = &config.custom_key
                 && !custom_key.is_empty()
             {
@@ -480,8 +485,19 @@ impl KeyProcessor for DefaultHlsKeyProcessor {
             } else if let Some(uri) = uri {
                 match self.load_key(&uri, manifest_url, config).await {
                     Ok(key) => {
-                        info.key = Some(key.0);
+                        info.key = Some(if aes {
+                            normalize_aes_key(key.0)?
+                        } else {
+                            key.0
+                        });
                         info.source = key.1;
+                    }
+                    Err(_)
+                        if aes
+                            && (uri.to_ascii_lowercase().starts_with("base64:")
+                                || uri.to_ascii_lowercase().starts_with("data:")) =>
+                    {
+                        return Err(Error::protocol("invalid inline HLS AES key"));
                     }
                     Err(error) => {
                         config.push_diagnostic(
@@ -494,6 +510,8 @@ impl KeyProcessor for DefaultHlsKeyProcessor {
                         info.method = EncryptionMethod::Unknown;
                     }
                 }
+            } else if aes {
+                return Err(Error::protocol("missing HLS AES key"));
             } else if info.method != EncryptionMethod::None {
                 info.method = EncryptionMethod::Unknown;
             }
@@ -1024,6 +1042,33 @@ pub(crate) fn combine_url(base: &str, value: &str) -> String {
         }
         None => value.to_string(),
     }
+}
+
+fn normalize_aes_key(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    if bytes.len() == 16 {
+        return Ok(bytes);
+    }
+    let invalid = || Error::protocol("expected a 16-byte HLS AES key");
+    if bytes.len() > 64 {
+        return Err(invalid());
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| invalid())?
+        .trim_start_matches('\u{feff}')
+        .trim();
+    let hex = strip_hex_prefix(text);
+    if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return hex_to_bytes(hex);
+    }
+    if (22..=24).contains(&text.len()) {
+        let padded = format!("{text:=<24}");
+        if let Ok(value) = base64_decode(&padded)
+            && value.len() == 16
+        {
+            return Ok(value);
+        }
+    }
+    Err(invalid())
 }
 
 fn hex_to_bytes(value: &str) -> Result<Vec<u8>> {

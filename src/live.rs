@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::config::DownloadOptions;
 use crate::datetime::parse_manifest_timestamp_seconds;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::event::ProgressEvent;
 use crate::manifest::{MediaSegment, MediaType, Stream};
 use crate::mux::MuxCommandPlan;
@@ -41,6 +41,142 @@ pub struct LiveStreamState {
     pub record_limit_reached: bool,
     /// Whether all segment paths in the first window share the same file name.
     pub all_same_path: Option<bool>,
+    /// Source cursor and subsecond remainders retained between playlist snapshots.
+    pub tracking: LiveTracking,
+}
+
+/// Per-stream recording state kept separately from generated file numbers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LiveTracking {
+    last: Option<SourceIdentity>,
+    recorded: Duration,
+    refreshed: Duration,
+    warned_jump: bool,
+    warned_reset: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SourceIdentity {
+    index: i64,
+    path: u64,
+    template: Option<String>,
+    range: (Option<i64>, Option<i64>),
+    time: Option<i64>,
+}
+
+fn live_path(url: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+impl SourceIdentity {
+    fn new(segment: &MediaSegment) -> Self {
+        Self {
+            index: segment.index,
+            path: live_path(&segment.url),
+            template: segment.name_from_var.clone(),
+            range: (segment.start_range, segment.expected_length),
+            time: segment
+                .program_date_time
+                .as_deref()
+                .and_then(crate::datetime::parse_manifest_timestamp)
+                .map(|t| t.unix_millis),
+        }
+    }
+
+    fn overlap(&self, segments: &[MediaSegment], hls: bool) -> Option<usize> {
+        let mut exact = None;
+        let mut candidate = None;
+        let mut ambiguous = false;
+        for (i, s) in segments.iter().enumerate() {
+            let path = live_path(&s.url);
+            if path != self.path
+                || self.range != (s.start_range, s.expected_length)
+                || self.template != s.name_from_var
+            {
+                continue;
+            }
+            let time = s
+                .program_date_time
+                .as_deref()
+                .and_then(crate::datetime::parse_manifest_timestamp)
+                .map(|t| t.unix_millis);
+            if hls && time.is_some() && self.time.is_some() && self.time != time {
+                continue;
+            }
+            if (hls || self.template.is_none()) && s.index == self.index {
+                if exact.replace(i).is_some() {
+                    return None;
+                }
+            } else if (!hls || self.time == time) && candidate.replace(i).is_some() {
+                ambiguous = true;
+            }
+        }
+        // Do not guess which occurrence of a recycled URI was recorded.
+        exact.or_else(|| {
+            if let Some(i) = candidate
+                && !ambiguous
+                && (!hls || segments[i].index < self.index || self.time.is_some())
+            {
+                Some(i)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+impl LiveStreamState {
+    /// Total recorded time including fractions carried across refreshes.
+    pub fn recorded_duration(&self) -> Duration {
+        Duration::new(
+            self.recorded_duration_secs,
+            self.tracking.recorded.subsec_nanos(),
+        )
+    }
+    /// Total scheduled time including fractions carried across refreshes.
+    pub fn refreshed_duration(&self) -> Duration {
+        Duration::new(
+            self.refreshed_duration_secs,
+            self.tracking.refreshed.subsec_nanos(),
+        )
+    }
+}
+
+fn batch_duration(segments: &[MediaSegment]) -> Duration {
+    segments.iter().fold(Duration::ZERO, |total, s| {
+        total.saturating_add(Duration::try_from_secs_f64(s.duration).unwrap_or_default())
+    })
+}
+
+pub(crate) fn live_timeouts(streams: &[Stream], options: &DownloadOptions) -> (Duration, Duration) {
+    let manual = options.http_request_timeout;
+    if options.http_request_timeout_explicit || manual != Duration::from_secs(100) {
+        return (manual, manual);
+    }
+    let mut durations: Vec<_> = streams
+        .iter()
+        .filter_map(|s| s.playlist.as_ref())
+        .flat_map(|p| &p.media_parts)
+        .flat_map(|p| &p.media_segments)
+        .map(|s| s.duration)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    let middle = durations.len() / 2;
+    let typical = if durations.is_empty() {
+        5.0
+    } else {
+        *durations.select_nth_unstable_by(middle, f64::total_cmp).1
+    };
+    (
+        Duration::from_secs_f64(typical.clamp(3.0, 10.0)),
+        Duration::from_secs_f64(typical.clamp(5.0, 15.0)),
+    )
 }
 
 /// Live refresh filtering result.
@@ -284,51 +420,32 @@ pub fn filter_new_live_segments(
     } else {
         LiveIdentityMode::SegmentName
     };
-    let start = match identity_mode {
-        LiveIdentityMode::ProgramDateTime => part.media_segments.iter().position(|segment| {
-            segment
-                .program_date_time
-                .as_deref()
-                .and_then(parse_manifest_timestamp_seconds)
-                == Some(state.last_date_time_unix)
-        }),
-        LiveIdentityMode::SegmentName => part.media_segments.iter().position(|segment| {
-            live_segment_name(segment, extractor_is_hls, all_has_datetime, all_same_path)
-                == state.last_file_name
-        }),
-    };
-    let mut new_segments = start
-        .map(|index| {
-            part.media_segments
-                .iter()
-                .skip(index + 1)
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_else(|| {
-            if state.last_file_name.is_empty() && state.last_date_time_unix == 0 {
-                part.media_segments.clone()
-            } else {
-                // A slow refresh may miss the last recorded segment entirely.
-                part.media_segments
-                    .iter()
-                    .filter(|seg| seg.index > state.max_index)
-                    .cloned()
-                    .collect()
+    let mut events = Vec::new();
+    let mut start = 0;
+    if let Some(last) = &state.tracking.last {
+        let overlap = last.overlap(&part.media_segments, extractor_is_hls);
+        if let Some(index) = overlap {
+            start = index + 1;
+        }
+        if extractor_is_hls && let Some(first) = part.media_segments.get(start) {
+            let jump = first.index > last.index.saturating_add(1);
+            let reset = first.index <= last.index;
+            if (jump && !state.tracking.warned_jump) || (reset && !state.tracking.warned_reset) {
+                state.tracking.warned_jump |= jump;
+                state.tracking.warned_reset |= reset;
+                let reason = if reset { "reset" } else { "jump" };
+                events.push(ProgressEvent::Warning {
+                    message: format!(
+                        "Live media sequence {reason} from {} to {}",
+                        last.index, first.index
+                    ),
+                });
             }
-        });
-    if let Some(new_min) = new_segments.iter().map(|segment| segment.index).min()
-        && new_min < state.max_index
-    {
-        let offset = state.max_index - new_min + 1;
-        for segment in &mut new_segments {
-            segment.index += offset;
         }
     }
-    if let Some(max_index) = new_segments.iter().map(|segment| segment.index).max() {
-        state.max_index = max_index;
-    }
+    let mut new_segments = part.media_segments.split_off(start);
     if let Some(last) = new_segments.last() {
+        state.tracking.last = Some(SourceIdentity::new(last));
         state.last_file_name =
             live_segment_name(last, extractor_is_hls, all_has_datetime, all_same_path);
         state.last_date_time_unix = last
@@ -337,31 +454,39 @@ pub fn filter_new_live_segments(
             .and_then(parse_manifest_timestamp_seconds)
             .unwrap_or_default();
     }
-    let refreshed = new_segments
-        .iter()
-        .map(|segment| segment.duration.max(0.0))
-        .sum::<f64>() as u64;
-    state.refreshed_duration_secs = state.refreshed_duration_secs.saturating_add(refreshed);
+    for (i, segment) in new_segments.iter_mut().enumerate() {
+        if (state.refreshed_segments != 0 || i != 0) && segment.index <= state.max_index {
+            segment.index = state
+                .max_index
+                .checked_add(1)
+                .ok_or_else(|| Error::live("live recording index overflow"))?;
+        }
+        state.max_index = segment.index;
+    }
+    state.tracking.refreshed = state
+        .refreshed_duration()
+        .saturating_add(batch_duration(&new_segments));
+    state.refreshed_duration_secs = state.tracking.refreshed.as_secs();
     state.refreshed_segments = state
         .refreshed_segments
         .saturating_add(new_segments.len() as u64);
     if let Some(limit) = record_limit
-        && state.refreshed_duration_secs >= limit.as_secs()
+        && state.refreshed_duration() >= limit
     {
         state.record_limit_reached = true;
     }
     part.media_segments = new_segments.clone();
     playlist.media_parts.truncate(1);
-    let events = vec![ProgressEvent::LiveRefresh {
+    events.push(ProgressEvent::LiveRefresh {
         stream_id: None,
         label: None,
-        refreshed_duration: Duration::from_secs(state.refreshed_duration_secs),
-        recorded_duration: Duration::from_secs(state.recorded_duration_secs),
+        refreshed_duration: state.refreshed_duration(),
+        recorded_duration: state.recorded_duration(),
         recorded_segments: state.recorded_segments,
         total_segments: state.refreshed_segments,
         is_waiting: false,
         recorded_size: None,
-    }];
+    });
     Ok(LiveRefreshResult {
         new_segments,
         identity_mode,
@@ -371,11 +496,10 @@ pub fn filter_new_live_segments(
 
 /// Updates the recorded-duration counter after writing segments.
 pub fn add_recorded_duration(state: &mut LiveStreamState, segments: &[MediaSegment]) {
-    let recorded = segments
-        .iter()
-        .map(|segment| segment.duration.max(0.0))
-        .sum::<f64>() as u64;
-    state.recorded_duration_secs = state.recorded_duration_secs.saturating_add(recorded);
+    state.tracking.recorded = state
+        .recorded_duration()
+        .saturating_add(batch_duration(segments));
+    state.recorded_duration_secs = state.tracking.recorded.as_secs();
     state.recorded_segments = state
         .recorded_segments
         .saturating_add(segments.len() as u64);

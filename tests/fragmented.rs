@@ -1,5 +1,7 @@
 use std::{fs, io, path::PathBuf};
 
+#[path = "../src/file_path.rs"]
+mod file_path;
 #[path = "../src/fragment.rs"]
 mod fragment;
 
@@ -77,6 +79,40 @@ async fn repeated_maps_are_removed_without_losing_changed_tracks() -> io::Result
         .collect::<Vec<_>>();
     assert_eq!(fs::read(out)?, expected);
     assert_eq!(fragment::decode_anchor(&files[0], &files[1]), Some(10_000));
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_maps_advance_decode_time_by_sample_durations() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let header = init(1, 1, 48000);
+    let make_run = |seq: u32, time: u64| {
+        let tfhd = atom(
+            b"tfhd",
+            &[0x20008u32, 1, 1536].map(u32::to_be_bytes).concat(),
+        );
+        let tfdt = atom(b"tfdt", &[&[1, 0, 0, 0][..], &time.to_be_bytes()].concat());
+        let trun = atom(b"trun", &[0u32, 32].map(u32::to_be_bytes).concat());
+        let traf = atom(b"traf", &[tfhd, tfdt, trun].concat());
+        let mfhd = atom(b"mfhd", &[0, seq].map(u32::to_be_bytes).concat());
+        [
+            atom(b"moof", &[mfhd, traf].concat()),
+            atom(b"mdat", b"audio"),
+        ]
+        .concat()
+    };
+    let first = make_run(1, 0);
+    let files = write_inputs(
+        &dir,
+        &[header.clone(), first.clone(), header.clone(), first.clone()],
+    )?;
+    let edits = fragment::plan(&files)?.ok_or(io::ErrorKind::InvalidData)?;
+    let output = dir.path().join("joined.m4a");
+    fragment::combine(&files, &output, &edits).await?;
+    assert_eq!(
+        fs::read(output)?,
+        [header, first, make_run(2, 32 * 1536)].concat()
+    );
     Ok(())
 }
 

@@ -54,12 +54,68 @@ fn mask_dates(mut data: &mut [u8], parent: &[u8]) -> Option<()> {
     Some(())
 }
 
+#[derive(Debug)]
+struct Timing {
+    at: u64,
+    wide: bool,
+    start: u64,
+    duration: Option<u64>,
+}
+
+fn timestamp(bytes: &[u8], at: u64, field: usize) -> Option<Timing> {
+    let wide = match bytes.first()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let start = if wide {
+        u64::from_be_bytes(bytes.get(field..field + 8)?.try_into().ok()?)
+    } else {
+        u64::from(u32_at(bytes, field)?)
+    };
+    Some(Timing {
+        at: at.checked_add(field as u64)?,
+        wide,
+        start,
+        duration: None,
+    })
+}
+
+// A single run either carries sample durations or uses the fragment default.
+// Never estimate a decode offset from rounded playlist durations.
+fn run_duration(traf: &[u8]) -> Option<u64> {
+    let trun = one(traf, b"trun")?;
+    let flags = u32_at(trun, 0)?;
+    let count = u32_at(trun, 4)?;
+    let mut at = 8 + 4 * (flags & 5).count_ones() as usize;
+    let stride = 4 * (flags & 0xf00).count_ones() as usize;
+    if at.checked_add(stride.checked_mul(count as usize)?)? != trun.len() {
+        return None;
+    }
+    if flags & 0x100 == 0 {
+        let tfhd = one(traf, b"tfhd")?;
+        let flags = u32_at(tfhd, 0)?;
+        if flags & 8 == 0 {
+            return None;
+        }
+        let offset = 8 + 4 * usize::from(flags & 2 != 0);
+        return u64::from(u32_at(tfhd, offset)?).checked_mul(u64::from(count));
+    }
+    let mut sum = 0u64;
+    for _ in 0..count {
+        sum = sum.checked_add(u64::from(u32_at(trun, at)?))?;
+        at += stride;
+    }
+    Some(sum)
+}
+
 #[derive(Default)]
 struct Header {
     init: Option<Vec<u8>>,
     media_start: u64,
     sequences: Vec<(u64, u32)>,
-    decode_time: Option<u64>,
+    times: Vec<Option<Timing>>,
+    indexes: Vec<Timing>,
 }
 
 fn inspect(path: &Path) -> io::Result<Option<Header>> {
@@ -122,19 +178,26 @@ fn inspect(path: &Path) -> io::Result<Option<Header>> {
                             return Ok(None);
                         };
                         awaiting_payload = true;
-                        if header.sequences.is_empty() {
-                            header.decode_time =
-                                one(traf, b"tfdt").and_then(|b| match b.first()? {
-                                    0 => Some(u64::from(u32_at(b, 4)?)),
-                                    1 => Some(u64::from_be_bytes(b.get(4..12)?.try_into().ok()?)),
-                                    _ => None,
-                                });
-                        }
+                        let timing = one(traf, b"tfdt").and_then(|b| {
+                            let relative = b.as_ptr() as usize - payload.as_ptr() as usize;
+                            let mut timing = timestamp(b, pos + 8 + relative as u64, 4)?;
+                            timing.duration = run_duration(traf);
+                            Some(timing)
+                        });
+                        header.times.push(timing);
                         header.sequences.push((pos + 20, seq));
                         media = true;
                     }
                     _ => return Ok(None),
                 }
+            }
+            b"sidx" if size >= 28 => {
+                let mut data = [0; 20];
+                file.read_exact(&mut data)?;
+                if let Some(time) = timestamp(&data, pos + 8, 12) {
+                    header.indexes.push(time);
+                }
+                media = true;
             }
             b"styp" | b"sidx" | b"emsg" | b"prft" => media = true,
             b"mdat" if !header.sequences.is_empty() && size > 8 => awaiting_payload = false,
@@ -165,7 +228,7 @@ pub(crate) fn decode_anchor(init: &Path, media: &Path) -> Option<i64> {
             _ => return None,
         },
     )?;
-    let tfdt = inspect(media).ok()??.decode_time?;
+    let tfdt = inspect(media).ok()??.times.first()?.as_ref()?.start;
     let millis = u128::from(tfdt) * 1000;
     let scale = u128::from(scale);
     i64::try_from((millis + scale / 2).checked_div(scale)?).ok()
@@ -177,6 +240,21 @@ pub(crate) struct Edit {
     pub(crate) sequences: Vec<(u64, u32)>,
 }
 
+impl Edit {
+    fn set_time(&mut self, time: &Timing, value: u64) -> io::Result<()> {
+        if time.wide {
+            self.sequences.push((time.at, (value >> 32) as u32));
+            self.sequences.push((time.at + 4, value as u32));
+        } else {
+            self.sequences.push((
+                time.at,
+                u32::try_from(value).map_err(|_| io::ErrorKind::InvalidData)?,
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Plan edits before opening the destination. Never discard a differing map.
 pub(crate) fn plan(files: &[PathBuf]) -> io::Result<Option<Vec<Edit>>> {
     let mut edits = Vec::with_capacity(files.len());
@@ -184,6 +262,7 @@ pub(crate) fn plan(files: &[PathBuf]) -> io::Result<Option<Vec<Edit>>> {
     let mut sequence = None;
     let mut changed = false;
     let mut renumber = false;
+    let mut previous_end: Option<u64> = None;
     for file in files {
         let Some(header) = inspect(file)? else {
             return Ok(None);
@@ -200,6 +279,7 @@ pub(crate) fn plan(files: &[PathBuf]) -> io::Result<Option<Vec<Edit>>> {
             } else {
                 previous = Some(init);
                 sequence = None;
+                previous_end = None;
                 renumber = false;
             }
         }
@@ -216,6 +296,31 @@ pub(crate) fn plan(files: &[PathBuf]) -> io::Result<Option<Vec<Edit>>> {
             }
             sequence = Some(value);
         }
+        let mut last_time_at = 0;
+        for time in header.times {
+            let Some(time) = time else {
+                previous_end = None;
+                continue;
+            };
+            let mut start = time.start;
+            if renumber
+                && let Some(end) = previous_end
+                && start < end
+            {
+                start = end;
+                edit.set_time(&time, start)?;
+                for index in &header.indexes {
+                    if index.at > last_time_at && index.at < time.at && index.start == time.start {
+                        edit.set_time(index, start)?;
+                    }
+                }
+            }
+            last_time_at = time.at;
+            previous_end = time
+                .duration
+                .and_then(|duration| start.checked_add(duration));
+        }
+        edit.sequences.sort_unstable_by_key(|(at, _)| *at);
         edits.push(edit);
     }
     Ok(changed.then_some(edits))
@@ -232,7 +337,9 @@ pub(crate) async fn combine(files: &[PathBuf], output: &Path, edits: &[Edit]) ->
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     tokio::fs::create_dir_all(parent).await?;
-    let staging = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    let output = crate::file_path::for_persistence(output)?;
+    let staging =
+        tempfile::NamedTempFile::new_in(output.parent().unwrap_or(parent))?.into_temp_path();
     let mut dst = tokio::fs::File::create(&staging).await?;
     for (path, edit) in files.iter().zip(edits) {
         let mut src = tokio::fs::File::open(path).await?;
@@ -253,5 +360,5 @@ pub(crate) async fn combine(files: &[PathBuf], output: &Path, edits: &[Edit]) ->
     }
     dst.flush().await?;
     drop(dst);
-    staging.persist(output).map_err(|e| e.error)
+    staging.persist_noclobber(output).map_err(|e| e.error)
 }

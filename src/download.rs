@@ -34,6 +34,7 @@ const SEGMENT_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DownloadEventEmitter {
+    live_timeouts: Option<(Duration, Duration)>,
     callback: Option<ProgressCallback>,
     shared_events: Option<Arc<Mutex<Vec<ProgressEvent>>>>,
 }
@@ -42,13 +43,20 @@ impl DownloadEventEmitter {
     pub(crate) fn new(callback: Option<&ProgressCallback>) -> Self {
         Self {
             callback: callback.cloned(),
+            live_timeouts: None,
             shared_events: None,
         }
+    }
+
+    pub(crate) fn with_live_timeouts(mut self, timeouts: (Duration, Duration)) -> Self {
+        self.live_timeouts = Some(timeouts);
+        self
     }
 
     fn with_shared_events(&self, shared_events: Arc<Mutex<Vec<ProgressEvent>>>) -> Self {
         Self {
             callback: self.callback.clone(),
+            live_timeouts: self.live_timeouts,
             shared_events: Some(shared_events),
         }
     }
@@ -617,7 +625,14 @@ impl DownloadScheduler {
         progress_callback: Option<&ProgressCallback>,
         hooks: &DownloadHooks,
     ) -> (Result<Vec<StreamDownloadResult>>, Vec<ProgressEvent>) {
-        let emitter = DownloadEventEmitter::new(progress_callback);
+        let mut emitter = DownloadEventEmitter::new(progress_callback);
+        if !options.live_perform_as_vod
+            && streams
+                .iter()
+                .any(|s| s.playlist.as_ref().is_some_and(|p| p.is_live))
+        {
+            emitter = emitter.with_live_timeouts(crate::live::live_timeouts(streams, options));
+        }
         if options.concurrent_download {
             return self
                 .download_streams_concurrent_capture_with_hooks(
@@ -1602,7 +1617,7 @@ pub fn merge_policy_for_stream(
         policy.disable_mux_after_done = true;
     }
     if let Some(playlist) = &stream.playlist {
-        if playlist.media_parts.len() > 1 {
+        if playlist.media_parts.len() > 1 && stream.extension.as_deref() != Some("ts") {
             policy.binary_merge_required = true;
         }
         if playlist.media_init.is_some() && stream.media_type != Some(MediaType::Subtitles) {
@@ -1672,35 +1687,25 @@ pub fn split_large_single_file_by_size(
     if file_size <= 0 || segment.start_range.is_some() {
         return None;
     }
-    let mut clips = Vec::new();
-    let original = file_size;
-    let mut remaining = file_size;
-    let mut index = 0_i64;
-    let mut counter = 0_i64;
-    while remaining > 0 {
-        let mut to = counter + LARGE_SPLIT_SIZE;
-        if remaining - LARGE_SPLIT_SIZE > 0 {
-            remaining -= LARGE_SPLIT_SIZE;
-        } else {
-            to = original;
-            remaining = 0;
-        }
-        clips.push(MediaSegment {
-            index,
-            url: segment.url.clone(),
-            start_range: Some(counter),
-            expected_length: if to == -1 {
-                None
-            } else {
-                Some(to - counter + 1)
-            },
-            encryption: segment.encryption.clone(),
-            ..MediaSegment::default()
-        });
-        counter = to.saturating_add(1);
-        index += 1;
+    let chunks = (file_size - 1) / LARGE_SPLIT_SIZE + 1;
+    if chunks > 100_000 {
+        return None;
     }
-    Some(clips)
+    Some(
+        (0..chunks)
+            .map(|index| {
+                let start = index * LARGE_SPLIT_SIZE;
+                MediaSegment {
+                    index,
+                    url: segment.url.clone(),
+                    start_range: Some(start),
+                    expected_length: Some((file_size - start).min(LARGE_SPLIT_SIZE)),
+                    encryption: segment.encryption.clone(),
+                    ..MediaSegment::default()
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Splits a single ranged-capable HTTP file using known length or a bounded HEAD probe.
@@ -1853,7 +1858,7 @@ async fn copy_local_partial(
     emitter: &DownloadEventEmitter,
 ) -> Result<()> {
     let mut remaining = expected;
-    let mut buffer = [0_u8; BUFFER_SIZE];
+    let mut buffer = vec![0_u8; BUFFER_SIZE];
     while remaining > 0 {
         let len = std::cmp::min(buffer.len() as u64, remaining) as usize;
         let size = input.read(&mut buffer[..len]).await?;
@@ -1908,6 +1913,22 @@ async fn write_special_bytes(
     Ok(result)
 }
 
+// Roll back only this attempt's contribution on error, even with parallel segments.
+struct AttemptBytes<'a> {
+    speed: &'a Mutex<SpeedState>,
+    credited: u64,
+}
+
+impl Drop for AttemptBytes<'_> {
+    fn drop(&mut self) {
+        if self.credited != 0
+            && let Ok(mut guard) = self.speed.lock()
+        {
+            guard.total_downloaded = guard.total_downloaded.saturating_sub(self.credited);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_http(
     segment: &MediaSegment,
@@ -1929,10 +1950,14 @@ async fn download_http(
         if let Some(range) = range_header(segment)? {
             request = request.header("Range", &range);
         }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|error| Error::http(error.to_string()))?;
+        let response = if let Some((limit, _)) = emitter.live_timeouts {
+            tokio::time::timeout(limit, request.send())
+                .await
+                .map_err(|_| Error::http("live segment request timed out"))?
+        } else {
+            request.send().await
+        }
+        .map_err(|error| Error::http(error.without_url().to_string()))?;
         let status = response.status().as_u16();
         if (300..=399).contains(&status)
             && let Some(location) = response
@@ -1972,19 +1997,47 @@ async fn download_http(
                 "HTTP status {status} for {current_url}"
             )));
         }
-        let response_content_length = response
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
-        let mut output = tokio::fs::File::create(save_path).await?;
-        let mut first_probe = [0_u8; BUFFER_SIZE];
-        let mut first_probe_set = false;
+        crate::transfer::check_response(&response, segment.start_range, segment.stop_range())?;
+        let (staging, mut response) = crate::transfer::Transfer::start(
+            client,
+            headers,
+            response,
+            save_path,
+            emitter.live_timeouts.is_none(),
+        )
+        .await?;
+        let response_content_length = staging.total;
+        let mut output = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(staging.path()?)
+            .await?;
+        let mut attempt = AttemptBytes { speed, credited: 0 };
+        if staging.offset > 0 {
+            let mut guard = speed
+                .lock()
+                .map_err(|_| Error::http("speed state lock failed"))?;
+            guard.total_downloaded = guard.total_downloaded.saturating_add(staging.offset);
+            attempt.credited = staging.offset;
+        }
+        let read_limit = emitter.live_timeouts.map(|(_, limit)| {
+            Duration::try_from_secs_f64(segment.duration * 2.0)
+                .ok()
+                .filter(|d| !d.is_zero())
+                .map_or(limit, |d| limit.min(d))
+        });
+        let mut read_started = Instant::now();
         loop {
-            let chunk = match tokio::time::timeout(SEGMENT_READ_TIMEOUT, response.chunk()).await {
+            let poll = read_limit.map_or(SEGMENT_READ_TIMEOUT, |d| {
+                d.saturating_sub(read_started.elapsed())
+                    .min(SEGMENT_READ_TIMEOUT)
+            });
+            let chunk = match tokio::time::timeout(poll, response.chunk()).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => break,
-                Ok(Err(error)) => return Err(Error::http(error.to_string())),
+                Ok(Err(error)) => return Err(Error::http(error.without_url().to_string())),
+                Err(_) if read_limit.is_some_and(|d| read_started.elapsed() >= d) => {
+                    return Err(Error::http("live segment read stalled"));
+                }
                 Err(_) => {
                     if should_cancel_for_low_speed(speed)? {
                         push_low_speed_cancel_debug(events, emitter)?;
@@ -1997,14 +2050,11 @@ async fn download_http(
             if size == 0 {
                 break;
             }
-            if !first_probe_set {
-                let len = size.min(BUFFER_SIZE);
-                first_probe[..len].copy_from_slice(&chunk[..len]);
-                first_probe_set = true;
-            }
             output.write_all(&chunk).await?;
             add_speed(speed, size as u64)?;
+            attempt.credited = attempt.credited.saturating_add(size as u64);
             enforce_speed_limit(speed).await?;
+            read_started = Instant::now();
             if should_cancel_for_low_speed(speed)? {
                 push_low_speed_cancel_debug(events, emitter)?;
                 return Err(Error::http("download speed too slow"));
@@ -2020,9 +2070,18 @@ async fn download_http(
         }
         output.flush().await?;
         drop(output);
-        let actual = tokio::fs::metadata(save_path).await?.len();
+        let actual = tokio::fs::metadata(staging.path()?).await?.len();
+        if response_content_length.is_some_and(|expected| actual != expected) {
+            return Err(content_length_mismatch_error());
+        }
+        let mut first_probe = vec![0_u8; BUFFER_SIZE];
+        let mut probe = tokio::fs::File::open(staging.path()?).await?;
+        probe
+            .read_exact(&mut first_probe[..actual.min(BUFFER_SIZE as u64) as usize])
+            .await?;
+        drop(probe);
         let mut result = SegmentDownloadResult {
-            actual_file_path: save_path.to_path_buf(),
+            actual_file_path: staging.path()?.to_owned(),
             response_content_length,
             actual_content_length: Some(actual),
             image_header: is_image_header(&first_probe),
@@ -2030,6 +2089,9 @@ async fn download_http(
             skipped_existing: false,
         };
         repair_downloaded_file(&mut result).await?;
+        staging.finish(save_path)?;
+        result.actual_file_path = save_path.to_owned();
+        attempt.credited = 0;
         return Ok(result);
     }
 }
@@ -2215,7 +2277,11 @@ async fn probe_split_file_size(
         let _ = response.bytes().await;
         return Ok(None);
     }
-    if response.headers().get("Accept-Ranges").is_none() {
+    if !response
+        .headers()
+        .get("Accept-Ranges")
+        .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"bytes"))
+    {
         let _ = response.bytes().await;
         return Ok(None);
     }
@@ -2275,10 +2341,12 @@ async fn finalize_segment_file(
     final_path: &Path,
 ) -> Result<()> {
     if result.actual_file_path != final_path {
-        if tokio::fs::try_exists(final_path).await? {
-            tokio::fs::remove_file(final_path).await?;
-        }
-        tokio::fs::rename(&result.actual_file_path, final_path).await?;
+        let temporary = tempfile::TempPath::try_from_path(crate::file_path::for_persistence(
+            &result.actual_file_path,
+        )?)?;
+        temporary
+            .persist_noclobber(crate::file_path::for_persistence(final_path)?)
+            .map_err(|e| Error::Io(e.error))?;
         result.actual_file_path = final_path.to_path_buf();
     }
     Ok(())

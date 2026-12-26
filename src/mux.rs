@@ -341,12 +341,62 @@ pub async fn partial_combine_files(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 /// Builds the ffmpeg per-stream merge command line.
 pub fn plan_ffmpeg_merge(request: FfmpegMergeRequest<'_>) -> Result<MuxCommandPlan> {
-    plan_merge_input(request, None)
+    plan_merge_input(request, None, &[])
+}
+
+fn append_video_tags<'a>(
+    command: &mut String,
+    infos: impl Iterator<Item = &'a MediaInfo>,
+    format: MuxFormat,
+) {
+    for (index, info) in infos
+        .filter(|info| {
+            info.media_type
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("video"))
+        })
+        .enumerate()
+    {
+        let codec = info
+            .base_info
+            .as_deref()
+            .or(info.text.as_deref())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !["hevc", "hev1", "hvc1", "dvhe", "dvh1"]
+            .iter()
+            .any(|tag| codec.starts_with(tag))
+        {
+            continue;
+        }
+        let profile = info
+            .text
+            .as_deref()
+            .and_then(|s| s.split_once("profile:"))
+            .and_then(|(_, s)| {
+                s.trim_start()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            });
+        let dv_tag = info.dolby_vision
+            && profile != Some(8)
+            && (profile == Some(5) || codec.contains("dvhe") || codec.contains("dvh1"));
+        let tag = match format {
+            MuxFormat::Mp4 if dv_tag => "dvh1",
+            MuxFormat::Mp4 => "hvc1",
+            MuxFormat::Mkv if info.dolby_vision => "hvc1",
+            _ => continue,
+        };
+        command.push_str(&format!(" -tag:v:{index} {tag}"));
+    }
 }
 
 pub(crate) fn plan_merge_input(
     request: FfmpegMergeRequest<'_>,
     local: Option<&str>,
+    infos: &[MediaInfo],
 ) -> Result<MuxCommandPlan> {
     let FfmpegMergeRequest {
         binary,
@@ -447,6 +497,7 @@ pub(crate) fn plan_merge_input(
                 command.push_str(" -movflags +faststart");
             }
             command.push_str(" -c copy -y");
+            append_video_tags(&mut command, infos.iter(), MuxFormat::Mp4);
             if use_aac_filter {
                 command.push_str(" -bsf:a aac_adtstoasc");
             }
@@ -577,6 +628,11 @@ pub fn plan_ffmpeg_mux(
         };
         command.push_str(&format!(" -metadata date=\"{}\" ", date_string));
     }
+    append_video_tags(
+        &mut command,
+        files.iter().flat_map(|file| &file.media_infos),
+        format,
+    );
     command.push_str(" -ignore_unknown -copy_unknown ");
     let output_base_path = absolute_output_base_path(output_base_path)?;
     let output_path = path_with_appended_extension(&output_base_path, mux_extension(format));

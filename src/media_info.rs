@@ -34,6 +34,7 @@ pub(crate) async fn probe_ffmpeg_media_infos(binary: &Path, file: &Path) -> Resu
         return Ok(Vec::new());
     }
     let output = tokio::process::Command::new(binary)
+        .kill_on_drop(true)
         .arg("-hide_banner")
         .arg("-i")
         .arg(file)
@@ -45,10 +46,28 @@ pub(crate) async fn probe_ffmpeg_media_infos(binary: &Path, file: &Path) -> Resu
     parse_ffmpeg_media_infos(&String::from_utf8_lossy(&output.stderr))
 }
 
+pub(crate) async fn supports_dolby_vision(binary: &Path) -> bool {
+    let output = tokio::process::Command::new(binary)
+        .arg("-version")
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    let Ok(output) = output else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|s| s.trim().strip_prefix("libavformat"))
+            .filter_map(|s| s.trim().split('.').next()?.parse::<u32>().ok())
+            .any(|v| v >= 63)
+}
+
 fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
-    let stream_re = regex::Regex::new(r"^  Stream #.*")
+    let stream_re = regex::Regex::new(r"^\s*Stream #.*")
         .map_err(|error| Error::compatibility(error.to_string()))?;
-    let id_re = regex::Regex::new(r"#0:\d(\[0x\w+?\])")
+    let id_re = regex::Regex::new(r"#0:\d+(\[0x\w+?\])")
         .map_err(|error| Error::compatibility(error.to_string()))?;
     let type_re = regex::Regex::new(r": (\w+): (.*)")
         .map_err(|error| Error::compatibility(error.to_string()))?;
@@ -62,9 +81,8 @@ fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
         regex::Regex::new(r"\d+ kb/s").map_err(|error| Error::compatibility(error.to_string()))?;
     let fps_re = regex::Regex::new(r"(\d+(\.\d+)?) fps")
         .map_err(|error| Error::compatibility(error.to_string()))?;
-    let dovi_re =
-        regex::Regex::new(r"DOVI configuration record.*profile: (\d).*compatibility id: (\d)")
-            .map_err(|error| Error::compatibility(error.to_string()))?;
+    let dovi_re = regex::Regex::new(r"DOVI configuration record.*?profile:\s*(\d+)")
+        .map_err(|error| Error::compatibility(error.to_string()))?;
     let start_re = regex::Regex::new(r"Duration.*?start: (-?\d+(?:\.\d+)?)")
         .map_err(|error| Error::compatibility(error.to_string()))?;
     let start_time_millis = start_re
@@ -73,7 +91,17 @@ fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
         .and_then(|capture| parse_seconds_to_millis(capture.as_str()));
 
     let mut infos = Vec::new();
-    for line in output.lines().filter(|line| stream_re.is_match(line)) {
+    let mut lines = output.lines().peekable();
+    while let Some(line) = lines.next() {
+        if !stream_re.is_match(line) {
+            continue;
+        }
+        let mut profile = None;
+        while let Some(extra) = lines.next_if(|next| !stream_re.is_match(next)) {
+            if let Some(value) = dovi_re.captures(extra).and_then(|c| c.get(1)) {
+                profile = Some(value.as_str());
+            }
+        }
         let captures = type_re.captures(line);
         let media_type = captures
             .as_ref()
@@ -94,7 +122,7 @@ fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
         }) || media_type
             .as_deref()
             .is_some_and(|value| value.contains("dvvideo"))
-            || (dovi_re.is_match(output) && media_type.as_deref() == Some("Video"));
+            || (profile.is_some() && media_type.as_deref() == Some("Video"));
         let hdr = text
             .as_deref()
             .is_some_and(|value| value.contains("/bt2020/"));
@@ -103,7 +131,10 @@ fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
                 .captures(line)
                 .and_then(|captures| captures.get(1))
                 .map(|capture| capture.as_str().to_string()),
-            text: text.clone(),
+            text: text.as_ref().map(|value| match profile {
+                Some(p) => format!("{value}, DOVI profile: {p}"),
+                None => value.clone(),
+            }),
             base_info,
             bitrate: text.as_deref().and_then(|text| {
                 bitrate_re

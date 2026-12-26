@@ -44,3 +44,11 @@ fn old_manifest_fields_deserialize_without_new_optional_metadata()
     );
     Ok(())
 }
+#[test]
+fn existing_source_kinds_keep_their_numeric_values() {
+    use haki_dl::LoadedSourceKind::*;
+    assert_eq!(
+        [Hls, Dash, Mss, HttpLiveTs, BinaryData].map(|kind| kind as usize),
+        [0, 1, 2, 3, 4]
+    );
+}

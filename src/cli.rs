@@ -1541,6 +1541,7 @@ impl Parser {
                         parse_custom_proxy(&self.value(token, inline_value)?)?
                 }
                 "--http-request-timeout" => {
+                    self.options.http_request_timeout_explicit = true;
                     self.options.http_request_timeout = parse_seconds_duration(
                         &self.value(token, inline_value)?,
                         "--http-request-timeout",
