@@ -284,6 +284,43 @@ impl MediaPart {
     }
 }
 
+/// Presentation metadata retained across DASH periods.
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DashPeriod {
+    /// Manifest period identifier.
+    pub id: Option<String>,
+    /// Original period start in seconds.
+    pub start: f64,
+    /// Advertised or derived period duration in seconds.
+    pub duration: Option<f64>,
+    /// Media time origin in seconds.
+    pub presentation_time_offset: f64,
+    /// Identifier of this period's representation.
+    pub representation_id: Option<String>,
+    /// Codec declaration for the representation.
+    pub codecs: Option<String>,
+}
+
+/// The original section at a media segment boundary.
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaSection {
+    /// DASH metadata when this boundary starts a period.
+    pub period: Option<DashPeriod>,
+    /// HLS discontinuity sequence or DASH period ordinal.
+    pub id: usize,
+    /// Initialization resource in effect for the section.
+    pub init: Option<MediaSegment>,
+    /// Original (section, source) times in seconds, in segment index order.
+    /// Populated at VOD selection, before any cuts or ad removal.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub segment_times: Vec<(f64, f64)>,
+}
+
 /// Playlist attached to a stream.
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[derive(Clone, Debug, PartialEq)]
@@ -298,6 +335,12 @@ pub struct Playlist {
     pub target_duration: Option<f64>,
     /// Initialization segment.
     pub media_init: Option<MediaSegment>,
+    /// Original section boundaries keyed by the first segment index.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")
+    )]
+    pub sections: std::collections::BTreeMap<i64, MediaSection>,
     /// Discontinuity-separated media parts.
     pub media_parts: Vec<MediaPart>,
 }
@@ -310,12 +353,67 @@ impl Default for Playlist {
             refresh_interval_ms: 15_000.0,
             target_duration: None,
             media_init: None,
+            sections: Default::default(),
             media_parts: Vec::new(),
         }
     }
 }
 
 impl Playlist {
+    /// Find a segment's section even after range filtering.
+    pub fn section(&self, index: i64) -> Option<&MediaSection> {
+        self.sections.range(..=index).next_back().map(|(_, s)| s)
+    }
+
+    /// Original time within an HLS discontinuity or DASH period and within the presentation.
+    pub fn segment_time(&self, index: i64) -> Option<(f64, f64)> {
+        let (&start, section) = self.sections.range(..=index).next_back()?;
+        section
+            .segment_times
+            .get(usize::try_from(index.checked_sub(start)?).ok()?)
+            .copied()
+    }
+
+    /// Record the original segment positions before filtering or trimming this playlist.
+    pub fn capture_vod_timeline(&mut self) {
+        let mut source = 0.0;
+        let mut local = 0.0;
+        let mut previous = None;
+        for part in &self.media_parts {
+            let Some(first) = part.media_segments.first() else {
+                continue;
+            };
+            let Some(section) = self.sections.get_mut(&first.index) else {
+                continue;
+            };
+            if Some(section.id) != previous {
+                local = 0.;
+            }
+            if let Some(period) = &section.period {
+                source = period.start;
+            }
+            previous = Some(section.id);
+            section.segment_times.clear();
+            for segment in &part.media_segments {
+                section.segment_times.push((local, source));
+                local += segment.duration;
+                source += segment.duration;
+            }
+        }
+    }
+
+    pub(crate) fn select_initialization(&mut self) {
+        if let Some(first) = self
+            .media_parts
+            .iter()
+            .flat_map(|p| &p.media_segments)
+            .next()
+            && let Some(section) = self.section(first.index)
+        {
+            self.media_init = section.init.clone();
+        }
+    }
+
     /// Sum of all media segment durations in seconds.
     pub fn total_duration(&self) -> f64 {
         self.media_parts.iter().map(MediaPart::total_duration).sum()
@@ -382,6 +480,9 @@ pub struct Stream {
     pub channels: Option<String>,
     /// Stream extension hint when known.
     pub extension: Option<String>,
+    /// All recognized representation and adaptation set roles in preference order.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub roles: Vec<RoleType>,
     /// DASH role when known.
     pub role: Option<RoleType>,
     /// Video range or color range metadata.

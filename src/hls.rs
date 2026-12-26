@@ -90,6 +90,12 @@ impl HlsParser {
                 requires_binary_merge: false,
             })
         } else {
+            // A standalone playlist is a primary stream, not an audio rendition.
+            if effective_config.custom_hls_scope == crate::CustomHlsScope::Audio {
+                effective_config.custom_method = None;
+                effective_config.custom_key = None;
+                effective_config.custom_iv = None;
+            }
             let playlist = self
                 .parse_media_playlist(text, url, &effective_config)
                 .await?;
@@ -152,8 +158,25 @@ impl HlsParser {
                 Err(error) => return Err(error),
             };
             push_allow_hls_multi_ext_map_warning(config);
+            let apply = match config.custom_hls_scope {
+                crate::CustomHlsScope::All => true,
+                crate::CustomHlsScope::Audio => stream.media_type == Some(MediaType::Audio),
+                crate::CustomHlsScope::Video => {
+                    matches!(stream.media_type, None | Some(MediaType::Video))
+                }
+            };
+            let mut scoped;
+            let effective = if apply {
+                &*config
+            } else {
+                scoped = config.clone();
+                scoped.custom_method = None;
+                scoped.custom_key = None;
+                scoped.custom_iv = None;
+                &scoped
+            };
             let playlist = self
-                .parse_media_playlist(&loaded.text, &loaded.final_url, config)
+                .parse_media_playlist(&loaded.text, &loaded.final_url, effective)
                 .await?;
             requires_binary_merge |= playlist_has_unknown_encryption(&playlist);
             if stream.media_type == Some(MediaType::Subtitles) {
@@ -173,6 +196,7 @@ impl HlsParser {
             }
             match &mut stream.playlist {
                 Some(existing) if existing.media_init.is_some() => {
+                    existing.sections = playlist.sections;
                     existing.media_parts = playlist.media_parts;
                     existing.is_live = playlist.is_live;
                     existing.refresh_interval_ms = playlist.refresh_interval_ms;
@@ -304,6 +328,8 @@ impl HlsParser {
             ..Playlist::default()
         };
         let mut parts: Vec<MediaPart> = Vec::new();
+        let mut section_id = 0usize;
+        let mut current_init = None;
         let mut current_segments: Vec<MediaSegment> = Vec::new();
         let mut pending_segment = MediaSegment::default();
         let mut expect_segment = false;
@@ -344,7 +370,13 @@ impl HlsParser {
                     return Err(Error::protocol("invalid HLS program date time"));
                 }
                 pending_segment.program_date_time = Some(value.to_string());
-            } else if line.starts_with("#EXT-X-DISCONTINUITY") {
+            } else if let Some(value) = line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:") {
+                section_id = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| Error::protocol("invalid HLS discontinuity sequence"))?;
+            } else if line == "#EXT-X-DISCONTINUITY" {
+                section_id = section_id.saturating_add(1);
                 if provider_ad_removed && let Some(part) = parts.pop() {
                     current_segments = part.media_segments;
                     provider_ad_removed = false;
@@ -379,20 +411,15 @@ impl HlsParser {
                 }
                 is_endlist = true;
             } else if let Some(value) = line.strip_prefix("#EXT-X-MAP:") {
+                let init =
+                    self.parse_map(value, url, config, &current_encryption, segment_index)?;
                 if playlist.media_init.is_none() || provider_ad_removed {
-                    playlist.media_init = Some(self.parse_map(
-                        value,
-                        url,
-                        config,
-                        &current_encryption,
-                        segment_index,
-                    )?);
-                } else {
+                    playlist.media_init = Some(init.clone());
+                } else if current_init.as_ref() != Some(&init) {
                     if !current_segments.is_empty() {
                         parts.push(MediaPart {
-                            media_segments: current_segments,
+                            media_segments: std::mem::take(&mut current_segments),
                         });
-                        current_segments = Vec::new();
                         last_range_next = None;
                     }
                     if !allow_multi_map {
@@ -400,6 +427,7 @@ impl HlsParser {
                         break;
                     }
                 }
+                current_init = Some(init);
             } else if line.starts_with('#') {
                 continue;
             } else if expect_segment {
@@ -417,12 +445,22 @@ impl HlsParser {
                 {
                     last_range_next = Some(start + length);
                 }
+                if current_segments.is_empty() {
+                    playlist.sections.insert(
+                        pending_segment.index,
+                        crate::manifest::MediaSection {
+                            id: section_id,
+                            init: current_init.clone(),
+                            ..Default::default()
+                        },
+                    );
+                }
                 current_segments.push(pending_segment);
                 pending_segment = MediaSegment::default();
                 expect_segment = false;
             }
         }
-        if !is_endlist {
+        if !current_segments.is_empty() || !is_endlist {
             parts.push(MediaPart {
                 media_segments: current_segments,
             });

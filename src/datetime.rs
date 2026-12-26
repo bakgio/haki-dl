@@ -81,7 +81,7 @@ pub(crate) fn current_local_iso_timestamp() -> String {
     iso_timestamp(now)
 }
 
-fn iso_timestamp(value: OffsetDateTime) -> String {
+pub(crate) fn iso_timestamp(value: OffsetDateTime) -> String {
     let offset_seconds = value.offset().whole_seconds();
     let sign = if offset_seconds < 0 { '-' } else { '+' };
     let absolute_offset = offset_seconds.unsigned_abs();

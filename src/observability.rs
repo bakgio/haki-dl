@@ -469,6 +469,17 @@ fn stream_metadata_json(stream: &Stream, indent: usize) -> String {
     if let Some(role) = stream.role {
         fields.push(("Role".to_string(), json_string(&role_text(role))));
     }
+    fields.push((
+        "Roles".into(),
+        array_json(
+            &stream
+                .roles
+                .iter()
+                .map(|r| json_string(&role_text(*r)))
+                .collect::<Vec<_>>(),
+            indent + 2,
+        ),
+    ));
     push_option_string(&mut fields, "VideoRange", stream.video_range.as_deref());
     push_option_string(
         &mut fields,
@@ -512,16 +523,14 @@ fn playlist_json(playlist: &Playlist, indent: usize) -> String {
         ),
     ];
     push_option_number(&mut fields, "TargetDuration", playlist.target_duration);
-    if let Some(init) = &playlist.media_init {
-        fields.push(("MediaInit".to_string(), segment_json(init, indent + 2)));
-    }
+
     fields.push((
         "MediaParts".to_string(),
         array_json(
             &playlist
                 .media_parts
                 .iter()
-                .map(|part| media_part_json(part, indent + 4))
+                .map(|part| media_part_json(playlist, part, indent + 4))
                 .collect::<Vec<_>>(),
             indent + 2,
         ),
@@ -529,28 +538,81 @@ fn playlist_json(playlist: &Playlist, indent: usize) -> String {
     object_json(&fields, indent)
 }
 
-fn media_part_json(part: &MediaPart, indent: usize) -> String {
-    object_json(
-        &[(
-            "MediaSegments".to_string(),
-            array_json(
-                &part
-                    .media_segments
-                    .iter()
-                    .map(|segment| segment_json(segment, indent + 4))
-                    .collect::<Vec<_>>(),
-                indent + 2,
-            ),
-        )],
-        indent,
-    )
+fn media_part_json(playlist: &Playlist, part: &MediaPart, indent: usize) -> String {
+    let mut fields = Vec::new();
+    let section = part
+        .media_segments
+        .first()
+        .and_then(|seg| playlist.section(seg.index));
+    let init = section.map_or(playlist.media_init.as_ref(), |s| s.init.as_ref());
+    if let Some(init) = init {
+        fields.push((
+            "MediaInit".into(),
+            segment_json(init, indent + 2, None, None),
+        ));
+    }
+    let mut time = None;
+    if let Some(section) = section {
+        if let Some(period) = &section.period {
+            fields.push(("PeriodIndex".into(), section.id.to_string()));
+            push_option_string(&mut fields, "PeriodId", period.id.as_deref());
+            fields.push(("PeriodStart".into(), number_json(period.start)));
+            push_option_number(&mut fields, "PeriodDuration", period.duration);
+            fields.push((
+                "PresentationTimeOffset".into(),
+                number_json(period.presentation_time_offset),
+            ));
+            push_option_string(
+                &mut fields,
+                "RepresentationId",
+                period.representation_id.as_deref(),
+            );
+            push_option_string(&mut fields, "Codecs", period.codecs.as_deref());
+            time = Some(period.presentation_time_offset);
+        } else {
+            fields.push(("DiscontinuitySequence".into(), section.id.to_string()));
+        }
+    }
+    let segments = part
+        .media_segments
+        .iter()
+        .map(|segment| {
+            let timings = playlist.segment_time(segment.index);
+            let presentation =
+                time.map(
+                    |value| match (section.and_then(|s| s.period.as_ref()), timings) {
+                        (Some(period), Some((local, _))) => period.presentation_time_offset + local,
+                        _ => value,
+                    },
+                );
+            let entry = segment_json(segment, indent + 4, presentation, timings);
+            if let Some(t) = &mut time {
+                *t += segment.duration;
+            }
+            entry
+        })
+        .collect::<Vec<_>>();
+    fields.push(("MediaSegments".into(), array_json(&segments, indent + 2)));
+    object_json(&fields, indent)
 }
 
-fn segment_json(segment: &MediaSegment, indent: usize) -> String {
+fn segment_json(
+    segment: &MediaSegment,
+    indent: usize,
+    presentation: Option<f64>,
+    times: Option<(f64, f64)>,
+) -> String {
     let mut fields = vec![
         ("Index".to_string(), segment.index.to_string()),
         ("Duration".to_string(), number_json(segment.duration)),
     ];
+    push_option_number(&mut fields, "PresentationTime", presentation);
+    if let Some((local, source)) = times {
+        if presentation.is_none() {
+            fields.push(("HlsTime".into(), number_json(local)));
+        }
+        fields.push(("SourceTime".into(), number_json(source)));
+    }
     push_option_string(&mut fields, "Title", segment.title.as_deref());
     push_option_string(
         &mut fields,
@@ -562,7 +624,7 @@ fn segment_json(segment: &MediaSegment, indent: usize) -> String {
     push_option_number(&mut fields, "ExpectLength", segment.expected_length);
     fields.push((
         "EncryptInfo".to_string(),
-        encryption_json(&segment.encryption, indent + 2),
+        encryption_json(&segment.encryption, indent + 2, segment.index < 0),
     ));
     fields.push((
         "IsEncrypted".to_string(),
@@ -576,12 +638,25 @@ fn segment_json(segment: &MediaSegment, indent: usize) -> String {
     object_json(&fields, indent)
 }
 
-fn encryption_json(encryption: &EncryptionInfo, indent: usize) -> String {
+fn encryption_json(encryption: &EncryptionInfo, indent: usize, init: bool) -> String {
     let mut fields = vec![(
         "Method".to_string(),
         json_string(encryption_method_text(encryption.method)),
     )];
-    push_option_bytes(&mut fields, "Key", encryption.key.as_deref());
+    if init && let Some(id) = &encryption.kid {
+        use std::fmt::Write;
+        let mut hex = String::new();
+        for b in id {
+            let _ = write!(hex, "{b:02x}");
+        }
+        fields.push(("KID".into(), json_string(&hex)));
+    }
+    push_option_string(&mut fields, "KeyFormat", encryption.key_format.as_deref());
+    push_option_string(
+        &mut fields,
+        "KeyFormatVersions",
+        encryption.key_format_versions.as_deref(),
+    );
     push_option_bytes(&mut fields, "IV", encryption.iv.as_deref());
     object_json(&fields, indent)
 }

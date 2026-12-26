@@ -128,6 +128,69 @@ pub fn sync_live_startup_windows(streams: &mut [Stream], take_last_count: i32) {
     trim_live_take_window(streams, &active_indices, take_last_count);
 }
 
+/// Trim each live rendition to the segment covering the requested start.
+/// Validate every rendition before mutating any of them.
+pub fn apply_catchup(streams: &mut [Stream], start: crate::LiveCatchup) -> Result<()> {
+    let mut offsets = Vec::new();
+    for stream in streams.iter() {
+        let playlist = stream
+            .playlist
+            .as_ref()
+            .filter(|p| p.is_live)
+            .ok_or_else(|| crate::Error::config("catch-up requires a live playlist"))?;
+        let duration = playlist.total_duration();
+        let mut elapsed = 0.0;
+        let mut anchor = None;
+        for segment in playlist.media_parts.iter().flat_map(|p| &p.media_segments) {
+            if let Some(ms) = segment
+                .program_date_time
+                .as_deref()
+                .and_then(crate::datetime::parse_manifest_timestamp_millis)
+            {
+                anchor = Some(ms as f64 / 1000.0 - elapsed);
+                break;
+            }
+            elapsed += segment.duration;
+        }
+        let offset = match start {
+            crate::LiveCatchup::Lookback(d) => duration - d.as_secs_f64(),
+            crate::LiveCatchup::Timestamp(ms) => {
+                ms as f64 / 1000.0
+                    - anchor.ok_or_else(|| {
+                        crate::Error::config("catch-up timestamp requires manifest timing")
+                    })?
+            }
+        };
+        if !duration.is_finite() || offset < -0.000_1 || offset >= duration {
+            return Err(crate::Error::config(
+                "catch-up start outside the available live window",
+            ));
+        }
+        offsets.push(offset);
+    }
+    for (stream, offset) in streams.iter_mut().zip(offsets) {
+        if let Some(p) = stream.playlist.as_mut() {
+            let mut end = 0.0;
+            let mut skipped = 0.0;
+            for part in &mut p.media_parts {
+                part.media_segments.retain(|segment| {
+                    end += segment.duration;
+                    if end <= offset + 0.000_001 {
+                        skipped = end;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            p.media_parts.retain(|part| !part.media_segments.is_empty());
+            p.select_initialization();
+            stream.skipped_duration = Some(skipped);
+        }
+    }
+    Ok(())
+}
+
 /// Computes the live playlist refresh wait in seconds.
 pub fn compute_live_wait_seconds(streams: &[Stream], override_wait: Option<i32>) -> u32 {
     if let Some(value) = override_wait {
@@ -182,6 +245,16 @@ pub fn filter_new_live_segments(
             events: Vec::new(),
         });
     };
+    if playlist.media_parts.len() > 1 {
+        let segments = playlist
+            .media_parts
+            .drain(..)
+            .flat_map(|p| p.media_segments)
+            .collect();
+        playlist.media_parts.push(crate::MediaPart {
+            media_segments: segments,
+        });
+    }
     let Some(part) = playlist.media_parts.first_mut() else {
         return Ok(LiveRefreshResult {
             new_segments: Vec::new(),
@@ -236,7 +309,12 @@ pub fn filter_new_live_segments(
             if state.last_file_name.is_empty() && state.last_date_time_unix == 0 {
                 part.media_segments.clone()
             } else {
-                Vec::new()
+                // A slow refresh may miss the last recorded segment entirely.
+                part.media_segments
+                    .iter()
+                    .filter(|seg| seg.index > state.max_index)
+                    .cloned()
+                    .collect()
             }
         });
     if let Some(new_min) = new_segments.iter().map(|segment| segment.index).min()

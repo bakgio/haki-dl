@@ -167,7 +167,8 @@ fn drop_filter_distinguishes_streams_by_display_metadata() -> Result<(), Box<dyn
 }
 
 #[test]
-fn drop_filter_uses_display_identity_for_selected_streams() -> Result<(), Box<dyn Error>> {
+fn drop_filter_preserves_other_languages_with_identical_display_labels()
+-> Result<(), Box<dyn Error>> {
     let streams = vec![
         Stream {
             media_type: Some(MediaType::Video),
@@ -195,7 +196,7 @@ fn drop_filter_uses_display_identity_for_selected_streams() -> Result<(), Box<dy
         }),
     )?;
 
-    assert!(remaining.is_empty());
+    assert_eq!(remaining, streams[1..]);
     Ok(())
 }
 

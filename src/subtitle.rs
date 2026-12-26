@@ -53,7 +53,11 @@ pub struct SubtitleImage {
 
 /// Parses a WebVTT document.
 pub fn parse_webvtt(text: &str, base_timestamp_ms: i64) -> Result<WebVttSubtitle> {
-    if !text.trim().starts_with("WEBVTT") {
+    if !text
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .starts_with("WEBVTT")
+    {
         return Err(Error::subtitle("invalid WebVTT header"));
     }
 
@@ -123,21 +127,93 @@ impl WebVttSubtitle {
                 continue;
             }
             if let Some(last) = self.cues.last_mut()
-                && cue.start_ms - last.end_ms <= 1
+                && cue.start_ms >= last.start_ms
+                && cue.start_ms.saturating_sub(last.end_ms) <= 1
+                && cue.settings == last.settings
                 && cue.payload == last.payload
             {
-                last.end_ms = cue.end_ms;
+                last.end_ms = last.end_ms.max(cue.end_ms);
                 continue;
             }
             self.cues.push(cue);
         }
     }
 
+    /// Map a WebVTT segment to the selected media clock, in milliseconds.
+    /// Without a media clock, prefer the mapping with the greatest cue overlap
+    /// with the segment. This preserves silence before the first cue.
+    pub fn align_hls(
+        &mut self,
+        text: &str,
+        media_start_ms: Option<i64>,
+        source_start_ms: i64,
+        segment_start_ms: i64,
+        segment_duration_ms: i64,
+    ) -> Result<()> {
+        let origin = media_start_ms.unwrap_or(source_start_ms) as f64;
+        let mut timestamp = 0.0;
+        let mut delta = -origin;
+        if let Some(line) = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("X-TIMESTAMP-MAP"))
+        {
+            let invalid = || Error::subtitle("invalid WebVTT timestamp map");
+            let fields = line.split_once('=').ok_or_else(invalid)?.1;
+            let value = |key: &str| {
+                fields
+                    .split(',')
+                    .find_map(|s| s.trim().strip_prefix(key))
+                    .ok_or_else(invalid)
+            };
+            let local = parse_timestamp_ms(value("LOCAL:")?)? as f64;
+            let ticks = value("MPEGTS:")?.parse::<u64>().map_err(|_| invalid())?;
+            let first = self.cues.first().map_or(local, |cue| cue.start_ms as f64);
+            const WRAP_MS: f64 = (1_u64 << 33) as f64 / 90.0;
+            timestamp = ticks as f64 / 90.0;
+            timestamp += ((origin + segment_start_ms as f64 - timestamp - first + local) / WRAP_MS)
+                .round()
+                * WRAP_MS;
+            delta += timestamp - local;
+        }
+        let mut offset = delta.round() as i64;
+        if media_start_ms.is_none() {
+            let overlap = |shift: i64| {
+                self.cues
+                    .iter()
+                    .map(|cue| {
+                        let lo = cue.start_ms.saturating_add(shift).max(segment_start_ms);
+                        let hi = cue
+                            .end_ms
+                            .saturating_add(shift)
+                            .min(segment_start_ms.saturating_add(segment_duration_ms));
+                        hi.saturating_sub(lo).max(0) as i128
+                    })
+                    .sum::<i128>()
+            };
+            let mut best = overlap(offset);
+            for extra in [origin, -timestamp, origin - timestamp] {
+                let candidate = (delta + extra).round() as i64;
+                let score = overlap(candidate);
+                if score > best {
+                    best = score;
+                    offset = candidate;
+                }
+            }
+        }
+        self.cues.retain_mut(|cue| {
+            cue.start_ms = cue.start_ms.saturating_add(offset).max(0);
+            cue.end_ms = cue.end_ms.saturating_add(offset);
+            cue.end_ms > cue.start_ms
+        });
+        self.mpegts_timestamp = 0;
+        Ok(())
+    }
+
     /// Shifts all cues left by the requested amount, saturating at zero.
     pub fn left_shift_ms(&mut self, amount_ms: i64) {
         for cue in &mut self.cues {
-            cue.start_ms = (cue.start_ms - amount_ms).max(0);
-            cue.end_ms = (cue.end_ms - amount_ms).max(0);
+            cue.start_ms = cue.start_ms.saturating_sub(amount_ms).max(0);
+            cue.end_ms = cue.end_ms.saturating_sub(amount_ms).max(0);
         }
     }
 
@@ -545,14 +621,19 @@ fn parse_timestamp_ms(value: &str) -> Result<i64> {
         }
         None => (value.as_str(), 0),
     };
-    let mut total = millis;
-    for (power, part) in time_part.split(':').rev().enumerate() {
-        let component = part
-            .parse::<i64>()
-            .map_err(|_| Error::subtitle("invalid subtitle timestamp"))?;
-        total += component * 60_i64.pow(power as u32) * 1000;
+    let invalid = || Error::subtitle("invalid subtitle timestamp");
+    let mut seconds = 0_i64;
+    for part in time_part.split(':') {
+        let component = part.parse::<i64>().map_err(|_| invalid())?;
+        seconds = seconds
+            .checked_mul(60)
+            .and_then(|v| v.checked_add(component))
+            .ok_or_else(invalid)?;
     }
-    Ok(total)
+    seconds
+        .checked_mul(1000)
+        .and_then(|v| v.checked_add(millis))
+        .ok_or_else(invalid)
 }
 
 fn format_vtt_time(milliseconds: i64) -> String {

@@ -341,6 +341,13 @@ pub async fn partial_combine_files(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 /// Builds the ffmpeg per-stream merge command line.
 pub fn plan_ffmpeg_merge(request: FfmpegMergeRequest<'_>) -> Result<MuxCommandPlan> {
+    plan_merge_input(request, None)
+}
+
+pub(crate) fn plan_merge_input(
+    request: FfmpegMergeRequest<'_>,
+    local: Option<&str>,
+) -> Result<MuxCommandPlan> {
     let FfmpegMergeRequest {
         binary,
         files,
@@ -361,7 +368,9 @@ pub fn plan_ffmpeg_merge(request: FfmpegMergeRequest<'_>) -> Result<MuxCommandPl
         .map(Path::to_path_buf)
         .ok_or_else(|| Error::mux("input file has no parent directory"))?;
     let mut command = String::from("-loglevel warning -nostdin ");
-    if use_concat_demuxer {
+    if let Some(url) = local {
+        command.push_str(&format!(" -i \"{url}\""));
+    } else if use_concat_demuxer {
         let concat_list_path = concat_list_path
             .ok_or_else(|| Error::mux("ffmpeg concat demuxer requires a concat list path"))?;
         let concat_list_path = absolute_output_base_path(concat_list_path)?;

@@ -204,6 +204,8 @@ pub struct StreamFilter {
     pub channels: Option<String>,
     pub range: Option<String>,
     pub url: Option<String>,
+    /// Match DASH period IDs, including individual sections of a merged track.
+    pub period: Option<String>,
     pub segment_count_min: Option<i64>,
     pub segment_count_max: Option<i64>,
     pub playlist_duration_min: Option<f64>,
@@ -246,9 +248,141 @@ impl Default for MuxAfterDoneOptions {
     }
 }
 
+/// Preferred protocol for outgoing media requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HttpVersion {
+    /// Require HTTP/1.1.
+    #[default]
+    Http11,
+    /// Negotiate HTTP/2 when available, allowing HTTP/1.1.
+    PreferHttp2,
+}
+
+/// How FFmpeg should access ordered segments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FfmpegConcatMode {
+    /// Serve one seekable input over a temporary loopback connection.
+    #[default]
+    LocalHttp,
+    /// Use FFmpeg's concat protocol.
+    Protocol,
+    /// Write a file list for FFmpeg's concat demuxer.
+    Demuxer,
+}
+
+/// HLS media types eligible for user-provided overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CustomHlsScope {
+    /// All renditions.
+    #[default]
+    All,
+    /// Video and primary multiplexed streams.
+    Video,
+    /// Separate audio renditions.
+    Audio,
+}
+
+/// Start point in the currently advertised live window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveCatchup {
+    /// Duration before the end of the available media.
+    Lookback(Duration),
+    /// Absolute start in milliseconds since the Unix epoch.
+    Timestamp(i64),
+}
+
+impl std::str::FromStr for HttpVersion {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "1.1" => Ok(Self::Http11),
+            "2" => Ok(Self::PreferHttp2),
+            _ => Err(Error::config("HTTP version must be 1.1 or 2")),
+        }
+    }
+}
+
+impl std::str::FromStr for FfmpegConcatMode {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_uppercase().as_str() {
+            "LOCAL_HTTP" => Ok(Self::LocalHttp),
+            "PROTOCOL" => Ok(Self::Protocol),
+            "DEMUXER" => Ok(Self::Demuxer),
+            _ => Err(Error::config("expected LOCAL_HTTP, PROTOCOL or DEMUXER")),
+        }
+    }
+}
+
+impl std::str::FromStr for CustomHlsScope {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_uppercase().as_str() {
+            "ALL" => Ok(Self::All),
+            "VIDEO" => Ok(Self::Video),
+            "AUDIO" => Ok(Self::Audio),
+            _ => Err(Error::config("expected ALL, VIDEO or AUDIO")),
+        }
+    }
+}
+
+impl std::str::FromStr for LiveCatchup {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        if let Some(time) = crate::datetime::parse_manifest_timestamp(s) {
+            return Ok(Self::Timestamp(time.unix_millis));
+        }
+        let invalid =
+            || Error::config("catch-up requires a positive HH:mm:ss duration or ISO timestamp");
+        let mut parts = s.split(':');
+        let mut seconds = 0u64;
+        for i in 0..3 {
+            let field = parts.next().ok_or_else(invalid)?;
+            let n = field.parse::<u64>().map_err(|_| invalid())?;
+            if !field.bytes().all(|v| v.is_ascii_digit())
+                || (i != 0 && (field.len() != 2 || n >= 60))
+            {
+                return Err(invalid());
+            }
+            seconds = seconds
+                .checked_mul(60)
+                .and_then(|v| v.checked_add(n))
+                .ok_or_else(invalid)?;
+        }
+        if seconds == 0 || parts.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(Self::Lookback(Duration::from_secs(seconds)))
+    }
+}
+
 /// Typed download options using canonical snake_case option names.
+///
+/// Start with [`DownloadOptions::default`] and set just the fields you need.
+/// A struct update with `..Default::default()` picks up defaults for new options.
+/// Only the executable loads per-user configuration implicitly.
 #[derive(Clone, Debug)]
 pub struct DownloadOptions {
+    /// Optional Netscape cookie file. Cookies are scoped to this download.
+    pub cookies: Option<PathBuf>,
+    /// HTTP protocol preference.
+    pub http_version: HttpVersion,
+    /// Source interface name or local IP address.
+    pub interface: Option<String>,
+    /// Renditions to which the custom HLS overrides apply.
+    pub custom_hls_scope: CustomHlsScope,
+    /// Segment input strategy for FFmpeg.
+    pub ffmpeg_concat_mode: FfmpegConcatMode,
+    /// Stop recording after this much time without new segments.
+    pub live_idle_timeout: Option<Duration>,
+    /// Start within the available live window, overriding the initial segment count.
+    pub live_catchup: Option<LiveCatchup>,
+    /// Emit VOD section information and stop before downloading.
+    pub vod_list_parts: bool,
+    /// Force or suppress section selection in an interactive CLI session.
+    pub vod_select_parts: Option<bool>,
+    /// Zero-based section IDs to exclude, including matching audio and subtitles.
+    pub vod_drop_parts: Vec<usize>,
     /// Active compatibility profile.
     pub compatibility_profile: CompatibilityProfile,
     pub log_level: LogLevel,
@@ -352,6 +486,16 @@ pub struct DownloadOptions {
 impl Default for DownloadOptions {
     fn default() -> Self {
         Self {
+            cookies: None,
+            http_version: HttpVersion::default(),
+            interface: None,
+            custom_hls_scope: CustomHlsScope::All,
+            ffmpeg_concat_mode: FfmpegConcatMode::default(),
+            live_idle_timeout: None,
+            live_catchup: None,
+            vod_list_parts: false,
+            vod_select_parts: None,
+            vod_drop_parts: Vec::new(),
             compatibility_profile: CompatibilityProfile::CliCompatible,
             log_level: LogLevel::Info,
             tmp_dir: None,
@@ -420,6 +564,41 @@ impl Default for DownloadOptions {
             no_ansi_color: false,
             disable_update_check: false,
         }
+    }
+}
+
+impl DownloadOptions {
+    /// Validate options shared by the library, RPC and CLI before starting I/O.
+    pub fn validate(&self) -> Result<()> {
+        if self.live_idle_timeout.is_some_and(|v| v.is_zero()) {
+            return Err(Error::config("live idle timeout must be positive"));
+        }
+        if let Some(start) = self.live_catchup {
+            if self.live_perform_as_vod || self.custom_range.is_some() {
+                return Err(Error::config(
+                    "--live-catchup conflicts with --live-perform-as-vod and --custom-range",
+                ));
+            }
+            if matches!(start, LiveCatchup::Lookback(d) if d.is_zero())
+                || self.live_record_limit.is_some_and(|v| v.is_zero())
+            {
+                return Err(Error::config("live catch-up durations must be positive"));
+            }
+        }
+        if self.interface.as_ref().is_some_and(|v| v.trim().is_empty()) {
+            return Err(Error::config("network interface cannot be empty"));
+        }
+        if self.use_ffmpeg_concat_demuxer && self.ffmpeg_concat_mode == FfmpegConcatMode::Protocol {
+            return Err(Error::config("conflicting FFmpeg concatenation modes"));
+        }
+        if self.vod_select_parts == Some(true)
+            && (!self.vod_drop_parts.is_empty() || self.vod_list_parts)
+        {
+            return Err(Error::config(
+                "interactive VOD selection cannot be combined with listing or dropping parts",
+            ));
+        }
+        Ok(())
     }
 }
 

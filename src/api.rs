@@ -25,6 +25,7 @@ impl DownloadClient {
         if request.input.trim().is_empty() {
             return Err(Error::config("input must not be empty"));
         }
+        request.options.validate()?;
         Ok(DownloadSession::new(request))
     }
 }

@@ -74,6 +74,8 @@ pub struct ParserConfig {
     pub key_retry_count: u32,
     /// Segment URL keywords retained for higher-level cleanup after selection.
     pub ad_keywords: Vec<String>,
+    /// Renditions eligible for custom HLS overrides.
+    pub custom_hls_scope: crate::CustomHlsScope,
     /// Custom encryption method override.
     pub custom_method: Option<EncryptionMethod>,
     /// Custom key override.
@@ -96,6 +98,7 @@ impl Default for ParserConfig {
             urlprocessor_args: None,
             key_retry_count: 3,
             ad_keywords: Vec::new(),
+            custom_hls_scope: crate::CustomHlsScope::All,
             custom_method: None,
             custom_key: None,
             custom_iv: None,
@@ -118,6 +121,7 @@ impl ParserConfig {
             append_url_params: options.append_url_params,
             urlprocessor_args: options.urlprocessor_args.clone(),
             ad_keywords: Vec::new(),
+            custom_hls_scope: options.custom_hls_scope,
             custom_method: options
                 .custom_hls_method
                 .as_ref()

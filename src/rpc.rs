@@ -745,7 +745,9 @@ impl RpcSessionManager {
         })?;
         let mut global = self.lock_global_options()?;
         let mut selector = global.stream_selector.clone();
-        apply_options_object(&mut global.options, &mut selector, object)?;
+        let mut candidate = global.options.clone();
+        apply_options_object(&mut candidate, &mut selector, object)?;
+        global.options = candidate;
         global.stream_selector = selector;
         global
             .snapshot
@@ -1052,7 +1054,9 @@ impl RpcSessionManager {
             return Err(RpcError::invalid_params("download cannot change options"));
         }
         let mut selector = Some(state.stream_selector.clone());
-        apply_options_object(&mut state.options, &mut selector, object)?;
+        let mut candidate = state.options.clone();
+        apply_options_object(&mut candidate, &mut selector, object)?;
+        state.options = candidate;
         state.stream_selector =
             selector.unwrap_or_else(|| stream_selector_from_options(&state.options));
         state
@@ -2886,6 +2890,49 @@ fn apply_options_object(
             "livekeepsegments" => options.live_keep_segments = option_bool(key, value)?,
             "liveperformasvod" => options.live_perform_as_vod = option_bool(key, value)?,
             "liverecordlimit" => options.live_record_limit = Some(parse_duration_text(key, value)?),
+            "httpversion" => {
+                options.http_version = required_option_string(key, value)?
+                    .parse()
+                    .map_err(|_| RpcError::invalid_params("expected HTTP version 1.1 or 2"))?
+            }
+            "interface" => options.interface = Some(required_option_string(key, value)?.to_owned()),
+            "customhlsscope" => {
+                options.custom_hls_scope = required_option_string(key, value)?
+                    .parse()
+                    .map_err(|_| RpcError::invalid_params("expected ALL, VIDEO or AUDIO"))?
+            }
+            "ffmpegconcatmode" => {
+                options.ffmpeg_concat_mode = required_option_string(key, value)?
+                    .parse()
+                    .map_err(|_| RpcError::invalid_params("invalid FFmpeg input mode"))?
+            }
+            "liveidletimeout" => {
+                options.live_idle_timeout = Some(Duration::from_secs(option_u64(key, value)?))
+            }
+            "livecatchup" => {
+                options.live_catchup = Some(
+                    required_option_string(key, value)?
+                        .parse()
+                        .map_err(|_| RpcError::invalid_params("invalid catch-up time"))?,
+                )
+            }
+            "vodlistparts" => options.vod_list_parts = option_bool(key, value)?,
+            "vodselectparts" if option_bool(key, value)? => {
+                return Err(RpcError::invalid_params(
+                    "use vodDropParts for noninteractive selection",
+                ));
+            }
+            "vodselectparts" => options.vod_select_parts = Some(false),
+            "voddropparts" => {
+                options.vod_drop_parts =
+                    crate::vod::parse_part_ids(required_option_string(key, value)?)
+                        .map_err(|_| RpcError::invalid_params("invalid VOD part IDs"))?
+            }
+            "cookies" => {
+                return Err(RpcError::invalid_params(
+                    "local cookie files are available to CLI and library callers only",
+                ));
+            }
             "livetakecount" => options.live_take_count = option_i32(key, value)?,
             "livewaittime" => options.live_wait_time = Some(option_i32(key, value)?),
             "livefixvttbyaudio" => options.live_fix_vtt_by_audio = option_bool(key, value)?,
@@ -2897,7 +2944,9 @@ fn apply_options_object(
             _ => {}
         }
     }
-    Ok(())
+    options
+        .validate()
+        .map_err(|error| RpcError::invalid_params(error.to_string()))
 }
 
 fn stream_selector_from_options(options: &DownloadOptions) -> StreamSelector {
@@ -3043,6 +3092,7 @@ fn parse_stream_filter_text(value: &str) -> RpcCallResult<StreamFilter> {
         params.get("channel")?,
         params.get("range")?,
         params.get("url")?,
+        params.get("period")?,
         params.get("segsMin")?,
         params.get("segsMax")?,
         params.get("plistDurMin")?,
@@ -3071,6 +3121,7 @@ fn parse_stream_filter_object(object: &Map<String, Value>) -> RpcCallResult<Stre
         get("channel")?.or(get("channels")?),
         get("range")?,
         get("url")?,
+        get("period")?,
         get("segsMin")?.or(get("segmentCountMin")?),
         get("segsMax")?.or(get("segmentCountMax")?),
         get("plistDurMin")?.or(get("playlistDurationMin")?),
@@ -3093,6 +3144,7 @@ fn parse_stream_filter_parts(
     channels: Option<String>,
     range: Option<String>,
     url: Option<String>,
+    period: Option<String>,
     segment_count_min: Option<String>,
     segment_count_max: Option<String>,
     playlist_duration_min: Option<String>,
@@ -3117,6 +3169,7 @@ fn parse_stream_filter_parts(
         channels: validate_filter_regex(channels, "channel")?,
         range: validate_filter_regex(range, "range")?,
         url: validate_filter_regex(url, "url")?,
+        period: validate_filter_regex(period, "period")?,
         segment_count_min: parse_optional_i64(segment_count_min, "segsMin")?,
         segment_count_max: parse_optional_i64(segment_count_max, "segsMax")?,
         playlist_duration_min: parse_optional_filter_duration(

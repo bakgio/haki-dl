@@ -1,6 +1,6 @@
 //! DASH MPD parsing.
 
-use crate::datetime::{parse_manifest_timestamp, parse_manifest_timestamp_seconds};
+use crate::datetime::{parse_manifest_timestamp, parse_manifest_timestamp_millis};
 use crate::error::{Error, Result};
 use crate::manifest::{
     EncryptionInfo, EncryptionMethod, ExtractorType, KeySource, MediaPart, MediaSegment, MediaType,
@@ -24,6 +24,29 @@ pub struct DashManifest {
     pub publish_time: Option<String>,
     /// Minimum update period in seconds.
     pub minimum_update_period: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct PeriodClock {
+    dynamic: bool,
+    start: Option<f64>,
+    now: f64,
+    depth: f64,
+}
+
+impl PeriodClock {
+    // Return the skipped prefix and the number of fully published segments.
+    // Numbered templates start at the period boundary. Explicit timelines can
+    // have an independent origin in media ticks.
+    fn window(self, origin: f64, duration: f64, scale: f64) -> Result<(i64, i64)> {
+        let start = self
+            .start
+            .ok_or_else(|| Error::protocol("invalid DASH availability start time"))?;
+        let end = (self.now - start) * scale - origin;
+        let skipped = ((end - self.depth * scale) / duration).floor().max(0.0) as i64;
+        let published = (end / duration).floor().max(0.0) as i64;
+        Ok((skipped, published.saturating_sub(skipped).max(0)))
+    }
 }
 
 /// DASH parser.
@@ -50,6 +73,22 @@ impl DashParser {
 
     /// Parses an MPD document after default manifest text processing.
     pub fn parse(&self, raw_text: &str, url: &str, config: &ParserConfig) -> Result<DashManifest> {
+        self.parse_at(raw_text, url, config, SystemTime::now())
+    }
+
+    /// Parse an MPD at a specific wall-clock time, shared by every rendition.
+    /// This also supports replaying a previously captured live manifest.
+    pub fn parse_at(
+        &self,
+        raw_text: &str,
+        url: &str,
+        config: &ParserConfig,
+        now: SystemTime,
+    ) -> Result<DashManifest> {
+        let now = now
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or_else(|e| -e.duration().as_secs_f64());
         let mut effective_config = config.clone();
         if effective_config.url.is_empty() {
             effective_config.url = url.to_string();
@@ -84,7 +123,9 @@ impl DashParser {
             Some(value) if !value.is_empty() => parse_duration(value, "timeShiftBufferDepth")?,
             _ => 60.0,
         };
-        let availability_start_time = attr(mpd, "availabilityStartTime");
+        let availability = attr(mpd, "availabilityStartTime")
+            .and_then(parse_manifest_timestamp_millis)
+            .map(|ms| ms as f64 / 1000.0);
         let mut base_url = if config.base_url.is_empty() {
             url.to_string()
         } else {
@@ -93,13 +134,36 @@ impl DashParser {
         base_url = extend_base_url(mpd, &base_url);
 
         let mut streams = Vec::new();
-        for period in children(mpd, "Period") {
+        let periods = children(mpd, "Period").collect::<Vec<_>>();
+        let mut next_start = 0.0;
+        for (ordinal, period) in periods.iter().copied().enumerate() {
+            let period_start = attr(period, "start")
+                .map(|v| parse_duration(v, "Period start"))
+                .transpose()?
+                .unwrap_or(next_start);
+            let next = periods
+                .get(ordinal + 1)
+                .and_then(|p| attr(*p, "start"))
+                .map(|v| parse_duration(v, "Period start"))
+                .transpose()?;
             let period_id = attr(period, "id").map(str::to_string);
             let period_duration = attr(period, "duration")
                 .map(|value| parse_duration(value, "Period duration"))
                 .transpose()?
-                .or(media_duration);
+                .or_else(|| {
+                    next.or(media_duration)
+                        .map(|end| (end - period_start).max(0.0))
+                });
+            next_start = period_start + period_duration.unwrap_or_default();
             let period_base = extend_base_url(period, &base_url);
+            let clock = PeriodClock {
+                dynamic: is_dynamic,
+                start: availability
+                    .filter(|_| is_dynamic)
+                    .map(|s| s + period_start),
+                now,
+                depth: time_shift,
+            };
             for adaptation in children(period, "AdaptationSet") {
                 let adaptation_base = extend_base_url(adaptation, &period_base);
                 let mut carried_media_type = attr(adaptation, "contentType")
@@ -123,9 +187,7 @@ impl DashParser {
                         &representation_base,
                         period_id.clone(),
                         period_duration,
-                        is_dynamic,
-                        time_shift,
-                        availability_start_time,
+                        clock,
                         publish_time.clone(),
                         url,
                         config,
@@ -133,6 +195,39 @@ impl DashParser {
                     if has_content_protection(adaptation) || has_content_protection(representation)
                     {
                         apply_content_protection(&mut stream, adaptation, representation);
+                    }
+                    if let Some(playlist) = stream.playlist.as_mut() {
+                        let template = first_child(representation, "SegmentTemplate")
+                            .or_else(|| first_child(adaptation, "SegmentTemplate"))
+                            .or_else(|| first_child(representation, "SegmentList"))
+                            .or_else(|| first_child(adaptation, "SegmentList"));
+                        let scale = template
+                            .and_then(|t| attr(t, "timescale"))
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|v| *v > 0.0)
+                            .unwrap_or(1.0);
+                        let offset = template
+                            .and_then(|t| attr(t, "presentationTimeOffset"))
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or_default()
+                            / scale;
+                        let period = crate::manifest::DashPeriod {
+                            id: period_id.clone(),
+                            start: period_start,
+                            duration: period_duration,
+                            presentation_time_offset: offset,
+                            representation_id: attr(representation, "id").map(str::to_owned),
+                            codecs: stream.codecs.clone(),
+                        };
+                        playlist.sections.insert(
+                            0,
+                            crate::manifest::MediaSection {
+                                id: ordinal,
+                                init: playlist.media_init.clone(),
+                                period: Some(period),
+                                ..Default::default()
+                            },
+                        );
                     }
                     merge_or_push_stream(&mut streams, stream, is_dynamic);
                 }
@@ -179,6 +274,7 @@ impl DashParser {
                 && let (Some(existing), Some(updated)) =
                     (stream.playlist.as_mut(), new_stream.playlist.as_ref())
             {
+                existing.sections = updated.sections.clone();
                 existing.media_parts = updated.media_parts.clone();
             }
         }
@@ -194,6 +290,11 @@ impl DashParser {
             };
             if let Some(init) = &mut playlist.media_init {
                 init.url = self.process_resolved_url(&init.url, config)?;
+            }
+            for section in playlist.sections.values_mut() {
+                if let Some(init) = &mut section.init {
+                    init.url = self.process_resolved_url(&init.url, config)?;
+                }
             }
             for part in &mut playlist.media_parts {
                 for segment in &mut part.media_segments {
@@ -214,9 +315,7 @@ impl DashParser {
         base_url: &str,
         period_id: Option<String>,
         period_duration: Option<f64>,
-        is_dynamic: bool,
-        time_shift: f64,
-        availability_start_time: Option<&str>,
+        clock: PeriodClock,
         publish_time: Option<String>,
         url: &str,
         config: &ParserConfig,
@@ -227,6 +326,14 @@ impl DashParser {
             .map(str::to_string);
         let parsed_role = role_type(representation).or_else(|| role_type(adaptation));
         let role = parsed_role.map(|role| role.value);
+        let mut roles = Vec::new();
+        for r in children(representation, "Role").chain(children(adaptation, "Role")) {
+            if let Some(value) = attr(r, "value").and_then(parse_role_value)
+                && !roles.contains(&value.value)
+            {
+                roles.push(value.value);
+            }
+        }
         let forces_subtitle_role = parsed_role
             .map(|role| role.forces_subtitle_media_type)
             .unwrap_or(false);
@@ -237,8 +344,8 @@ impl DashParser {
         let extension = extension_from_mime(mime_type, forces_subtitle_role);
         let mut playlist = Playlist {
             url: url.to_string(),
-            is_live: is_dynamic,
-            refresh_interval_ms: time_shift * 500.0,
+            is_live: clock.dynamic,
+            refresh_interval_ms: clock.depth * 500.0,
             media_parts: vec![MediaPart::default()],
             ..Playlist::default()
         };
@@ -248,12 +355,14 @@ impl DashParser {
             representation,
             base_url,
             period_duration,
-            is_dynamic,
-            time_shift,
-            availability_start_time,
+            clock,
             &mut playlist,
         )?;
-        if playlist.media_parts[0].media_segments.is_empty() {
+        let waiting_for_live_template = clock.dynamic
+            && period_duration.is_none()
+            && (first_child(representation, "SegmentTemplate").is_some()
+                || first_child(adaptation, "SegmentTemplate").is_some());
+        if !waiting_for_live_template && playlist.media_parts[0].media_segments.is_empty() {
             playlist.media_parts[0].media_segments.push(MediaSegment {
                 index: 0,
                 duration: period_duration.unwrap_or(0.0),
@@ -281,6 +390,7 @@ impl DashParser {
             channels: audio_channels(adaptation).or_else(|| audio_channels(representation)),
             extension,
             role,
+            roles,
             video_range: attr(representation, "videoRange")
                 .or_else(|| attr(adaptation, "videoRange"))
                 .map(str::to_string),
@@ -301,9 +411,7 @@ impl DashParser {
         representation: roxmltree::Node<'_, '_>,
         base_url: &str,
         period_duration: Option<f64>,
-        is_dynamic: bool,
-        time_shift: f64,
-        availability_start_time: Option<&str>,
+        clock: PeriodClock,
         playlist: &mut Playlist,
     ) -> Result<()> {
         if let Some(segment_base) = first_child(representation, "SegmentBase") {
@@ -322,9 +430,7 @@ impl DashParser {
                 representation,
                 base_url,
                 period_duration,
-                is_dynamic,
-                time_shift,
-                availability_start_time,
+                clock,
                 playlist,
             )?;
         }
@@ -398,9 +504,7 @@ impl DashParser {
         representation: roxmltree::Node<'_, '_>,
         base_url: &str,
         period_duration: Option<f64>,
-        is_dynamic: bool,
-        time_shift: f64,
-        availability_start_time: Option<&str>,
+        clock: PeriodClock,
         playlist: &mut Playlist,
     ) -> Result<()> {
         let representation_id = attr(representation, "id").unwrap_or_default();
@@ -421,6 +525,9 @@ impl DashParser {
             "SegmentTemplate presentationTimeOffset",
             0,
         )?;
+        if timescale <= 0.0 {
+            return Err(Error::protocol("DASH timescale must be positive"));
+        }
         let initialization =
             attr(segment_template, "initialization").or_else(|| attr(outer, "initialization"));
         if let Some(initialization) = initialization {
@@ -437,12 +544,14 @@ impl DashParser {
         };
         if let Some(timeline) = first_child(segment_template, "SegmentTimeline") {
             self.expand_timeline(
+                clock,
                 timeline,
                 media_template,
                 representation_id,
                 bandwidth,
                 start_number,
                 timescale,
+                presentation_time_offset,
                 period_duration,
                 base_url,
                 playlist,
@@ -460,19 +569,19 @@ impl DashParser {
             let total = period_duration
                 .map(|seconds| ((seconds * timescale) / duration).ceil() as i64)
                 .unwrap_or(0);
-            let mut first_number = start_number;
-            let mut count = if is_dynamic && total == 0 { 0 } else { total };
-            if count == 0 && is_dynamic {
-                let available = availability_start_time
-                    .and_then(parse_manifest_timestamp_seconds)
-                    .ok_or_else(|| Error::protocol("invalid DASH availability start time"))?;
-                let offset_seconds = (presentation_time_offset / 1000) as f64 / 1000.0;
-                let elapsed = (unix_now_seconds() - available) as f64 - offset_seconds;
-                first_number += (((elapsed - time_shift) * timescale) / duration) as i64;
-                count = ((time_shift * timescale) / duration) as i64;
-            }
+            let (skipped, count) = if clock.dynamic && period_duration.is_none() {
+                clock.window(0.0, duration, timescale)?
+            } else {
+                (0, total)
+            };
+            let first_number = start_number
+                .checked_add(skipped)
+                .ok_or_else(|| Error::protocol("DASH segment number overflow"))?;
+            check_segment_count(count)?;
             for offset in 0..count {
-                let number = first_number + offset;
+                let number = first_number
+                    .checked_add(offset)
+                    .ok_or_else(|| Error::protocol("DASH segment number overflow"))?;
                 let media = replace_template(
                     media_template,
                     representation_id,
@@ -481,7 +590,11 @@ impl DashParser {
                     None,
                 );
                 playlist.media_parts[0].media_segments.push(MediaSegment {
-                    index: if is_dynamic { number } else { offset },
+                    index: if clock.dynamic { number } else { offset },
+                    program_date_time: dash_timestamp(
+                        clock.start,
+                        number.saturating_sub(start_number) as f64 * duration / timescale,
+                    ),
                     duration: duration / timescale,
                     name_from_var: if media_template.contains("$Number") {
                         Some(number.to_string())
@@ -501,33 +614,67 @@ impl DashParser {
     #[allow(clippy::too_many_arguments)]
     fn expand_timeline(
         &self,
+        clock: PeriodClock,
         timeline: roxmltree::Node<'_, '_>,
         media_template: &str,
         representation_id: &str,
         bandwidth: &str,
         mut number: i64,
         timescale: f64,
+        presentation_time_offset: i64,
         period_duration: Option<f64>,
         base_url: &str,
         playlist: &mut Playlist,
     ) -> Result<()> {
         let mut current_time = 0_i64;
         let mut segment_index = 0_i64;
-        for item in children(timeline, "S") {
+        let mut items = children(timeline, "S").peekable();
+        while let Some(item) = items.next() {
             if let Some(value) = attr(item, "t") {
                 let start = parse_i64(value, "SegmentTimeline t")?;
                 current_time = start;
             }
             let duration = parse_optional_i64(attr(item, "d"), "SegmentTimeline d", 0)?;
             let repeat = parse_optional_i64(attr(item, "r"), "SegmentTimeline r", 0)?;
-            let repeat = if repeat < 0 {
-                period_duration
-                    .map(|seconds| ((seconds * timescale) / duration as f64).ceil() as i64 - 1)
-                    .unwrap_or(0)
+            if duration <= 0 {
+                return Err(Error::protocol("SegmentTimeline duration must be positive"));
+            }
+            let count = if repeat < 0 {
+                let end = items
+                    .peek()
+                    .and_then(|next| attr(*next, "t"))
+                    .map(|v| parse_i64(v, "SegmentTimeline t"))
+                    .transpose()?
+                    .or_else(|| {
+                        period_duration.map(|seconds| {
+                            presentation_time_offset
+                                .saturating_add((seconds * timescale).ceil() as i64)
+                        })
+                    });
+                match end {
+                    Some(end) if end <= current_time => {
+                        return Err(Error::protocol("non-increasing SegmentTimeline boundary"));
+                    }
+                    Some(end) => end.saturating_sub(current_time).saturating_sub(1) / duration + 1,
+                    None if clock.start.is_some() => {
+                        let origin = current_time as f64 - presentation_time_offset as f64;
+                        let (skipped, count) = clock.window(origin, duration as f64, timescale)?;
+                        current_time = skipped
+                            .checked_mul(duration)
+                            .and_then(|d| current_time.checked_add(d))
+                            .ok_or_else(|| Error::protocol("DASH timeline overflow"))?;
+                        number = number
+                            .checked_add(skipped)
+                            .ok_or_else(|| Error::protocol("DASH segment number overflow"))?;
+                        count
+                    }
+                    None => 1,
+                }
             } else {
-                repeat
+                repeat.saturating_add(1)
             };
-            for _ in 0..=repeat.max(0) {
+            check_segment_count(segment_index.saturating_add(count))?;
+            for _ in 0..count {
                 let media = replace_template(
                     media_template,
                     representation_id,
@@ -537,6 +684,10 @@ impl DashParser {
                 );
                 playlist.media_parts[0].media_segments.push(MediaSegment {
                     index: segment_index,
+                    program_date_time: dash_timestamp(
+                        clock.start,
+                        (current_time as f64 - presentation_time_offset as f64) / timescale,
+                    ),
                     duration: duration as f64 / timescale,
                     name_from_var: if media_template.contains("$Time") {
                         Some(current_time.to_string())
@@ -546,8 +697,12 @@ impl DashParser {
                     url: self.resolve_url(&media, base_url),
                     ..MediaSegment::default()
                 });
-                current_time += duration;
-                number += 1;
+                current_time = current_time
+                    .checked_add(duration)
+                    .ok_or_else(|| Error::protocol("DASH timeline overflow"))?;
+                number = number
+                    .checked_add(1)
+                    .ok_or_else(|| Error::protocol("DASH segment number overflow"))?;
                 segment_index += 1;
             }
         }
@@ -574,13 +729,41 @@ impl DashParser {
     }
 }
 
+// SegmentTemplate may describe a very large window with only a few bytes.
+fn check_segment_count(count: i64) -> Result<()> {
+    if !(0..=1_000_000).contains(&count) {
+        return Err(Error::protocol(
+            "DASH template exceeds one million segments per representation",
+        ));
+    }
+    Ok(())
+}
+
+fn dash_timestamp(anchor: Option<f64>, offset: f64) -> Option<String> {
+    let nanos = ((anchor? + offset) * 1e9).round() as i128;
+    time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()
+        .map(crate::datetime::iso_timestamp)
+}
+
 fn merge_or_push_stream(streams: &mut Vec<Stream>, stream: Stream, is_dynamic: bool) {
     if is_dynamic {
         streams.push(stream);
         return;
     }
     if let Some(existing) = streams.iter_mut().find(|existing| {
-        existing.period_id != stream.period_id
+        existing
+            .playlist
+            .as_ref()
+            .and_then(|p| p.sections.values().next_back())
+            .map(|s| s.id)
+            != stream
+                .playlist
+                .as_ref()
+                .and_then(|p| p.sections.values().next())
+                .map(|s| s.id)
+            && existing.language == stream.language
+            && existing.codecs == stream.codecs
             && existing.group_id == stream.group_id
             && existing.resolution == stream.resolution
             && existing.media_type == stream.media_type
@@ -623,6 +806,11 @@ fn merge_or_push_stream(streams: &mut Vec<Stream>, stream: Stream, is_dynamic: b
                 for segment in &mut part.media_segments {
                     segment.index += start_index;
                 }
+            }
+            for (index, section) in playlist.sections {
+                existing_playlist
+                    .sections
+                    .insert(start_index.saturating_add(index), section);
             }
             existing_playlist
                 .media_parts
@@ -1087,13 +1275,6 @@ fn parse_f64(value: &str, field: &str) -> Result<f64> {
         Ok(parsed)
     } else {
         Err(Error::protocol(format!("{field} is invalid")))
-    }
-}
-
-fn unix_now_seconds() -> i64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
-        Err(_) => 0,
     }
 }
 

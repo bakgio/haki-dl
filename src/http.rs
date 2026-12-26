@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::OnceCell;
 
 use brotli::Decompressor;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
@@ -64,7 +65,10 @@ pub struct DefaultHttpClient {
     timeout: Duration,
     proxy_mode: ProxyMode,
     allow_insecure_tls: bool,
-    async_client: Arc<OnceLock<AsyncClient>>,
+    http_version: crate::HttpVersion,
+    cookies: Option<std::path::PathBuf>,
+    interface: Option<String>,
+    async_client: Arc<OnceCell<AsyncClient>>,
 }
 
 /// Proxy mode for HTTP transport.
@@ -85,7 +89,10 @@ impl Default for DefaultHttpClient {
             timeout: Duration::from_secs(100),
             proxy_mode: ProxyMode::System,
             allow_insecure_tls: false,
-            async_client: Arc::new(OnceLock::new()),
+            http_version: crate::HttpVersion::default(),
+            cookies: None,
+            interface: None,
+            async_client: Arc::new(OnceCell::new()),
         }
     }
 }
@@ -103,10 +110,15 @@ impl DefaultHttpClient {
             (None, true) => ProxyMode::System,
             (None, false) => ProxyMode::Disabled,
         };
-        Self::new()
-            .with_timeout(options.http_request_timeout)
-            .with_proxy_mode(proxy_mode)
-            .with_insecure_tls(options.allow_insecure_tls)
+        Self {
+            http_version: options.http_version,
+            cookies: options.cookies.clone(),
+            interface: options.interface.clone(),
+            ..Self::new()
+        }
+        .with_timeout(options.http_request_timeout)
+        .with_proxy_mode(proxy_mode)
+        .with_insecure_tls(options.allow_insecure_tls)
     }
 
     /// Overrides the request timeout.
@@ -147,13 +159,13 @@ impl DefaultHttpClient {
 
     /// Sends one GET request with manual redirect handling.
     pub async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
-        let client = self.async_client()?;
+        let client = self.async_client().await?;
+        let mut headers = request.headers;
+        let mut redirects = 0;
         let mut current_url = request.url.clone();
         let mut debug_logs = Vec::new();
         loop {
-            let response = self
-                .single_get(&client, &current_url, &request.headers)
-                .await?;
+            let response = self.single_get(&client, &current_url, &headers).await?;
             let status = response.status().as_u16();
             if is_redirect(status)
                 && let Some(location) = response
@@ -163,9 +175,10 @@ impl DefaultHttpClient {
             {
                 let redirected = resolve_redirect(&current_url, location);
                 if redirected != current_url {
+                    redirect_headers(&mut headers, &current_url, &redirected, &mut redirects)?;
                     debug_logs.push(format_response_headers(response.headers()));
                     debug_logs.push(format!("Fetch: {redirected}"));
-                    debug_logs.push(format_source_http_request_headers(&request.headers));
+                    debug_logs.push(format_source_http_request_headers(&headers));
                     current_url = redirected;
                     let _ = response.bytes().await;
                     continue;
@@ -196,13 +209,13 @@ impl DefaultHttpClient {
 
     /// Sends one source-probe GET without draining MPEG-TS live streams.
     pub async fn send_source(&self, request: HttpRequest) -> Result<HttpResponse> {
-        let client = self.async_client()?;
+        let client = self.async_client().await?;
+        let mut headers = request.headers;
+        let mut redirects = 0;
         let mut current_url = request.url.clone();
         let mut debug_logs = Vec::new();
         loop {
-            let response = self
-                .single_get(&client, &current_url, &request.headers)
-                .await?;
+            let response = self.single_get(&client, &current_url, &headers).await?;
             let status = response.status().as_u16();
             if is_redirect(status)
                 && let Some(location) = response
@@ -212,9 +225,10 @@ impl DefaultHttpClient {
             {
                 let redirected = resolve_redirect(&current_url, location);
                 if redirected != current_url {
+                    redirect_headers(&mut headers, &current_url, &redirected, &mut redirects)?;
                     debug_logs.push(format_response_headers(response.headers()));
                     debug_logs.push(format!("Fetch: {redirected}"));
-                    debug_logs.push(format_source_http_request_headers(&request.headers));
+                    debug_logs.push(format_source_http_request_headers(&headers));
                     current_url = redirected;
                     let _ = response.bytes().await;
                     continue;
@@ -240,26 +254,60 @@ impl DefaultHttpClient {
     }
 
     fn reset_clients(&mut self) {
-        self.async_client = Arc::new(OnceLock::new());
+        self.async_client = Arc::new(OnceCell::new());
     }
 
-    fn async_client(&self) -> Result<AsyncClient> {
-        if let Some(client) = self.async_client.get() {
-            return Ok(client.clone());
+    pub(crate) async fn async_client(&self) -> Result<AsyncClient> {
+        self.async_client
+            .get_or_try_init(|| async {
+                let client = self.clone();
+                tokio::task::spawn_blocking(move || client.build())
+                    .await
+                    .map_err(|_| Error::http("HTTP client setup interrupted"))?
+            })
+            .await
+            .cloned()
+    }
+
+    fn build(&self) -> Result<AsyncClient> {
+        let mut builder = AsyncClient::builder()
+            .redirect(Policy::none())
+            .read_timeout(self.timeout)
+            .connect_timeout(self.timeout)
+            .pool_max_idle_per_host(HTTP_CONNECTION_POOL_LIMIT)
+            .danger_accept_invalid_certs(self.allow_insecure_tls);
+        if self.http_version == crate::HttpVersion::Http11 {
+            builder = builder.http1_only();
         }
-        let client = match &self.proxy_mode {
-            ProxyMode::System => {
-                shared_http_client(self.timeout, None, true, self.allow_insecure_tls)
-            }
-            ProxyMode::Disabled => {
-                shared_http_client(self.timeout, None, false, self.allow_insecure_tls)
-            }
+        if let Some(name) = &self.interface {
+            let interfaces = if_addrs::get_if_addrs()
+                .map_err(|_| Error::config("could not enumerate network interfaces"))?;
+            let ip = name.parse::<std::net::IpAddr>().ok();
+            let addr = interfaces
+                .iter()
+                .filter(|i| ip.map_or_else(|| i.name == *name, |a| a == i.ip()))
+                .map(if_addrs::Interface::ip)
+                .filter(|a| !a.is_unspecified())
+                .min_by_key(|a| a.is_ipv6())
+                .ok_or_else(|| Error::config("no usable local interface or address"))?;
+            builder = builder.local_address(addr);
+        }
+        if let Some(path) = &self.cookies {
+            builder = builder.cookie_provider(Arc::new(load_cookies(path)?));
+        }
+        match &self.proxy_mode {
+            ProxyMode::Disabled => builder = builder.no_proxy(),
             ProxyMode::Custom(proxy) => {
-                shared_http_client(self.timeout, Some(proxy), false, self.allow_insecure_tls)
+                builder = builder.no_proxy().proxy(
+                    reqwest::Proxy::all(proxy)
+                        .map_err(|_| Error::config("invalid custom proxy"))?,
+                )
             }
-        }?;
-        let _ = self.async_client.set(client.clone());
-        Ok(client)
+            ProxyMode::System => {}
+        }
+        builder
+            .build()
+            .map_err(|e| Error::http(self.redact_error(e.to_string())))
     }
 
     async fn single_get(
@@ -287,43 +335,93 @@ impl DefaultHttpClient {
     }
 }
 
-fn build_http_client_inner(
-    timeout: Duration,
-    custom_proxy: Option<&str>,
-    use_system_proxy: bool,
-    allow_insecure_tls: bool,
-) -> Result<AsyncClient> {
-    let mut builder = AsyncClient::builder()
-        .redirect(Policy::none())
-        .timeout(timeout)
-        .connect_timeout(timeout)
-        .pool_max_idle_per_host(HTTP_CONNECTION_POOL_LIMIT)
-        .danger_accept_invalid_certs(allow_insecure_tls);
-    if !use_system_proxy {
-        builder = builder.no_proxy();
+fn load_cookies(path: &std::path::Path) -> Result<reqwest::cookie::Jar> {
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::config("expected a regular Netscape cookie file"));
     }
-    if let Some(proxy) = custom_proxy {
-        let proxy = reqwest::Proxy::all(proxy).map_err(|error| {
-            Error::config(redact_proxy_error_message(proxy, &error.to_string()))
-        })?;
-        builder = builder.proxy(proxy);
+    let mut text = String::new();
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
+        return Err(Error::config("cookie file exceeds 8 MiB"));
     }
-    builder.build().map_err(|error| {
-        let message = match custom_proxy {
-            Some(proxy) => redact_proxy_error_message(proxy, &error.to_string()),
-            None => error.to_string(),
+    let jar = reqwest::cookie::Jar::default();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let invalid = || Error::config(format!("invalid Netscape cookie on line {}", i + 1));
+        let fields = line.split('\t').collect::<Vec<_>>();
+        let [domain, subdomains, path, secure, expires, name, value] = fields.as_slice() else {
+            return Err(invalid());
         };
-        Error::http(message)
-    })
+        let host = domain.trim_start_matches('.');
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+            || !path.starts_with('/')
+            || [*name, *value, *path]
+                .iter()
+                .any(|f| f.contains(';') || f.chars().any(char::is_control))
+            || name.is_empty()
+            || name.contains('=')
+        {
+            return Err(invalid());
+        }
+        let secure = secure
+            .to_ascii_lowercase()
+            .parse::<bool>()
+            .map_err(|_| invalid())?;
+        let include = subdomains
+            .to_ascii_lowercase()
+            .parse::<bool>()
+            .map_err(|_| invalid())?;
+        let expiry = expires.parse::<i64>().map_err(|_| invalid())?;
+        if expiry != 0 && expiry <= now {
+            continue;
+        }
+        let origin = reqwest::Url::parse(&format!("https://{host}/")).map_err(|_| invalid())?;
+        let mut header = format!("{name}={value}; Path={path}");
+        if include {
+            header.push_str(&format!("; Domain={host}"));
+        }
+        if secure {
+            header.push_str("; Secure");
+        }
+        if expiry > 0 {
+            header.push_str(&format!("; Max-Age={}", expiry - now));
+        }
+        jar.add_cookie_str(&header, &origin);
+    }
+    Ok(jar)
 }
 
-pub(crate) fn shared_http_client(
-    timeout: Duration,
-    custom_proxy: Option<&str>,
-    use_system_proxy: bool,
-    allow_insecure_tls: bool,
-) -> Result<AsyncClient> {
-    build_http_client_inner(timeout, custom_proxy, use_system_proxy, allow_insecure_tls)
+pub(crate) fn private_header(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "cookie" | "set-cookie" | "authorization" | "proxy-authorization" | "x-api-key"
+    )
+}
+
+pub(crate) fn redirect_headers(
+    headers: &mut BTreeMap<String, String>,
+    from: &str,
+    to: &str,
+    redirects: &mut usize,
+) -> Result<()> {
+    *redirects += 1;
+    if *redirects > 50 {
+        return Err(Error::http("too many HTTP redirects"));
+    }
+    let origin = |s: &str| reqwest::Url::parse(s).map(|u| u.origin()).ok();
+    if origin(from) != origin(to) {
+        headers.retain(|name, _| !private_header(name));
+    }
+    Ok(())
 }
 
 impl crate::traits::HttpClient for DefaultHttpClient {
@@ -411,7 +509,11 @@ fn format_response_headers(headers: &HeaderMap) -> String {
         if let Ok(value) = value.to_str() {
             text.push_str(name.as_str());
             text.push_str(": ");
-            text.push_str(value);
+            text.push_str(if private_header(name.as_str()) {
+                "[redacted]"
+            } else {
+                value
+            });
             text.push('\n');
         }
     }
@@ -423,7 +525,16 @@ fn format_source_http_request_headers(headers: &BTreeMap<String, String>) -> Str
         "Accept-Encoding: gzip, deflate".to_string(),
         "Cache-Control: no-cache".to_string(),
     ];
-    lines.extend(headers.iter().map(|(key, value)| format!("{key}: {value}")));
+    lines.extend(headers.iter().map(|(key, value)| {
+        format!(
+            "{key}: {}",
+            if private_header(key) {
+                "[redacted]"
+            } else {
+                value
+            }
+        )
+    }));
     lines.join("\n")
 }
 

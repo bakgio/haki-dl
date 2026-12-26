@@ -19,7 +19,7 @@ use crate::config::{DownloadOptions, LogLevel};
 use crate::decrypt::{PsshSystem, read_mp4_protection_info, redact_secrets};
 use crate::error::{Error, Result};
 use crate::event::ProgressEvent;
-use crate::http::{apply_request_headers, shared_http_client};
+use crate::http::{DefaultHttpClient, apply_request_headers};
 use crate::manifest::{EncryptionMethod, MediaSegment, MediaType, Stream};
 use crate::media_info::{media_info_console_label, probe_ffmpeg_media_infos};
 use crate::mss::MssInitGenerator;
@@ -285,7 +285,7 @@ impl SegmentDownloader {
         events: &mut Vec<ProgressEvent>,
         stream_id: &str,
     ) -> Result<SegmentDownloadResult> {
-        let client = http_client(options)?;
+        let client = http_client(options).await?;
         let emitter = DownloadEventEmitter::default();
         self.download_segment_with_http_client(
             segment, save_path, speed, headers, options, events, stream_id, &client, &emitter,
@@ -561,7 +561,7 @@ impl DownloadScheduler {
         headers: &BTreeMap<String, String>,
         force_first_media_probe: bool,
     ) -> Result<(Vec<StreamDownloadResult>, Vec<ProgressEvent>)> {
-        let client = http_client(options)?;
+        let client = http_client(options).await?;
         let (results, events) = self
             .download_streams_with_first_media_probe_and_http_client_capture(
                 streams,
@@ -677,7 +677,7 @@ impl DownloadScheduler {
         force_first_media_probe: bool,
         events: &mut Vec<ProgressEvent>,
     ) -> Result<StreamDownloadResult> {
-        let http_client = http_client(options)?;
+        let http_client = http_client(options).await?;
         let emitter = DownloadEventEmitter::default();
         emit_stream_tasks(std::slice::from_ref(stream), events, &emitter)?;
         self.download_stream_with_http_client(
@@ -1436,7 +1436,11 @@ fn format_fetch_debug_message(url: &str, headers: &BTreeMap<String, String>) -> 
             message.push('\n');
             message.push_str(key);
             message.push_str(": ");
-            message.push_str(&redact_fetch_value(value));
+            if crate::http::private_header(key) {
+                message.push_str("[redacted]");
+            } else {
+                message.push_str(&redact_fetch_value(value));
+            }
         }
     }
     message
@@ -1471,7 +1475,11 @@ fn format_header_map(headers: &HeaderMap) -> String {
         if let Ok(value) = value.to_str() {
             text.push_str(name.as_str());
             text.push_str(": ");
-            text.push_str(value);
+            text.push_str(if crate::http::private_header(name.as_str()) {
+                "[redacted]"
+            } else {
+                value
+            });
             text.push('\n');
         }
     }
@@ -1701,7 +1709,7 @@ pub async fn split_large_single_file(
     headers: &BTreeMap<String, String>,
     options: &DownloadOptions,
 ) -> Result<Option<Vec<MediaSegment>>> {
-    let http_client = http_client(options)?;
+    let http_client = http_client(options).await?;
     split_large_single_file_with_http_client(segment, headers, &http_client).await
 }
 
@@ -1912,6 +1920,9 @@ async fn download_http(
     emitter: &DownloadEventEmitter,
 ) -> Result<SegmentDownloadResult> {
     let mut current_url = segment.url.clone();
+    let mut redirected_headers = headers.clone();
+    let mut redirects = 0;
+    let headers = &mut redirected_headers;
     loop {
         let mut request = client.get(&current_url);
         request = apply_request_headers(request, headers);
@@ -1938,6 +1949,7 @@ async fn download_http(
                         message: format_header_map(response.headers()),
                     },
                 )?;
+                crate::http::redirect_headers(headers, &current_url, &redirected, &mut redirects)?;
                 current_url = redirected;
                 emitter.push(
                     events,
@@ -2184,13 +2196,10 @@ fn should_collect_later_segment_error(error: &Error) -> bool {
     !matches!(error, Error::UserCancelled)
 }
 
-pub(crate) fn http_client(options: &DownloadOptions) -> Result<ReqwestClient> {
-    shared_http_client(
-        options.http_request_timeout,
-        options.custom_proxy.as_deref(),
-        options.use_system_proxy,
-        options.allow_insecure_tls,
-    )
+async fn http_client(options: &DownloadOptions) -> Result<ReqwestClient> {
+    DefaultHttpClient::from_options(options)
+        .async_client()
+        .await
 }
 
 async fn probe_split_file_size(
@@ -2397,17 +2406,27 @@ fn emit_stream_tasks(
 }
 
 fn media_segments(stream: &Stream) -> Vec<MediaSegment> {
-    stream
-        .playlist
-        .as_ref()
-        .map(|playlist| {
-            playlist
-                .media_parts
-                .iter()
-                .flat_map(|part| part.media_segments.iter().cloned())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
+    let Some(playlist) = &stream.playlist else {
+        return Vec::new();
+    };
+    let mut segments = Vec::new();
+    let mut previous = playlist.media_init.as_ref();
+    for (ordinal, part) in playlist.media_parts.iter().enumerate() {
+        if let Some(first) = part.media_segments.first()
+            && let Some(section) = playlist.section(first.index)
+            && !playlist.is_live
+            && section.init.as_ref() != previous
+        {
+            if let Some(mut map) = section.init.clone() {
+                // Keep later initialization files in download order with distinct names.
+                map.index = -2 - ordinal as i64;
+                segments.push(map);
+            }
+            previous = section.init.as_ref();
+        }
+        segments.extend(part.media_segments.iter().cloned());
+    }
+    segments
 }
 
 fn stream_identifier(stream: &Stream, task_id: usize) -> String {

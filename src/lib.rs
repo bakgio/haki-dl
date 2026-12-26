@@ -25,6 +25,7 @@ pub mod backend;
 mod base64;
 pub mod cancellation;
 pub mod cli;
+mod concat;
 pub mod config;
 mod console;
 pub mod dash;
@@ -55,6 +56,7 @@ pub mod source;
 mod stream_label;
 pub mod subtitle;
 pub mod traits;
+pub mod vod;
 
 pub use api::{DownloadClient, DownloadRequest, LiveRecorder, ProgressCallback};
 pub use backend::{BackendPolicy, BackendSelection, Mp4BackendPolicy};
@@ -63,9 +65,9 @@ pub use cli::{
     CLI_SCHEMA, CliApiBinding, CliOptionSchema, CliParseResult, CliSchemaValueKind, parse_args,
 };
 pub use config::{
-    CompatibilityProfile, CustomKey, CustomRange, DecryptionEngine, DownloadOptions, HlsMethod,
-    LogLevel, MuxAfterDoneOptions, MuxerKind, StreamFilter, SubtitleFormat, TaskStartAt,
-    UiLanguage,
+    CompatibilityProfile, CustomHlsScope, CustomKey, CustomRange, DecryptionEngine,
+    DownloadOptions, FfmpegConcatMode, HlsMethod, HttpVersion, LiveCatchup, LogLevel,
+    MuxAfterDoneOptions, MuxerKind, StreamFilter, SubtitleFormat, TaskStartAt, UiLanguage,
 };
 pub use dash::{DashManifest, DashParser};
 pub use decrypt::{
@@ -96,9 +98,10 @@ pub use live::{
     update_http_live_ts_state,
 };
 pub use manifest::{
-    ByteRange, Choice, EncryptionInfo, EncryptionMethod, ExtractorType, KeySource, Manifest,
-    MediaPart, MediaSegment, MediaType, MssData, Playlist, RoleType, Stream, StreamSelector,
-    audio_channel_order, compare_streams_compatible, sort_streams_compatible,
+    ByteRange, Choice, DashPeriod, EncryptionInfo, EncryptionMethod, ExtractorType, KeySource,
+    Manifest, MediaPart, MediaSection, MediaSegment, MediaType, MssData, Playlist, RoleType,
+    Stream, StreamSelector, audio_channel_order, compare_streams_compatible,
+    sort_streams_compatible,
 };
 pub use mss::{MssGeneratedInit, MssInitGenerator, MssManifest, MssParser};
 pub use mux::{
