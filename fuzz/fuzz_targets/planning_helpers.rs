@@ -31,7 +31,7 @@ fuzz_target!(|data: &[u8]| {
         video_range: Some("SDR".to_string()),
         ..Stream::default()
     };
-    let _ = format_save_pattern(&text, &stream, Some("fuzz"), usize::from(data.len() % 16));
+    let _ = format_save_pattern(&text, &stream, Some("fuzz"), data.len() % 16);
 
     let method = match data.get(3).copied().unwrap_or_default() % 5 {
         0 => EncryptionMethod::Aes128,

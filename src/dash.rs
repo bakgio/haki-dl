@@ -288,12 +288,21 @@ impl DashParser {
             let Some(playlist) = &mut stream.playlist else {
                 continue;
             };
-            if let Some(init) = &mut playlist.media_init {
-                init.url = self.process_resolved_url(&init.url, config)?;
-            }
-            for section in playlist.sections.values_mut() {
-                if let Some(init) = &mut section.init {
-                    init.url = self.process_resolved_url(&init.url, config)?;
+            // The playlist and its sections can refer to the same initialization
+            // resource. A time-dependent processor must give those copies one URL
+            // or the downloader will mistake them for a change of initialization.
+            let mut init_urls = std::collections::HashMap::<String, String>::new();
+            let section_inits = playlist
+                .sections
+                .values_mut()
+                .filter_map(|s| s.init.as_mut());
+            for init in playlist.media_init.iter_mut().chain(section_inits) {
+                if let Some(url) = init_urls.get(&init.url) {
+                    init.url.clone_from(url);
+                } else {
+                    let url = self.process_resolved_url(&init.url, config)?;
+                    init_urls.insert(init.url.clone(), url.clone());
+                    init.url = url;
                 }
             }
             for part in &mut playlist.media_parts {

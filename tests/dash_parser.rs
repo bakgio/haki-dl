@@ -3,6 +3,59 @@ use std::error::Error;
 use haki_dl::{DashParser, EncryptionMethod, MediaType, ParserConfig, RoleType};
 
 #[test]
+fn dash_resolves_each_initialization_url_once_per_playlist() -> Result<(), Box<dyn Error>> {
+    let mpd = r#"<MPD type="static" mediaPresentationDuration="PT1S">
+  <Period id="p0">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="v" bandwidth="1000">
+        <SegmentList timescale="1" duration="1">
+          <Initialization sourceURL="init.mp4" range="0-99"/>
+          <SegmentURL media="a.m4s"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+    let config = ParserConfig {
+        url: "https://example.invalid/manifest.mpd?version=1".into(),
+        append_url_params: true,
+        ..ParserConfig::default()
+    };
+    let parser = DashParser::new();
+    let mut manifest = parser.parse(mpd, &config.url, &config)?;
+    let playlist = manifest.streams[0].playlist.as_mut().ok_or("no playlist")?;
+    let mut later = playlist.section(0).ok_or("no section")?.clone();
+    later.init.as_mut().ok_or("no init")?.url = "https://example.invalid/other.mp4".into();
+    playlist.sections.insert(1, later);
+    // Count processor calls deterministically, without relying on the clock.
+    parser.process_stream_urls(&mut manifest.streams, &config)?;
+    let playlist = manifest.streams[0].playlist.as_ref().ok_or("no playlist")?;
+    let init = playlist.media_init.as_ref().ok_or("no init")?;
+    assert_eq!(init.url, "https://example.invalid/init.mp4?version=1");
+    assert_eq!(init.stop_range(), Some(99));
+    assert_eq!(
+        playlist.section(0).and_then(|s| s.init.as_ref()),
+        Some(init)
+    );
+    assert_eq!(
+        playlist
+            .section(1)
+            .and_then(|s| s.init.as_ref())
+            .map(|s| s.url.as_str()),
+        Some("https://example.invalid/other.mp4?version=1")
+    );
+    assert_eq!(
+        config
+            .drain_diagnostics()
+            .iter()
+            .filter(|d| d.message == "Before: https://example.invalid/init.mp4")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn dash_segment_template_timeline_expands_segments() -> Result<(), Box<dyn Error>> {
     let mpd = r#"<MPD type="static" mediaPresentationDuration="PT6S" minimumUpdatePeriod="PT5S" publishTime="1997-01-01T10:00:00Z">
   <BaseURL>http://cdn.example/base/</BaseURL>
