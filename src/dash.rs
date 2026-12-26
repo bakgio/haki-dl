@@ -88,6 +88,18 @@ impl DashParser {
         config: &ParserConfig,
         now: SystemTime,
     ) -> Result<DashManifest> {
+        let mut parsed = self.parse_periods(raw_text, url, config, now)?;
+        parsed.streams = plan_tracks(parsed.streams, parsed.is_dynamic);
+        Ok(parsed)
+    }
+
+    pub(crate) fn parse_periods(
+        &self,
+        raw_text: &str,
+        url: &str,
+        config: &ParserConfig,
+        now: SystemTime,
+    ) -> Result<DashManifest> {
         let now = now
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
@@ -255,9 +267,6 @@ impl DashParser {
                 }
             }
         }
-        let mut streams = tracks::plan(streams, is_dynamic);
-        apply_dash_default_external_tracks(&mut streams);
-        normalize_dash_extensions(&mut streams);
         Ok(DashManifest {
             streams,
             is_dynamic,
@@ -864,6 +873,13 @@ fn filter_language(value: Option<&str>) -> Option<String> {
     }
 }
 
+pub(crate) fn plan_tracks(streams: Vec<Stream>, live: bool) -> Vec<Stream> {
+    let mut tracks = tracks::plan(streams, live);
+    apply_dash_default_external_tracks(&mut tracks);
+    normalize_dash_extensions(&mut tracks);
+    tracks
+}
+
 fn apply_dash_default_external_tracks(streams: &mut [Stream]) {
     let audio_id = streams
         .iter()
@@ -1154,31 +1170,24 @@ fn source_frame_rate(
     adaptation: roxmltree::Node<'_, '_>,
     representation: roxmltree::Node<'_, '_>,
 ) -> Result<Option<f64>> {
-    match parse_frame_rate(attr(adaptation, "frameRate"))? {
-        Some(value) => Ok(Some(value)),
-        None => parse_frame_rate(attr(representation, "frameRate")),
-    }
-}
-
-fn parse_frame_rate(value: Option<&str>) -> Result<Option<f64>> {
-    let Some(value) = value else {
+    let inherited = attr(adaptation, "frameRate");
+    let own = attr(representation, "frameRate");
+    // Preserve rational-rate precedence when a rounded fallback is present.
+    let Some(value) = [inherited, own]
+        .into_iter()
+        .flatten()
+        .find(|v| v.contains('/'))
+        .or(own)
+        .or(inherited)
+    else {
         return Ok(None);
     };
-    let Some((num, den)) = value.split_once('/') else {
-        return Ok(None);
-    };
+    let (num, den) = value.split_once('/').unwrap_or((value, "1"));
     let num = parse_manifest_f64(num, "DASH frameRate numerator")?;
     let den = parse_manifest_f64(den, "DASH frameRate denominator")?;
-    let divided = num / den;
-    if divided.is_nan() {
-        return Ok(Some(f64::NAN));
-    }
-    if divided.is_infinite() {
-        return Err(Error::protocol("DASH frameRate is invalid"));
-    }
-    let value = (divided * 1000.0).round() / 1000.0;
-    if value.is_finite() {
-        Ok(Some(value))
+    let rate = (num / den * 1000.0).round() / 1000.0;
+    if num > 0. && den > 0. && rate.is_finite() && rate > 0. {
+        Ok(Some(rate))
     } else {
         Err(Error::protocol("DASH frameRate is invalid"))
     }

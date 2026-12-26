@@ -55,14 +55,8 @@ pub struct LiveTracking {
     warned_reset: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct SourceIdentity {
-    index: i64,
-    path: u64,
-    template: Option<String>,
-    range: (Option<i64>, Option<i64>),
-    time: Option<i64>,
-}
+mod identity;
+use identity::SourceIdentity;
 
 fn live_path(url: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -90,44 +84,7 @@ impl SourceIdentity {
     }
 
     fn overlap(&self, segments: &[MediaSegment], hls: bool) -> Option<usize> {
-        let mut exact = None;
-        let mut candidate = None;
-        let mut ambiguous = false;
-        for (i, s) in segments.iter().enumerate() {
-            let path = live_path(&s.url);
-            if path != self.path
-                || self.range != (s.start_range, s.expected_length)
-                || self.template != s.name_from_var
-            {
-                continue;
-            }
-            let time = s
-                .program_date_time
-                .as_deref()
-                .and_then(crate::datetime::parse_manifest_timestamp)
-                .map(|t| t.unix_millis);
-            if time.is_some() && self.time.is_some() && self.time != time {
-                continue;
-            }
-            if (hls || self.template.is_none()) && s.index == self.index {
-                if exact.replace(i).is_some() {
-                    return None;
-                }
-            } else if (!hls || self.time == time) && candidate.replace(i).is_some() {
-                ambiguous = true;
-            }
-        }
-        // Do not guess which occurrence of a recycled URI was recorded.
-        exact.or_else(|| {
-            if let Some(i) = candidate
-                && !ambiguous
-                && (!hls || segments[i].index < self.index || self.time.is_some())
-            {
-                Some(i)
-            } else {
-                None
-            }
-        })
+        self.locate(segments.iter().map(Self::new), hls, false)
     }
 }
 

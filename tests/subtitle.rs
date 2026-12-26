@@ -260,3 +260,31 @@ fn subtitle_clocks_use_milliseconds_and_declared_rates() -> Result<(), Box<dyn E
     );
     Ok(())
 }
+
+#[test]
+fn mux_repair_retains_styles_clips_cues_and_avoids_guessing() -> Result<(), Box<dyn Error>> {
+    use haki_dl::subtitle::repair_mux_timing;
+    let srt = "1\n00:16:38,000 --> 00:16:39,000\nbefore\n \n2\n00:16:39,750 --> 00:16:40,750\n<i>crossing</i>\n\n3\n00:16:42,500 --> 00:16:44,000\ntail\n\n4\n00:16:45,000 --> 00:16:46,000\nafter\n\n";
+    let out = repair_mux_timing(srt, 1_000_000, 3000).ok_or("no repair")?;
+    assert!(!out.contains("before") && !out.contains("after"));
+    assert!(out.contains("2\n00:00:00,000 --> 00:00:00,750\n<i>crossing</i>"));
+    assert!(out.contains("3\n00:00:02,500 --> 00:00:03,000"));
+    assert!(repair_mux_timing(&out, 1000, 3000).is_none());
+    assert!(repair_mux_timing(srt, 0, 3000).is_none());
+    let long = "1\n773:03:32,732 --> 773:03:33,232\nspeech\n\n";
+    assert!(
+        repair_mux_timing(long, 2_783_012_232, 3000)
+            .is_some_and(|s| s.contains("00:00:00,500 --> 00:00:01,000"))
+    );
+    let vtt = "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:02.000,MPEGTS:90000000\n\nSTYLE\n::cue(.green) { color: lime; }\n\ncue-id\n00:00:04.500 --> 00:00:05.000 position:10%\n<c.green>Hello</c>\n\n";
+    for origin in [1_000_250, 96_443_968] {
+        let out = repair_mux_timing(vtt, origin, 5000).ok_or("no VTT repair")?;
+        assert!(!out.contains("X-TIMESTAMP-MAP"));
+        assert!(out.contains("::cue(.green) { color: lime; }"));
+        assert!(
+            out.contains("cue-id\n00:00:02.250 --> 00:00:02.750 position:10%\n<c.green>Hello</c>"),
+            "{out}"
+        );
+    }
+    Ok(())
+}

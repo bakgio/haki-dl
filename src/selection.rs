@@ -372,10 +372,22 @@ pub fn clean_ad_segments(streams: &mut [Stream], keywords: &[String]) -> Result<
         let Some(playlist) = &mut stream.playlist else {
             continue;
         };
+        let matches = |url: &str| regexes.iter().any(|regex| regex.is_match(url));
         for part in &mut playlist.media_parts {
-            part.media_segments
-                .retain(|segment| regexes.iter().all(|regex| !regex.is_match(&segment.url)));
+            let init = part
+                .media_segments
+                .first()
+                .and_then(|first| playlist.sections.range(..=first.index).next_back())
+                .map_or(playlist.media_init.as_ref(), |(_, section)| {
+                    section.init.as_ref()
+                });
+            if init.is_some_and(|s| matches(&s.url)) {
+                part.media_segments.clear();
+            } else {
+                part.media_segments.retain(|segment| !matches(&segment.url));
+            }
         }
+        playlist.select_initialization();
         playlist
             .media_parts
             .retain(|part| !part.media_segments.is_empty());

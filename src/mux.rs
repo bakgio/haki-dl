@@ -564,8 +564,31 @@ pub fn plan_ffmpeg_mux(
     date_info: bool,
     date_string: Option<&str>,
 ) -> Result<MuxCommandPlan> {
+    plan_timed_ffmpeg_mux(
+        binary,
+        files,
+        output_base_path,
+        format,
+        date_info,
+        date_string,
+        &[],
+    )
+}
+
+pub(crate) fn plan_timed_ffmpeg_mux(
+    binary: impl Into<PathBuf>,
+    files: &[OutputFile],
+    output_base_path: &Path,
+    format: MuxFormat,
+    date_info: bool,
+    date_string: Option<&str>,
+    delays: &[(PathBuf, i64)],
+) -> Result<MuxCommandPlan> {
     let mut command = String::from("-loglevel warning -nostdin -y -dn ");
     for file in files {
+        if let Some((_, delay)) = delays.iter().find(|(path, _)| path == &file.file_path) {
+            command.push_str(&format!(" -itsoffset {:.3}", *delay as f64 / 1000.));
+        }
         command.push_str(&format!(" -i \"{}\" ", file.file_path.display()));
     }
     for index in 0..files.len() {

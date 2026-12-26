@@ -14,6 +14,9 @@ const NEWLINE: &str = "\r\n";
 #[cfg(not(windows))]
 const NEWLINE: &str = "\n";
 
+mod repair;
+pub use repair::repair_mux_timing;
+
 /// One subtitle cue with millisecond timestamps.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubtitleCue {
@@ -656,7 +659,7 @@ fn remove_vtt_class_tags(text: &str) -> Result<String> {
     Ok(lines.join(NEWLINE).trim_end().to_string())
 }
 
-fn parse_timestamp_ms(value: &str) -> Result<i64> {
+pub(crate) fn parse_timestamp_ms(value: &str) -> Result<i64> {
     let value = value.trim().replace(',', ".");
     if let Some(seconds) = value.strip_suffix('s') {
         return seconds_ms(seconds.parse().map_err(|_| invalid_time())?);

@@ -34,6 +34,7 @@ const VALUE_OPTIONS: &[&str] = &[
     "--mux-after-done",
     "--live-record-limit",
     "--live-wait-time",
+    "--vod-drop-parts",
     "--live-take-count",
     "--task-start-at",
     "--log-level",
@@ -60,6 +61,8 @@ const FLAGS: &[&str] = &[
     "--live-real-time-merge",
     "--live-pipe-mux",
     "--live-perform-as-vod",
+    "--vod-select-parts",
+    "--vod-list-parts",
     "--enable-rpc",
     "--rpc-listen-all",
     "--rpc-secure",
@@ -83,17 +86,20 @@ fuzz_target!(|data: &[u8]| {
 
 fn build_args(data: &[u8]) -> Vec<String> {
     let mut args = Vec::new();
-    if data.first().copied().unwrap_or_default() & 1 == 0 {
+    if data.last().copied().unwrap_or_default() & 0x80 == 0 {
         args.push("https://example.invalid/fuzz/master.m3u8".to_string());
     }
     for chunk in data.chunks(5).take(48) {
         let selector = chunk.first().copied().unwrap_or_default();
+        // The low bit chooses the table. Reusing it for the slot would
+        // make half of any even-sized table unreachable.
+        let slot = usize::from(selector >> 1);
         if selector & 1 == 0 {
-            let option = VALUE_OPTIONS[usize::from(selector) % VALUE_OPTIONS.len()];
+            let option = VALUE_OPTIONS[slot % VALUE_OPTIONS.len()];
             args.push(option.to_string());
             args.push(value_token(chunk));
         } else {
-            let option = FLAGS[usize::from(selector) % FLAGS.len()];
+            let option = FLAGS[slot % FLAGS.len()];
             args.push(option.to_string());
         }
     }

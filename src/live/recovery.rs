@@ -1,24 +1,12 @@
 //! Publication deadlines follow the source window, independently of write order.
-use super::{Duration, MediaSegment, Stream, live_path};
+use super::{Duration, MediaSegment, SourceIdentity, Stream};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
-struct Key(u64, Option<i64>, Option<i64>, u64);
-
-fn key(s: &MediaSegment) -> Key {
-    Key(
-        live_path(&s.url),
-        s.start_range,
-        s.expected_length,
-        s.program_date_time.as_deref().map_or(0, live_path),
-    )
-}
-
 #[derive(Default, Debug)]
 struct Window {
-    entries: HashSet<Key>,
-    tail: HashSet<Key>,
+    entries: Vec<SourceIdentity>,
+    hls: bool,
     wait: f64,
     length: f64,
 }
@@ -47,6 +35,8 @@ pub(crate) struct InitSlot {
 
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Recovery {
+    // Per queued snapshot, independent of the shared latest source window.
+    original: Arc<HashMap<(usize, i64), i64>>,
     windows: Arc<Mutex<Vec<Window>>>,
     inits: Arc<Mutex<HashMap<InitKey, InitSlot>>>,
     lanes: Arc<Mutex<HashMap<usize, Lanes>>>,
@@ -79,7 +69,13 @@ impl Recovery {
             .clone()
     }
 
-    pub(crate) fn update(&self, streams: &[Stream], wait: u32) {
+    pub(crate) fn remember(&mut self, stream: usize, output: i64, source: i64) {
+        if output != source {
+            Arc::make_mut(&mut self.original).insert((stream, output), source);
+        }
+    }
+
+    pub(crate) fn update(&self, streams: &[Stream], wait: u32, hls: bool) {
         if let Ok(mut windows) = self.windows.lock() {
             windows.resize_with(streams.len(), Window::default);
             for (window, s) in windows.iter_mut().zip(streams) {
@@ -88,9 +84,12 @@ impl Recovery {
                 };
                 let segments = p.media_parts.iter().flat_map(|part| &part.media_segments);
                 *window = Window {
-                    entries: segments.clone().map(key).collect(),
-                    tail: segments.rev().take(2).map(key).collect(),
-                    length: p.total_duration(),
+                    entries: segments.clone().map(SourceIdentity::new).collect(),
+                    hls,
+                    length: segments
+                        .map(|s| s.duration)
+                        .filter(|d| d.is_finite() && *d > 0.)
+                        .sum(),
                     wait: f64::from(wait),
                 };
             }
@@ -140,6 +139,14 @@ pub(crate) struct RetryPolicy {
 }
 
 impl RetryPolicy {
+    fn locate(&self, window: &Window, s: &MediaSegment) -> Option<usize> {
+        let mut identity = SourceIdentity::new(s);
+        if let Some(&source) = self.recovery.original.get(&(self.id, s.index)) {
+            identity.index = source;
+        }
+        identity.locate(window.entries.iter(), window.hls, true)
+    }
+
     pub(crate) async fn slot(
         &self,
         retry: bool,
@@ -162,7 +169,10 @@ impl RetryPolicy {
         let Some(window) = windows.get(self.id) else {
             return Default::default();
         };
-        let publication = if window.tail.contains(&key(s)) {
+        let publication = if self
+            .locate(window, s)
+            .is_some_and(|i| i >= window.entries.len().saturating_sub(2))
+        {
             Duration::from_secs_f64((duration * 2. + window.wait).clamp(3., 30.))
         } else {
             Duration::ZERO
@@ -177,7 +187,7 @@ impl RetryPolicy {
         self.recovery
             .windows
             .lock()
-            .is_ok_and(|w| w.get(self.id).is_some_and(|w| w.entries.contains(&key(s))))
+            .is_ok_and(|w| w.get(self.id).is_some_and(|w| self.locate(w, s).is_some()))
     }
 
     pub(crate) fn missed(&self, s: &MediaSegment) {

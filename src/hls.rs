@@ -216,6 +216,7 @@ impl HlsParser {
             }
             match &mut stream.playlist {
                 Some(existing) if existing.media_init.is_some() => {
+                    existing.media_init = playlist.media_init;
                     existing.sections = playlist.sections;
                     existing.media_parts = playlist.media_parts;
                     existing.is_live = playlist.is_live;
@@ -361,15 +362,14 @@ impl HlsParser {
         let mut segment_index = 0_i64;
         let mut current_encryption = initial_encryption(config);
         let mut last_key_line = String::new();
-        let mut last_range_next = None;
+        let mut previous_range: Option<(String, i64)> = None;
+        let mut pending_range = None;
         let mut provider_ad_removed = false;
         let mut inside_provider_ad = false;
 
         for line in text.lines().filter(|line| !line.is_empty()) {
             if let Some(value) = line.strip_prefix("#EXT-X-BYTERANGE:") {
-                let range = parse_byte_range(value, last_range_next)?;
-                pending_segment.expected_length = Some(range.0);
-                pending_segment.start_range = Some(range.1);
+                pending_range = Some(value);
                 expect_segment = true;
             } else if let Some(value) = line.strip_prefix("#EXT-X-PLAYLIST-TYPE:") {
                 is_endlist = value.trim().ends_with("VOD");
@@ -411,7 +411,6 @@ impl HlsParser {
                         media_segments: current_segments,
                     });
                     current_segments = Vec::new();
-                    last_range_next = None;
                 }
             } else if line.starts_with("#EXT-X-KEY:") {
                 if line != last_key_line {
@@ -438,25 +437,37 @@ impl HlsParser {
             } else if let Some(value) = line.strip_prefix("#EXT-X-MAP:") {
                 let init =
                     self.parse_map(value, url, config, &current_encryption, segment_index)?;
-                if playlist.media_init.is_none() || provider_ad_removed {
-                    playlist.media_init = Some(init.clone());
-                } else if current_init.as_ref() != Some(&init) {
+                if current_init.as_ref() != Some(&init) {
                     if !current_segments.is_empty() {
                         parts.push(MediaPart {
                             media_segments: std::mem::take(&mut current_segments),
                         });
-                        last_range_next = None;
                     }
-                    if !allow_multi_map {
+                    if current_init.is_some() && !provider_ad_removed && !allow_multi_map {
                         is_endlist = true;
                         break;
                     }
+                    playlist.media_init = Some(init.clone());
                 }
                 current_init = Some(init);
             } else if line.starts_with('#') {
                 continue;
             } else if expect_segment {
                 let segment_url = self.process_url(line, url, config)?;
+                // Only the preceding media range on this object can supply
+                // an implicit offset. An intervening map is a separate resource.
+                previous_range = if let Some(value) = pending_range.take() {
+                    let offset = previous_range
+                        .as_ref()
+                        .filter(|(previous, _)| previous == &segment_url)
+                        .map(|(_, end)| *end);
+                    let (length, start) = parse_byte_range(value, offset)?;
+                    pending_segment.start_range = Some(start);
+                    pending_segment.expected_length = Some(length);
+                    Some((segment_url.clone(), start + length))
+                } else {
+                    None
+                };
                 pending_segment.url = segment_url;
                 if is_provider_ad_segment(&pending_segment.url) {
                     segment_index = segment_index.saturating_sub(1);
@@ -464,11 +475,6 @@ impl HlsParser {
                     pending_segment = MediaSegment::default();
                     expect_segment = false;
                     continue;
-                }
-                if let (Some(start), Some(length)) =
-                    (pending_segment.start_range, pending_segment.expected_length)
-                {
-                    last_range_next = Some(start + length);
                 }
                 if current_segments.is_empty() {
                     playlist.sections.insert(
@@ -511,6 +517,7 @@ impl HlsParser {
             );
         }
         playlist.media_parts = parts;
+        playlist.select_initialization();
         playlist.is_live = !is_endlist;
         if playlist.is_live {
             playlist.refresh_interval_ms =
@@ -712,10 +719,6 @@ fn parse_i64(value: &str, field: &str) -> Result<i64> {
 }
 
 fn parse_byte_range(value: &str, fallback_start: Option<i64>) -> Result<(i64, i64)> {
-    if value.split('@').nth(2).is_some() {
-        let start = fallback_start.ok_or_else(|| Error::protocol("byte range start is missing"))?;
-        return Ok((0, start));
-    }
     let (length, start) = match value.split_once('@') {
         Some((length, start)) => (length.trim(), Some(start.trim())),
         None => (value.trim(), None),
@@ -729,6 +732,9 @@ fn parse_byte_range(value: &str, fallback_start: Option<i64>) -> Result<(i64, i6
             .map_err(|_| Error::protocol("byte range start is invalid"))?,
         None => fallback_start.ok_or_else(|| Error::protocol("byte range start is missing"))?,
     };
+    if length <= 0 || start < 0 || start.checked_add(length).is_none() {
+        return Err(Error::protocol("invalid HLS byte range"));
+    }
     Ok((length, start))
 }
 

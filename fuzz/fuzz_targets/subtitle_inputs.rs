@@ -17,6 +17,7 @@ fuzz_target!(|data: &[u8]| {
     let text = String::from_utf8_lossy(data);
     let base_timestamp_ms = i64::from(data.first().copied().unwrap_or_default()) * 1000;
     let _ = parse_webvtt(&text, base_timestamp_ms);
+    let _ = haki_dl::subtitle::repair_mux_timing(&text, base_timestamp_ms, 60_000);
     if let Ok(mut subtitle) = parse_webvtt_bytes(data, base_timestamp_ms) {
         let _ = format_subtitle(&subtitle, SubtitleFormat::Vtt);
         let _ = format_subtitle(&subtitle, SubtitleFormat::Srt);

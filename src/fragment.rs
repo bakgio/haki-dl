@@ -217,7 +217,15 @@ fn inspect(path: &Path) -> io::Result<Option<Header>> {
 /// A media decode anchor in milliseconds for a single-track fMP4 playlist.
 pub(crate) fn decode_anchor(init: &Path, media: &Path) -> Option<i64> {
     let init = inspect(init).ok()??.init?;
-    let track = one(one(&init, b"moov")?, b"trak")?;
+    let scale = timescale(&init)?;
+    let tfdt = inspect(media).ok()??.times.first()?.as_ref()?.start;
+    let millis = u128::from(tfdt) * 1000;
+    let scale = u128::from(scale);
+    i64::try_from((millis + scale / 2).checked_div(scale)?).ok()
+}
+
+fn timescale(init: &[u8]) -> Option<u32> {
+    let track = one(one(init, b"moov")?, b"trak")?;
     let mdia = one(track, b"mdia")?;
     let mdhd = one(mdia, b"mdhd")?;
     let scale = u32_at(
@@ -228,10 +236,7 @@ pub(crate) fn decode_anchor(init: &Path, media: &Path) -> Option<i64> {
             _ => return None,
         },
     )?;
-    let tfdt = inspect(media).ok()??.times.first()?.as_ref()?.start;
-    let millis = u128::from(tfdt) * 1000;
-    let scale = u128::from(scale);
-    i64::try_from((millis + scale / 2).checked_div(scale)?).ok()
+    (scale > 0).then_some(scale)
 }
 
 #[derive(Debug, Default)]
@@ -256,14 +261,14 @@ impl Edit {
 }
 
 /// Plan edits before opening the destination. Never discard a differing map.
-pub(crate) fn plan(files: &[PathBuf]) -> io::Result<Option<Vec<Edit>>> {
+pub(crate) fn plan(files: &[PathBuf], gaps_ms: &[Option<u64>]) -> io::Result<Option<Vec<Edit>>> {
     let mut edits = Vec::with_capacity(files.len());
     let mut previous = None;
     let mut sequence = None;
     let mut changed = false;
     let mut renumber = false;
     let mut previous_end: Option<u64> = None;
-    for file in files {
+    for (number, file) in files.iter().enumerate() {
         let Some(header) = inspect(file)? else {
             return Ok(None);
         };
@@ -297,17 +302,31 @@ pub(crate) fn plan(files: &[PathBuf]) -> io::Result<Option<Vec<Edit>>> {
             sequence = Some(value);
         }
         let mut last_time_at = 0;
-        for time in header.times {
+        let gap = gaps_ms.get(number).copied().flatten();
+        for (i, time) in header.times.into_iter().enumerate() {
             let Some(time) = time else {
                 previous_end = None;
                 continue;
             };
             let mut start = time.start;
-            if renumber
-                && let Some(end) = previous_end
-                && start < end
-            {
-                start = end;
+            if let Some(end) = previous_end {
+                if let Some(gap) = gap {
+                    // Advance by exact sample durations. Only intentionally
+                    // retained gaps are converted from the presentation clock.
+                    if let Some(scale) = previous.as_deref().and_then(timescale) {
+                        let ticks = if i == 0 {
+                            gap.saturating_mul(u64::from(scale)).saturating_add(500) / 1000
+                        } else {
+                            0
+                        };
+                        start = end.checked_add(ticks).ok_or(io::ErrorKind::InvalidData)?;
+                    }
+                } else if renumber && start < end {
+                    start = end;
+                }
+            }
+            if start != time.start {
+                changed = true;
                 edit.set_time(&time, start)?;
                 for index in &header.indexes {
                     if index.at > last_time_at && index.at < time.at && index.start == time.start {

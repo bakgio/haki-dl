@@ -1,6 +1,7 @@
 //! Local file utilities. Work on a private staging file and install only on success.
 mod doctor;
 mod inputs;
+mod timeline;
 use crate::session::write_ffmpeg_concat_list;
 use crate::{Error, FfmpegConcatMode, Result};
 use std::path::{Path, PathBuf};
@@ -41,7 +42,7 @@ pub(super) async fn dispatch(tokens: &[String]) -> Option<Result<ExitCode>> {
             }
             if name == "mux" {
                 println!(
-                    "Add a track with -i path=FILE:lang=CODE:name=TITLE. Use --auto-subtitle-fix false to disable MP4 subtitle conversion."
+                    "Add a track with -i path=FILE:lang=CODE:name=TITLE. Use --auto-subtitle-fix false to disable subtitle timing repair and MP4 conversion."
                 );
                 println!(
                     "Choose --muxer ffmpeg or mkvmerge and optionally --mkvmerge-binary-path PATH, --title TITLE and --mux-import OPTIONS"
@@ -307,7 +308,7 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     tokio::fs::create_dir_all(parent).await?;
     let temp = tempfile::tempdir_in(parent)?;
-    let paths = plan
+    let mut paths = plan
         .materialize(
             temp.path(),
             name == "mux",
@@ -322,6 +323,17 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         crate::combine_files(&paths, &target).await?;
     } else {
         let mkv = muxer == "mkvmerge";
+        let delays = if name == "mux" && fix_subtitles {
+            timeline::prepare(
+                &mut paths,
+                temp.path(),
+                ffmpeg.as_deref().unwrap_or(Path::new("ffmpeg")),
+                plan.recording,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
         let program = if mkv { mkvmerge } else { ffmpeg }.unwrap_or_else(|| PathBuf::from(&muxer));
         let mut cmd = Command::new(&program);
         cmd.kill_on_drop(true).stdin(Stdio::null());
@@ -356,7 +368,15 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
             }
             cmd.args(["-map", if ext == "m4a" { "0:a" } else { "0" }]);
         } else {
-            for (path, &import) in paths.iter().zip(&imports) {
+            for (index, (path, &import)) in paths.iter().zip(&imports).enumerate() {
+                if let Some(&delay) = delays.get(index).filter(|&&ms| ms > 0) {
+                    if mkv {
+                        cmd.arg("--sync").arg(format!("0:{delay}"));
+                    } else {
+                        cmd.arg("-itsoffset")
+                            .arg(format!("{:.3}", delay as f64 / 1000.));
+                    }
+                }
                 if mkv {
                     if let Some(lang) = import.and_then(|i| i.language.as_ref()) {
                         cmd.arg("--language").arg(format!("0:{lang}"));

@@ -476,3 +476,39 @@ video/main.m3u8
     assert!(parsed.streams[0].url.ends_with("/data/main.m3u8"));
     Ok(())
 }
+
+#[tokio::test]
+async fn maps_only_affect_following_media_and_preserve_range_continuity()
+-> Result<(), Box<dyn Error>> {
+    let text = "#EXTM3U\n#EXTINF:2,\nfirst.ts\n#EXT-X-MAP:URI=\"a.mp4\"\n#EXTINF:2,\n#EXT-X-BYTERANGE:100@20\nmedia.mp4\n#EXT-X-MAP:URI=\"b.mp4\"\n#EXTINF:2,\n#EXT-X-BYTERANGE:120\nmedia.mp4\n#EXT-X-ENDLIST";
+    let parser = HlsParser::default();
+    let config = ParserConfig::default();
+    let url = "https://example.test/index.m3u8";
+    let parsed = parser.parse(text, url, &config).await?;
+    let p = parsed.streams[0]
+        .playlist
+        .as_ref()
+        .ok_or("missing playlist")?;
+    assert!(p.media_init.is_none());
+    assert_eq!(p.media_parts.len(), 3);
+    assert_eq!(p.media_parts[2].media_segments[0].start_range, Some(120));
+    for (i, name) in [(1, "a.mp4"), (2, "b.mp4")] {
+        assert!(
+            p.section(i)
+                .and_then(|s| s.init.as_ref())
+                .is_some_and(|s| s.url.ends_with(name))
+        );
+    }
+    for bad in [
+        "120\nother.mp4",
+        "0@0\nmedia.mp4",
+        "1@-1\nmedia.mp4",
+        "4@9223372036854775806\nmedia.mp4",
+        "5@1@1\nmedia.mp4",
+        "1@1\nmedia.mp4\n#EXTINF:1,\nmedia.mp4\n#EXTINF:1,\n#EXT-X-BYTERANGE:1\nmedia.mp4",
+    ] {
+        let invalid = text.replace("120\nmedia.mp4", bad);
+        assert!(parser.parse(&invalid, url, &config).await.is_err(), "{bad}");
+    }
+    Ok(())
+}

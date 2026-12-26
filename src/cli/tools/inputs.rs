@@ -229,6 +229,7 @@ pub(super) struct Plan {
     pub(super) owners: Vec<usize>,
     pub(super) sources: Vec<PathBuf>,
     pub(super) demux: bool,
+    pub(super) recording: bool,
 }
 
 impl Plan {
@@ -269,6 +270,7 @@ impl Plan {
             listing.files
         };
         if let Some(paths) = rules.track(&files, explicit || part, op == "concat")? {
+            self.recording = true;
             self.sources.extend(files);
             self.push(paths, owner);
             return Ok(true);

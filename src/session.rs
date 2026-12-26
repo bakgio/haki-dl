@@ -66,8 +66,8 @@ use crate::mss::MssParser;
 use crate::mux::{
     FfmpegMergeMetadata, FfmpegMergeRequest, MediaInfo, MergeOutputFormat, Mp4forgeSupportMatrix,
     MuxCommandPlan, MuxFormat, OutputArtifact, OutputFile, combine_files,
-    mp4forge_support_for_stream, mux_extension, output_files_with_imports, plan_ffmpeg_mux,
-    plan_mkvmerge_mux, validate_mp4forge_mux_after_done,
+    mp4forge_support_for_stream, mux_extension, output_files_with_imports, plan_mkvmerge_mux,
+    plan_timed_ffmpeg_mux, validate_mp4forge_mux_after_done,
 };
 use crate::observability::{
     DEFAULT_UPDATE_CHECK_URL, LogFilePlan, LogPlanConfig, UpdateCheckHttpClient, append_log_file,
@@ -415,6 +415,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             &loaded.final_url,
             &config,
             &transport,
+            &request,
         ))
         .await??;
     push_parser_diagnostics(&mut events, &log_plan, request.options.log_level, &config).await;
@@ -468,7 +469,8 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     if dash_vod && prompt_parts {
         let parts = crate::vod::list_parts(&manifest.streams)?;
         if parts.len() > 1 || request.options.vod_select_parts == Some(true) {
-            request.options.vod_drop_parts = crate::vod::prompt(parts).await?;
+            request.options.vod_drop_parts =
+                crate::vod::prompt(&manifest.streams, &request, &transport, &config).await?;
         }
     }
     let dash_range = dash_vod
@@ -477,6 +479,8 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     if dash_vod {
         if dash_range {
             crate::vod::index_dash_parts(&mut manifest.streams);
+        }
+        if dash_range || !request.options.ad_keywords.is_empty() {
             for p in manifest
                 .streams
                 .iter_mut()
@@ -486,8 +490,19 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             }
         }
         crate::vod::drop_parts(&mut manifest.streams, &request.options.vod_drop_parts)?;
-        if dash_range {
-            apply_custom_range(&mut manifest.streams, request.options.custom_range.as_ref());
+        if dash_range && let Some(range) = &request.options.custom_range {
+            crate::vod::DashTimeline::cut(&mut manifest.streams, range);
+            manifest.streams.retain(|s| s.segments_count() > 0);
+        }
+        if !request.options.ad_keywords.is_empty() {
+            clean_ad_segments_with_logs(
+                &mut manifest.streams,
+                &request.options.ad_keywords,
+                &mut events,
+                &log_plan,
+                request.options.log_level,
+            )
+            .await?;
             manifest.streams.retain(|s| s.segments_count() > 0);
         }
         if request.stream_selector == StreamSelector::Auto
@@ -558,7 +573,15 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             if loaded.kind == LoadedSourceKind::Dash && !p.is_live {
                 p.refresh_interval_ms = crate::Playlist::default().refresh_interval_ms;
             }
-            if !dash_range {
+            if !dash_range
+                && (!dash_vod
+                    || request.options.ad_keywords.is_empty()
+                    || p.sections.values().any(|s| {
+                        s.period
+                            .as_ref()
+                            .is_some_and(|period| period.index_range.is_some())
+                    }))
+            {
                 p.capture_vod_timeline();
             }
         }
@@ -584,7 +607,8 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             return Ok(events);
         }
         if parts.len() > 1 || request.options.vod_select_parts == Some(true) {
-            request.options.vod_drop_parts = crate::vod::prompt(parts).await?;
+            request.options.vod_drop_parts =
+                crate::vod::prompt(&selected, &request, &transport, &config).await?;
         }
     }
     if !dash_vod {
@@ -629,18 +653,29 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             )
             .await;
         }
-        if !dash_range {
-            apply_custom_range(&mut selected, request.options.custom_range.as_ref());
+        if !dash_range && let Some(range) = &request.options.custom_range {
+            if dash_vod {
+                crate::vod::DashTimeline::cut(&mut selected, range);
+            } else {
+                apply_custom_range(&mut selected, Some(range));
+            }
         }
     }
-    clean_ad_segments_with_logs(
-        &mut selected,
-        &request.options.ad_keywords,
-        &mut events,
-        &log_plan,
-        request.options.log_level,
-    )
-    .await?;
+    if !dash_vod {
+        clean_ad_segments_with_logs(
+            &mut selected,
+            &request.options.ad_keywords,
+            &mut events,
+            &log_plan,
+            request.options.log_level,
+        )
+        .await?;
+    }
+    let dash_timeline = if dash_vod {
+        crate::vod::DashTimeline::align(&mut selected, &request.options)
+    } else {
+        None
+    };
     if !selected_is_live || request.options.live_perform_as_vod {
         if loaded.kind == LoadedSourceKind::Hls {
             crate::vod::align_hls_subtitles(&mut selected);
@@ -807,6 +842,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         recovery.update(
             &selected,
             compute_live_wait_seconds(&selected, request.options.live_wait_time),
+            loaded.kind == LoadedSourceKind::Hls,
         );
         realtime_hooks.recovery = Some(recovery);
     }
@@ -961,6 +997,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
                     is_live_session,
                     live_audio_start_ms,
                     hls: clocks.as_ref(),
+                    dash: dash_timeline.as_ref(),
                 },
                 &mut events,
                 &request.cancellation_token,
@@ -1018,8 +1055,17 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
                     return Err(Error::mux("merge produced no media"));
                 }
             }
+            let delays = selected
+                .iter()
+                .zip(&merged_outputs)
+                .filter_map(|(stream, output)| {
+                    let delay = dash_timeline.as_ref()?.delay(stream)?;
+                    (delay > 0).then(|| (output.file_path.clone(), delay))
+                })
+                .collect::<Vec<_>>();
             run_mux_after_done(
                 &merged_outputs,
+                &delays,
                 &request.options,
                 &mut events,
                 &request.cancellation_token,
@@ -2221,8 +2267,7 @@ async fn hls_subtitle_clocks(
     options: &DownloadOptions,
     cancel: &CancellationToken,
 ) -> Result<Option<BTreeMap<usize, HlsClock>>> {
-    if options.skip_merge
-        || !options.auto_subtitle_fix
+    if !options.auto_subtitle_fix
         || !streams.iter().any(|s| {
             s.media_type == Some(MediaType::Subtitles) && should_format_raw_webvtt_subtitle(s)
         })
@@ -2937,6 +2982,7 @@ async fn append_live_refresh_downloads(
                     is_live_session: true,
                     live_audio_start_ms,
                     hls: None,
+                    dash: None,
                 },
                 events,
             )
@@ -3772,6 +3818,7 @@ async fn parse_loaded_manifest(
     final_url: &str,
     config: &ParserConfig,
     transport: &DefaultHttpClient,
+    request: &DownloadRequest,
 ) -> Result<Manifest> {
     match kind {
         LoadedSourceKind::Hls => {
@@ -3792,7 +3839,30 @@ async fn parse_loaded_manifest(
             })
         }
         LoadedSourceKind::Dash => {
-            let parsed = DashParser::new().parse(text, final_url, config)?;
+            let mut parsed = DashParser::new().parse_periods(
+                text,
+                final_url,
+                config,
+                std::time::SystemTime::now(),
+            )?;
+            if !parsed.is_dynamic && !request.options.vod_list_parts && has_track_filters(request) {
+                // IDs, labels and quality ranks belong to a representation in
+                // one period. A joined track may inherit its neighbour's label.
+                let ordinal = |s: &Stream| {
+                    s.playlist
+                        .as_ref()?
+                        .sections
+                        .values()
+                        .next()
+                        .map(|sec| sec.id)
+                };
+                let mut filtered = Vec::new();
+                for period in parsed.streams.chunk_by(|a, b| ordinal(a) == ordinal(b)) {
+                    filtered.extend(filter_candidates(period, request)?);
+                }
+                parsed.streams = filtered;
+            }
+            parsed.streams = crate::dash::plan_tracks(parsed.streams, parsed.is_dynamic);
             Ok(Manifest {
                 extractor_type: Some(ExtractorType::MpegDash),
                 source: Some(final_url.to_string()),
@@ -3823,43 +3893,55 @@ fn selected_requires_playlist_fetch(kind: LoadedSourceKind, selected: &[Stream])
         || matches!(kind, LoadedSourceKind::Dash | LoadedSourceKind::Mss)
 }
 
-fn select_streams(manifest: &Manifest, request: &DownloadRequest) -> Result<Vec<Stream>> {
-    let mut streams = manifest.streams.clone();
+fn has_track_filters(request: &DownloadRequest) -> bool {
+    let options = &request.options;
+    has_keep_filters(options)
+        || !options.drop_video.is_empty()
+        || !options.drop_audio.is_empty()
+        || !options.drop_subtitle.is_empty()
+        || matches!(request.stream_selector, StreamSelector::ExplicitIds(_))
+}
+
+fn filter_candidates(streams: &[Stream], request: &DownloadRequest) -> Result<Vec<Stream>> {
+    let mut streams = streams.to_vec();
     order_streams(&mut streams);
-    let (mut basic_streams, mut audios, mut subtitles) = split_stream_groups(&streams);
-    basic_streams = apply_drop_filter_list(basic_streams, &request.options.drop_video)?;
-    audios = apply_drop_filter_list(audios, &request.options.drop_audio)?;
-    subtitles = apply_drop_filter_list(subtitles, &request.options.drop_subtitle)?;
+    let (videos, audios, subtitles) = split_stream_groups(&streams);
+    let o = &request.options;
     let mut filtered = Vec::new();
-    filtered.extend(basic_streams.clone());
-    filtered.extend(audios.clone());
-    filtered.extend(subtitles.clone());
-    let selected = match &request.stream_selector {
-        StreamSelector::Interactive if has_keep_filters(&request.options) => {
-            let mut selected = Vec::new();
-            selected.extend(apply_keep_filter_list(
-                &basic_streams,
-                &request.options.select_video,
-            )?);
-            selected.extend(apply_keep_filter_list(
-                &audios,
-                &request.options.select_audio,
-            )?);
-            selected.extend(apply_keep_filter_list(
-                &subtitles,
-                &request.options.select_subtitle,
-            )?);
-            selected
+    for (group, drop, keep) in [
+        (videos, &o.drop_video, &o.select_video),
+        (audios, &o.drop_audio, &o.select_audio),
+        (subtitles, &o.drop_subtitle, &o.select_subtitle),
+    ] {
+        let group = apply_drop_filter_list(group, drop)?;
+        if request.stream_selector == StreamSelector::Interactive && has_keep_filters(o) {
+            filtered.extend(apply_keep_filter_list(&group, keep)?);
+        } else {
+            filtered.extend(group);
         }
+    }
+    if let StreamSelector::ExplicitIds(ids) = &request.stream_selector {
+        filtered.retain(|stream| ids.iter().any(|id| stream_matches_id(stream, id)));
+    }
+    Ok(filtered)
+}
+
+fn select_streams(manifest: &Manifest, request: &DownloadRequest) -> Result<Vec<Stream>> {
+    let filtered = if manifest.extractor_type == Some(ExtractorType::MpegDash) && !manifest.is_live
+    {
+        let mut streams = manifest.streams.clone();
+        order_streams(&mut streams);
+        streams
+    } else {
+        filter_candidates(&manifest.streams, request)?
+    };
+    Ok(match &request.stream_selector {
+        StreamSelector::Interactive if has_keep_filters(&request.options) => filtered,
         StreamSelector::Interactive => select_streams_interactively(&filtered, &request.options)?,
         StreamSelector::Auto => auto_select_for_extractor(&filtered, manifest.extractor_type),
         StreamSelector::SubtitlesOnly => subtitle_only_streams(&filtered),
-        StreamSelector::ExplicitIds(ids) => filtered
-            .into_iter()
-            .filter(|stream| ids.iter().any(|id| stream_matches_id(stream, id)))
-            .collect(),
-    };
-    Ok(selected)
+        StreamSelector::ExplicitIds(_) => filtered,
+    })
 }
 
 fn split_stream_groups(streams: &[Stream]) -> (Vec<Stream>, Vec<Stream>, Vec<Stream>) {
@@ -4151,6 +4233,34 @@ async fn finalize_downloads(
             decrypt_stream_files(stream, result, options, events, cancellation_token).await?;
         }
         if options.skip_merge {
+            if !is_live_session
+                && let Some(stream) = streams
+                    .get(index)
+                    .filter(|s| should_format_subtitle(s, options))
+            {
+                // Leave a recoverable sidecar alongside the original segments.
+                let vtt = should_format_raw_webvtt_subtitle(stream);
+                let path = result
+                    .temp_dir
+                    .join(if vtt { "0.fix.vtt" } else { "0.fix.srt" });
+                let mut repair = options.clone();
+                repair.sub_format = if vtt {
+                    SubtitleFormat::Vtt
+                } else {
+                    SubtitleFormat::Srt
+                };
+                write_subtitle_output_if_needed(
+                    stream,
+                    &result.files,
+                    &path,
+                    &result.temp_dir,
+                    &repair,
+                    timing,
+                    events,
+                )
+                .await?;
+                events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(path)));
+            }
             for path in &result.files {
                 events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(
                     path.clone(),
@@ -4179,7 +4289,7 @@ async fn finalize_downloads(
                 streams.get(index),
                 result,
                 options,
-                is_live_session,
+                timing,
                 events,
                 cancellation_token,
             )
@@ -4199,10 +4309,11 @@ async fn merge_stream_files(
     stream: Option<&Stream>,
     result: &StreamDownloadResult,
     options: &DownloadOptions,
-    is_live_session: bool,
+    timing: SubtitleTimingContext<'_>,
     events: &mut Vec<ProgressEvent>,
     cancellation_token: &CancellationToken,
 ) -> Result<PathBuf> {
+    let is_live_session = timing.is_live_session;
     if should_binary_merge_stream(stream, result, options, is_live_session) {
         events.push(ProgressEvent::MergeProgress {
             stream_id: Some(result.stream_id.clone()),
@@ -4215,13 +4326,20 @@ async fn merge_stream_files(
             && files.len() > 1
             && stream.and_then(|s| s.playlist.as_ref()).is_some_and(|p| {
                 p.media_init.is_some()
-                    && (p.media_parts.len() > 1
+                    && (timing.dash.is_some()
+                        || p.media_parts.len() > 1
                         || p.sections.len() > 1
                         || options.mp4_real_time_decryption)
             });
         let edits = if fragmented {
             let paths = files.clone();
-            tokio::task::spawn_blocking(move || crate::fragment::plan(&paths))
+            let gaps = timing
+                .dash
+                .zip(stream.and_then(|s| s.playlist.as_ref()))
+                .map(|(timeline, p)| timeline.gaps(p))
+                .filter(|g| g.len() == paths.len())
+                .unwrap_or_default();
+            tokio::task::spawn_blocking(move || crate::fragment::plan(&paths, &gaps))
                 .await
                 .map_err(|_| Error::mux("fragment inspection interrupted"))??
         } else {
@@ -4633,7 +4751,10 @@ async fn write_subtitle_output_if_needed(
             message: "Processing Image Sub".to_string(),
         });
     }
-    if !images.is_empty() && env::var(KEEP_IMAGE_SEGMENTS_ENV).ok().as_deref() != Some("1") {
+    if !options.skip_merge
+        && !images.is_empty()
+        && env::var(KEEP_IMAGE_SEGMENTS_ENV).ok().as_deref() != Some("1")
+    {
         for path in files {
             if tokio::fs::try_exists(path).await? {
                 tokio::fs::remove_file(path).await?;
@@ -4669,6 +4790,7 @@ fn subtitle_output_bytes(text: &str, omit_bom: bool) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SubtitleTimingContext<'a> {
     hls: Option<&'a BTreeMap<usize, HlsClock>>,
+    dash: Option<&'a crate::vod::DashTimeline>,
     is_live_session: bool,
     live_audio_start_ms: Option<i64>,
 }
@@ -4733,12 +4855,73 @@ fn subtitle_batch_duration_ms(stream: &Stream) -> i64 {
         .unwrap_or_default()
 }
 
+async fn extract_dash_subtitles(
+    stream: &Stream,
+    playlist: &crate::Playlist,
+    files: &[PathBuf],
+    timeline: &crate::vod::DashTimeline,
+) -> Result<SubtitleExtraction> {
+    let mut result = SubtitleExtraction::default();
+    let mut paths = files.iter();
+    let mut next = || {
+        paths
+            .next()
+            .ok_or_else(|| Error::subtitle("missing DASH subtitle input"))
+    };
+    let mut previous = None;
+    let mut wvtt = None;
+    let mut stpp = false;
+    for part in &playlist.media_parts {
+        let Some(first) = part.media_segments.first() else {
+            continue;
+        };
+        let init = playlist.section(first.index).and_then(|s| s.init.as_ref());
+        if init != previous {
+            previous = init;
+            wvtt = None;
+            stpp = false;
+            if init.is_some() {
+                let bytes = tokio::fs::read(next()?).await?;
+                wvtt = check_wvtt_init(&bytes)?;
+                stpp = check_stpp_init(&bytes);
+            }
+        }
+        for segment in &part.media_segments {
+            let path = next()?;
+            let file = std::slice::from_ref(path);
+            let parsed = if let Some(scale) = wvtt {
+                let extracted = extract_wvtt_from_files_with_console_lines(file, scale).await?;
+                result.console_lines.extend(extracted.console_lines);
+                extracted.subtitle
+            } else if stpp {
+                extract_stpp_from_files(file, 0, 0).await?
+            } else if should_format_ttml_subtitle(stream) {
+                extract_ttml_from_files(file, 0, 0).await?
+            } else {
+                parse_webvtt_bytes(&tokio::fs::read(path).await?, 0)?
+            };
+            timeline.append(&mut result.subtitle, parsed, playlist, segment.index);
+        }
+    }
+    result
+        .subtitle
+        .cues
+        .sort_by_key(|cue| (cue.start_ms, cue.end_ms));
+    result.subtitle.cues.dedup();
+    Ok(result)
+}
+
 async fn extract_subtitle_output(
     stream: &Stream,
     files: &[PathBuf],
     base_timestamp_ms: i64,
     timing: SubtitleTimingContext<'_>,
 ) -> Result<SubtitleExtraction> {
+    if let Some(clock) = timing.dash
+        && let Some(p) = stream.playlist.as_ref()
+    {
+        return extract_dash_subtitles(stream, p, files, clock).await;
+    }
     let init_path = stream
         .playlist
         .as_ref()
@@ -5199,6 +5382,7 @@ async fn stream_downloads_to_live_pipe(
                         is_live_session,
                         live_audio_start_ms,
                         hls: None,
+                        dash: None,
                     },
                     events,
                 )
@@ -5268,6 +5452,7 @@ async fn stream_indexed_downloads_to_live_pipe(
                         is_live_session,
                         live_audio_start_ms,
                         hls: None,
+                        dash: None,
                     },
                     events,
                 )
@@ -5482,6 +5667,7 @@ fn cleanup_live_fifos(paths: &[PathBuf]) -> Result<()> {
 
 async fn run_mux_after_done(
     generated_outputs: &[OutputFile],
+    delays: &[(PathBuf, i64)],
     options: &DownloadOptions,
     events: &mut Vec<ProgressEvent>,
     cancellation_token: &CancellationToken,
@@ -5537,13 +5723,14 @@ async fn run_mux_after_done(
                     options,
                     &files,
                     &staging.path().join("fallback"),
+                    delays,
                 )?;
                 run_mux_command_plan(&plan, cancellation_token, events).await?;
                 plan.output_path
             }
         }
     } else {
-        let plan = mux_command_plan(mux_options, options, &files, &staged_base)?;
+        let plan = mux_command_plan(mux_options, options, &files, &staged_base, delays)?;
         run_mux_command_plan(&plan, cancellation_token, events).await?;
         plan.output_path
     };
@@ -5606,6 +5793,7 @@ fn mp4forge_fallback_mux_command_plan(
     options: &DownloadOptions,
     files: &[OutputFile],
     output_base: &Path,
+    delays: &[(PathBuf, i64)],
 ) -> Result<MuxCommandPlan> {
     let fallback_options = MuxAfterDoneOptions {
         muxer: fallback_muxer,
@@ -5613,7 +5801,7 @@ fn mp4forge_fallback_mux_command_plan(
         bin_path: None,
         ..mux_options.clone()
     };
-    mux_command_plan(&fallback_options, options, files, output_base)
+    mux_command_plan(&fallback_options, options, files, output_base, delays)
 }
 
 fn muxer_name(muxer: MuxerKind) -> &'static str {
@@ -5629,9 +5817,10 @@ fn mux_command_plan(
     options: &DownloadOptions,
     files: &[OutputFile],
     output_base: &Path,
+    delays: &[(PathBuf, i64)],
 ) -> Result<MuxCommandPlan> {
     match mux_options.muxer {
-        MuxerKind::Ffmpeg => plan_ffmpeg_mux(
+        MuxerKind::Ffmpeg => plan_timed_ffmpeg_mux(
             options
                 .ffmpeg_binary_path
                 .clone()
@@ -5642,6 +5831,7 @@ fn mux_command_plan(
             mux_options.format,
             !options.no_date_info,
             None,
+            delays,
         ),
         MuxerKind::Mkvmerge => plan_mkvmerge_mux(
             mux_options

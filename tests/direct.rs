@@ -877,3 +877,204 @@ async fn dash_cuts_use_original_time_and_indexes_even_after_an_incompatible_ad()
     }
     Ok(())
 }
+
+fn artifact_paths(events: &[ProgressEvent]) -> impl Iterator<Item = &std::path::Path> {
+    events.iter().filter_map(|event| match event {
+        ProgressEvent::OutputArtifact(file) => Some(file.path.as_path()),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn dash_filters_match_each_period_before_the_tracks_are_joined() -> Result<()> {
+    use haki_dl::StreamFilter;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("audio.mpd");
+    let period = |i, label: &str| {
+        format!(
+            r#"<Period id="p{i}" duration="PT2S"><AdaptationSet mimeType="audio/mp4" lang="en">{label}<Representation id="a{i}" bandwidth="1000" codecs="mp4a.40.2"><SegmentList duration="2"><SegmentURL media="a{i}.m4s"/></SegmentList></Representation></AdaptationSet></Period>"#
+        )
+    };
+    std::fs::write(
+        &list,
+        format!(
+            r#"<MPD type="static" mediaPresentationDuration="PT4S">{}{}</MPD>"#,
+            period(0, "<Label>English</Label>"),
+            period(1, "")
+        ),
+    )?;
+    std::fs::write(root.join("a0.m4s"), "first")?;
+    std::fs::write(root.join("a1.m4s"), "second")?;
+    let labelled = StreamFilter {
+        name: Some("^English$".into()),
+        ..StreamFilter::all()
+    };
+    let later = StreamFilter {
+        id: Some("^a1$".into()),
+        ..StreamFilter::all()
+    };
+    for (name, select, drop, expected) in [
+        ("auto", vec![], vec![], "firstsecond"),
+        ("keep", vec![labelled.clone()], vec![], "first"),
+        ("second", vec![later], vec![], "second"),
+        ("drop", vec![], vec![labelled], "second"),
+    ] {
+        let options = DownloadOptions {
+            auto_select: select.is_empty(),
+            select_audio: select,
+            drop_audio: drop,
+            binary_merge: true,
+            save_name: Some(name.into()),
+            ..local_options(root)?
+        };
+        let events =
+            complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await?;
+        let path = artifact_paths(&events)
+            .next()
+            .ok_or_else(|| Error::http("missing audio"))?;
+        assert_eq!(std::fs::read_to_string(path)?, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_init_and_media_cuts_skip_incompatible_ads_and_retime_captions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("vod.mpd");
+    let mut mpd = String::from(r#"<MPD type="static" mediaPresentationDuration="PT6S">"#);
+    for (i, codec) in ["avc1", "hvc1", "avc1"].into_iter().enumerate() {
+        let init = if i == 1 { "ad-init" } else { "init" };
+        let pto = if i == 2 { 5 } else { i * 2 };
+        mpd.push_str(&format!(r#"<Period duration="PT2S"><AdaptationSet mimeType="video/mp4"><Representation id="v{i}" codecs="{codec}" bandwidth="1000"><SegmentList duration="2"><Initialization sourceURL="{init}.mp4"/><SegmentURL media="media-{i}.m4s"/></SegmentList></Representation></AdaptationSet><AdaptationSet mimeType="text/vtt" lang="en"><Representation id="s{i}" bandwidth="1"><SegmentList duration="2" presentationTimeOffset="{pto}"><SegmentURL media="sub-{i}.vtt"/></SegmentList></Representation></AdaptationSet></Period>"#));
+    }
+    std::fs::write(&list, mpd + "</MPD>")?;
+    for (name, content) in [
+        ("init.mp4", "init"),
+        ("media-0.m4s", "one"),
+        ("media-2.m4s", "two"),
+        (
+            "sub-0.vtt",
+            "WEBVTT\n\n00:00:00.250 --> 00:00:01.000\nfirst\n\n",
+        ),
+        (
+            "sub-2.vtt",
+            "WEBVTT\n\n00:00:05.500 --> 00:00:08.000\nsecond\n\n",
+        ),
+    ] {
+        std::fs::write(root.join(name), content)?;
+    }
+    for keyword in ["ad-init", "media-1"] {
+        let options = DownloadOptions {
+            ad_keywords: vec![keyword.into()],
+            save_name: Some(keyword.into()),
+            binary_merge: true,
+            sub_format: haki_dl::SubtitleFormat::Vtt,
+            ..local_options(root)?
+        };
+        let events = complete(
+            DownloadRequest::new(list.to_string_lossy())
+                .with_options(options)
+                .with_stream_selector(haki_dl::StreamSelector::Auto),
+        )
+        .await?;
+        let files = artifact_paths(&events)
+            .map(std::fs::read_to_string)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert!(files.iter().any(|s| s == "initonetwo"), "{files:?}");
+        let vtt = files
+            .iter()
+            .find(|s| s.contains("WEBVTT"))
+            .ok_or_else(|| Error::http("missing subtitles"))?;
+        assert!(
+            vtt.contains("00:00:00.250 --> 00:00:01.000")
+                && vtt.contains("00:00:02.500 --> 00:00:04.000"),
+            "{vtt}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_coarse_captions_split_across_cuts_and_survive_skip_merge() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("vod.mpd");
+    std::fs::write(
+        &list,
+        r#"<MPD type="static" mediaPresentationDuration="PT6S"><Period duration="PT6S"><AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1000"><SegmentList duration="2"><SegmentURL media="a.m4s"/><SegmentURL media="advert.m4s"/><SegmentURL media="b.m4s"/></SegmentList></Representation></AdaptationSet><AdaptationSet mimeType="text/vtt" lang="en"><Representation id="s" bandwidth="1"><SegmentList duration="6"><SegmentURL media="long.vtt"/></SegmentList></Representation></AdaptationSet></Period></MPD>"#,
+    )?;
+    let raw = "WEBVTT\n\n00:00:01.000 --> 00:00:05.000\ncrossing\n\n";
+    for (name, content) in [("a.m4s", "a"), ("b.m4s", "b"), ("long.vtt", raw)] {
+        std::fs::write(root.join(name), content)?;
+    }
+    let options = DownloadOptions {
+        ad_keywords: vec!["advert".into()],
+        skip_merge: true,
+        ..local_options(root)?
+    };
+    let events = complete(
+        DownloadRequest::new(list.to_string_lossy())
+            .with_options(options)
+            .with_stream_selector(haki_dl::StreamSelector::Auto),
+    )
+    .await?;
+    let paths = artifact_paths(&events).collect::<Vec<_>>();
+    assert!(
+        paths
+            .iter()
+            .any(|p| std::fs::read_to_string(p).is_ok_and(|s| s == raw)),
+        "{paths:?}"
+    );
+    let sidecar = paths
+        .iter()
+        .find(|p| p.ends_with("0.fix.vtt"))
+        .ok_or_else(|| Error::http("missing sidecar"))?;
+    let text = std::fs::read_to_string(sidecar)?;
+    assert!(
+        text.contains("00:00:01.000 --> 00:00:02.000")
+            && text.contains("00:00:02.000 --> 00:00:03.000"),
+        "{text}"
+    );
+    assert_eq!(text.matches("crossing").count(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn skip_merge_keeps_original_ttml_and_writes_only_requested_repairs() -> Result<()> {
+    for fix in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let list = root.join("subs.mpd");
+        std::fs::write(
+            &list,
+            r#"<MPD type="static" mediaPresentationDuration="PT6S"><Period duration="PT6S"><AdaptationSet mimeType="text/ttml" lang="en"><Representation id="s" bandwidth="1"><BaseURL>sub.ttml</BaseURL></Representation></AdaptationSet></Period></MPD>"#,
+        )?;
+        let raw = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="00:00:00.250" end="00:00:01.000"><span>Hello, VOD</span></p></div></body></tt>"#;
+        std::fs::write(root.join("sub.ttml"), raw)?;
+        let options = DownloadOptions {
+            skip_merge: true,
+            auto_subtitle_fix: fix,
+            ..local_options(root)?
+        };
+        let events =
+            complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await?;
+        let paths = artifact_paths(&events).collect::<Vec<_>>();
+        assert!(
+            paths
+                .iter()
+                .any(|p| std::fs::read_to_string(p).is_ok_and(|s| s == raw))
+        );
+        let sidecar = paths.iter().find(|p| p.ends_with("0.fix.srt"));
+        assert_eq!(sidecar.is_some(), fix, "{paths:?}");
+        if let Some(p) = sidecar {
+            let text = std::fs::read_to_string(p)?;
+            assert!(
+                text.contains("00:00:00,250 --> 00:00:01,000") && text.contains("Hello, VOD"),
+                "{text}"
+            );
+        }
+    }
+    Ok(())
+}

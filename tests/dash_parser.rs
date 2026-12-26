@@ -349,7 +349,7 @@ fn dash_preserves_absent_defaults_and_plain_frame_rate_behavior() -> Result<(), 
         .media_segments[0];
 
     assert_eq!(stream.bandwidth, Some(0));
-    assert_eq!(stream.frame_rate, None);
+    assert_eq!(stream.frame_rate, Some(25.));
     assert_eq!(segment.duration, 0.0);
     Ok(())
 }
@@ -845,5 +845,19 @@ fn dash_applies_track_defaults_language_filter_and_extension_normalization()
     assert_eq!(video.subtitle_id.as_deref(), Some("s1"));
     assert_eq!(video.extension.as_deref(), Some("m4s"));
     assert_eq!(subtitle.extension.as_deref(), Some("m4s"));
+    Ok(())
+}
+
+#[test]
+fn dash_numeric_rates_are_positive_and_finite() -> Result<(), Box<dyn Error>> {
+    let parse = |rate: &str| {
+        DashParser::new().parse(
+        &format!(r#"<MPD mediaPresentationDuration="PT2S"><Period><AdaptationSet mimeType="video/mp4" frameRate="{rate}"><Representation id="v" bandwidth="1"><SegmentList duration="2"><SegmentURL media="a"/></SegmentList></Representation></AdaptationSet></Period></MPD>"#),
+        "https://example.test/a.mpd", &ParserConfig::default())
+    };
+    assert_eq!(parse("23.976")?.streams[0].frame_rate, Some(23.976));
+    for rate in ["-1", "0", "NaN", "inf", "0/0", "-1/-2", "1/0"] {
+        assert!(parse(rate).is_err(), "{rate}");
+    }
     Ok(())
 }

@@ -21,6 +21,7 @@ fn prepare(
     ended: &[bool],
     request: &DownloadRequest,
     extractor_is_hls: bool,
+    recovery: &mut Recovery,
 ) -> Result<Vec<LiveQueuedSegments>> {
     let mut batches = Vec::new();
     for (stream_index, (stream, state)) in refreshed_streams
@@ -32,6 +33,13 @@ fn prepare(
             clear_stream_media_segments(stream);
             continue;
         }
+        let source_indices = stream
+            .playlist
+            .iter()
+            .flat_map(|p| &p.media_parts)
+            .flat_map(|part| &part.media_segments)
+            .map(|s| s.index)
+            .collect::<Vec<_>>();
         let refresh = filter_new_live_segments(
             stream,
             state,
@@ -46,6 +54,15 @@ fn prepare(
         }
         if refresh.new_segments.is_empty() {
             continue;
+        }
+        // Filtering keeps a suffix and may renumber it for ordered output.
+        for (s, original) in refresh
+            .new_segments
+            .iter()
+            .rev()
+            .zip(source_indices.into_iter().rev())
+        {
+            recovery.remember(stream_index, s.index, original);
         }
         let mut refresh_events = refresh.events;
         annotate_live_refresh_events(&mut refresh_events, stream, stream_index, false, None);
@@ -108,7 +125,7 @@ impl Feed {
         let recovery = Recovery::default();
         let windows = recovery.clone();
         let mut wait = compute_live_wait_seconds(&streams, request.options.live_wait_time);
-        windows.update(&streams, wait);
+        windows.update(&streams, wait, source == LoadedSourceKind::Hls);
         let worker = tokio::spawn(async move {
             loop {
                 let work = async {
@@ -155,23 +172,24 @@ impl Feed {
                     events.extend(parser_diagnostic_events(&config));
                     wait = compute_live_wait_seconds(&next, request.options.live_wait_time);
                     let timeouts = crate::live::live_timeouts(&next, &request.options);
-                    windows.update(&next, wait);
+                    windows.update(&next, wait, source == LoadedSourceKind::Hls);
                     streams = next.clone();
                     let ended = match catchup {
                         Some(window) => window.trim(&mut next, now(), false)?,
                         None => vec![false; next.len()],
                     };
+                    let mut windows = windows.clone();
                     let mut batches = prepare(
                         next,
                         &mut states,
                         &ended,
                         &request,
                         source == LoadedSourceKind::Hls,
+                        &mut windows,
                     )?;
                     let mut jobs = tokio::task::JoinSet::new();
                     if !batches.is_empty() {
                         let request = request.clone();
-                        let windows = windows.clone();
                         let headers = config.headers.clone();
                         let client = client.clone();
                         let dirs = dirs.clone();

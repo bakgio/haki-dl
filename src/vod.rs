@@ -1,6 +1,10 @@
 //! Section listing and selection across matching VOD tracks.
+mod groups;
+mod preview;
+mod timeline;
 use crate::{Error, MediaType, Result, Stream};
 use std::collections::{BTreeMap, BTreeSet};
+pub(crate) use timeline::DashTimeline;
 
 /// Stable section ID, with maximum duration across parallel tracks.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +55,13 @@ pub fn parse_part_ids(s: &str) -> Result<Vec<usize>> {
 
 /// Summarize sections without counting alternate tracks as additional time.
 pub fn list_parts(streams: &[Stream]) -> Result<Vec<VodPart>> {
+    describe_parts(streams, &BTreeMap::new())
+}
+
+fn describe_parts(
+    streams: &[Stream],
+    probes: &BTreeMap<preview::Resource, String>,
+) -> Result<Vec<VodPart>> {
     let mut sections = BTreeMap::new();
     for s in streams {
         let Some(p) = &s.playlist else { continue };
@@ -62,32 +73,43 @@ pub fn list_parts(streams: &[Stream]) -> Result<Vec<VodPart>> {
             let Some(first) = part.media_segments.first() else {
                 continue;
             };
-            let id = p.section(first.index).map_or(i, |sec| sec.id);
-            *totals.entry(id).or_insert(0.0) += part.total_duration();
-        }
-        for (id, seconds) in totals {
+            let section = p.section(first.index);
+            let id = section.map_or(i, |sec| sec.id);
+            let total = totals.entry(id).or_insert(0.0);
+            *total += part.total_duration();
             let item = sections.entry(id).or_insert_with(|| VodPart {
                 id,
-                seconds,
+                seconds: 0.,
                 formats: Vec::new(),
             });
-            item.seconds = item.seconds.max(seconds);
+            let duration = section
+                .and_then(|sec| sec.period.as_ref()?.duration)
+                .unwrap_or(f64::INFINITY);
+            item.seconds = item.seconds.max(total.min(duration));
             let kind = match s.media_type {
                 Some(MediaType::Audio) => "audio",
                 Some(MediaType::Subtitles) => "subtitle",
                 _ => "video",
             };
-            let label = format!(
-                "{} {} {}",
-                kind,
-                s.codecs.as_deref().unwrap_or_default(),
-                s.resolution
-                    .as_deref()
-                    .or(s.channels.as_deref())
-                    .unwrap_or_default()
-            )
-            .trim()
-            .to_owned();
+            let label = section
+                .and_then(|sec| sec.init.as_ref())
+                .and_then(|init| probes.get(&preview::Resource::from(init)))
+                .cloned()
+                .unwrap_or_else(|| {
+                    let codec = section
+                        .and_then(|sec| sec.period.as_ref()?.codecs.as_deref())
+                        .or(s.codecs.as_deref());
+                    [
+                        Some(kind),
+                        codec,
+                        s.resolution.as_deref(),
+                        s.channels.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                });
             if !item.formats.contains(&label) {
                 item.formats.push(label);
             }
@@ -323,26 +345,46 @@ pub(crate) fn media_windows(streams: &[Stream]) -> BTreeMap<usize, (f64, f64)> {
     windows
 }
 
-pub(crate) async fn prompt(parts: Vec<VodPart>) -> Result<Vec<usize>> {
+pub(crate) async fn prompt(
+    streams: &[Stream],
+    request: &crate::DownloadRequest,
+    transport: &crate::http::DefaultHttpClient,
+    config: &crate::ParserConfig,
+) -> Result<Vec<usize>> {
     use std::io::{IsTerminal, Write};
     if !std::io::stdin().is_terminal() {
         return Err(Error::config(
             "interactive VOD selection requires a terminal, use --vod-drop-parts",
         ));
     }
+    let mut preview = streams.to_vec();
+    crate::selection::clean_ad_segments(&mut preview, &request.options.ad_keywords)?;
+    let probes = request
+        .cancellation_token
+        .until_cancelled(preview::inspect(
+            &preview,
+            &request.options,
+            transport,
+            config,
+        ))
+        .await??;
+    let parts = describe_parts(&preview, &probes)?;
     tokio::task::spawn_blocking(move || {
-        for part in parts {
-            eprintln!("{part}");
+        let groups = groups::group(&parts);
+        for (i, group) in groups.iter().enumerate() {
+            eprintln!(
+                "Group {} | {} | {:.3} s | parts {}",
+                i + 1,
+                group.label,
+                group.seconds,
+                groups::ranges(&group.ids)
+            );
         }
-        eprint!("Part IDs to exclude (Enter keeps all) > ");
+        eprint!("Exclude part IDs, 'drop 1,3' or 'keep 2' for groups (Enter keeps all) > ");
         std::io::stderr().flush()?;
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
-        if line.trim().is_empty() {
-            Ok(Vec::new())
-        } else {
-            parse_part_ids(line.trim())
-        }
+        groups::selection(&groups, line.trim())
     })
     .await
     .map_err(|_| Error::config("VOD selection interrupted"))?
