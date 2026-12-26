@@ -315,8 +315,19 @@ pub fn apply_custom_range(streams: &mut [Stream], custom_range: Option<&CustomRa
         };
         let mut elapsed = 0.0;
         let mut started = false;
+        let sections = &playlist.sections;
         for part in &mut playlist.media_parts {
             part.media_segments.retain(|segment| {
+                // Cuts must not shift later segments into the removed interval.
+                if let Some((&base, section)) = sections.range(..=segment.index).next_back()
+                    && let Some(offset) = segment
+                        .index
+                        .checked_sub(base)
+                        .and_then(|v| usize::try_from(v).ok())
+                    && let Some(&(_, source)) = section.segment_times.get(offset)
+                {
+                    elapsed = source;
+                }
                 let keep = match custom_range {
                     CustomRange::Segment {
                         start_index,
@@ -329,7 +340,8 @@ pub fn apply_custom_range(streams: &mut [Stream], custom_range: Option<&CustomRa
                         ..
                     } => elapsed >= *start_seconds && elapsed <= *end_seconds,
                 };
-                if keep {
+                if keep && !started {
+                    skipped_duration = elapsed;
                     started = true;
                 }
                 elapsed += segment.duration;

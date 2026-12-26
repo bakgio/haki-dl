@@ -132,6 +132,15 @@ impl SourceIdentity {
 }
 
 impl LiveStreamState {
+    // The polling task owns the source cursor. Only the ordered writer can
+    // advance the number and duration of successfully recorded segments.
+    pub(crate) fn advance_window(&mut self, mut next: Self) {
+        next.tracking.recorded = self.tracking.recorded;
+        next.recorded_duration_secs = self.recorded_duration_secs;
+        next.recorded_segments = self.recorded_segments;
+        *self = next;
+    }
+
     /// Total recorded time including fractions carried across refreshes.
     pub fn recorded_duration(&self) -> Duration {
         Duration::new(

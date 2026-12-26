@@ -53,8 +53,7 @@ fn compatible(a: &Stream, b: &Stream) -> bool {
         && a.channels == b.channels
         && a.language == b.language
         && a.resolution == b.resolution
-        && a.name == b.name
-        && a.role == b.role
+        && (a.name.is_none() || b.name.is_none() || a.name == b.name)
         && a.roles
             .iter()
             .filter(|r| **r != super::RoleType::Main)
@@ -90,13 +89,15 @@ fn rank(a: &Stream, b: &Stream) -> Option<u8> {
         .and_then(|p| p.representation_id.as_ref())
         .is_some_and(|id| last(b).and_then(|p| p.representation_id.as_ref()) == Some(id));
     let same_rate = a.bandwidth == b.bandwidth;
-    (same_id || same_rate).then_some(2 * u8::from(same_id) + u8::from(same_rate))
+    // A changed ID and bitrate are acceptable only for a unique match in
+    // both directions. A positive score distinguishes this from a tie.
+    Some(1 + 4 * u8::from(same_id) + 2 * u8::from(same_rate) + u8::from(a.name == b.name))
 }
 
 pub(super) fn refreshed<'a>(old: &Stream, streams: &'a [Stream]) -> Option<&'a Stream> {
     let i = unique_best(streams.iter().enumerate().filter_map(|(i, s)| {
         let score = rank(old, s)?;
-        if score < 2
+        if score < 5
             && last(old)
                 .zip(last(s))
                 .is_some_and(|(a, b)| a.id == b.id && a.start == b.start)
@@ -165,6 +166,9 @@ pub(super) fn plan(mut streams: Vec<Stream>, live: bool) -> Vec<Stream> {
                 let track = &mut tracks[t];
                 if let (Some(p), Some(next)) = (track.playlist.as_mut(), s.playlist.take()) {
                     append(p, next, live);
+                }
+                if track.name.is_none() {
+                    track.name = s.name;
                 }
                 if live {
                     track.period_id = s.period_id;

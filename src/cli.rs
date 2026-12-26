@@ -2673,15 +2673,19 @@ async fn parse_mux_import(value: &str) -> Result<MuxImport> {
     if tokio::fs::metadata(value).await.is_ok_and(|m| m.is_file()) {
         return Ok(MuxImport::new(value));
     }
-    let params = ComplexParams::parse(value)?;
-    let path = params.get("path")?.unwrap_or_else(|| value.to_string());
-    let path = PathBuf::from(path);
-    if !tokio::fs::metadata(&path)
+    let import = parse_mux_fields(value)?;
+    if !tokio::fs::metadata(&import.path)
         .await
         .is_ok_and(|metadata| metadata.is_file())
     {
         return Err(Error::config("--mux-import path must be an existing file"));
     }
+    Ok(import)
+}
+
+fn parse_mux_fields(value: &str) -> Result<MuxImport> {
+    let params = ComplexParams::parse(value)?;
+    let path = params.get("path")?.unwrap_or_else(|| value.to_string());
     let mut import = MuxImport::new(path);
     import.language = params.get("lang")?;
     import.name = params.get("name")?;

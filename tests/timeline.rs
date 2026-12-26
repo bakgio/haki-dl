@@ -375,3 +375,67 @@ fn hls_caption_alignment_clips_negative_cues_and_resolves_wrapped_clock() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn padded_time_and_bandwidth_keep_every_dash_fragment() -> Result<()> {
+    let xml = r#"<MPD type="static" mediaPresentationDuration="PT6S"><Period duration="PT6S"><AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="128000"><SegmentTemplate initialization="init-$Bandwidth%08d$.mp4" media="a-$Time%05d$-$Bandwidth%08d$-$Time%02X$.m4s"><SegmentTimeline><S t="0" d="2" r="2"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+    let tracks = DashParser::new()
+        .parse(xml, "https://example.test/a.mpd", &ParserConfig::default())?
+        .streams;
+    let p = tracks[0]
+        .playlist
+        .as_ref()
+        .ok_or_else(|| Error::config("playlist"))?;
+    assert!(
+        p.media_init
+            .as_ref()
+            .is_some_and(|s| s.url.ends_with("/init-00128000.mp4"))
+    );
+    assert_eq!(p.segments_count(), 3);
+    for (segment, time) in p.media_parts[0].media_segments.iter().zip([0, 2, 4]) {
+        assert!(
+            segment
+                .url
+                .ends_with(&format!("/a-{time:05}-00128000-{time:02X}.m4s"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn compatible_periods_allow_sparse_labels_role_order_and_changed_bitrates() -> Result<()> {
+    let role = |r: &str| format!(r#"<Role schemeIdUri="urn:mpeg:dash:role:2011" value="{r}"/>"#);
+    let period = |i: u32, metadata: String| {
+        format!(
+            r#"<Period duration="PT4S"><AdaptationSet mimeType="audio/mp4" lang="en">{metadata}<Representation id="a{i}" codecs="mp4a.40.2" bandwidth="{}"><SegmentTemplate duration="2" media="a{i}-$Number$.m4s"/></Representation></AdaptationSet></Period>"#,
+            128000 + i * 1000
+        )
+    };
+    for (left, right, expected) in [
+        (role("main"), String::new(), 1),
+        ("<Label>English</Label>".into(), String::new(), 1),
+        (
+            role("alternate") + &role("commentary"),
+            role("commentary") + &role("alternate"),
+            1,
+        ),
+        (role("main"), role("commentary"), 2),
+        (
+            "<Label>English</Label>".into(),
+            "<Label>Director</Label>".into(),
+            2,
+        ),
+    ] {
+        let xml = format!(
+            r#"<MPD type="static" mediaPresentationDuration="PT8S">{}{}</MPD>"#,
+            period(0, left),
+            period(1, right)
+        );
+        let tracks = DashParser::new()
+            .parse(&xml, "https://example.test/a.mpd", &ParserConfig::default())?
+            .streams;
+        assert_eq!(tracks.len(), expected, "{xml}");
+        assert_eq!(tracks.iter().map(Stream::segments_count).sum::<usize>(), 4);
+    }
+    Ok(())
+}

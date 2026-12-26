@@ -22,13 +22,63 @@ struct Window {
     wait: f64,
     length: f64,
 }
+#[derive(Clone, Debug)]
+struct Lanes {
+    fresh: Arc<tokio::sync::Semaphore>,
+    retry: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Debug, Hash, Eq, PartialEq)]
+struct InitKey {
+    id: usize,
+    url: String,
+    start: Option<i64>,
+    length: Option<i64>,
+    kid: Option<Vec<u8>>,
+    // In-place processing needs an independent file for each batch.
+    processed_at: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InitSlot {
+    pub name: String,
+    pub lock: Arc<tokio::sync::Mutex<()>>,
+}
+
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Recovery {
     windows: Arc<Mutex<Vec<Window>>>,
+    inits: Arc<Mutex<HashMap<InitKey, InitSlot>>>,
+    lanes: Arc<Mutex<HashMap<usize, Lanes>>>,
     missing: Arc<Mutex<HashMap<usize, HashSet<i64>>>>,
 }
 
 impl Recovery {
+    pub(crate) fn init(&self, id: usize, init: &MediaSegment, first: i64) -> InitSlot {
+        let key = InitKey {
+            id,
+            url: init.url.clone(),
+            start: init.start_range,
+            length: init.expected_length,
+            kid: init.encryption.kid.clone(),
+            processed_at: init.is_encrypted().then_some(first),
+        };
+        let mut inits = self.inits.lock().unwrap_or_else(|e| e.into_inner());
+        let index = inits.len();
+        let initial = !inits.keys().any(|k| k.id == id);
+        inits
+            .entry(key)
+            .or_insert_with(|| InitSlot {
+                name: if initial {
+                    "_init.mp4.tmp".into()
+                } else {
+                    format!("_init_{index}.mp4.tmp")
+                },
+                lock: Arc::default(),
+            })
+            .clone()
+    }
+
     pub(crate) fn update(&self, streams: &[Stream], wait: u32) {
         if let Ok(mut windows) = self.windows.lock() {
             windows.resize_with(streams.len(), Window::default);
@@ -48,15 +98,20 @@ impl Recovery {
     }
 
     pub(crate) fn for_task(&self, id: usize, count: i32) -> RetryPolicy {
-        RetryPolicy {
-            recovery: self.clone(),
-            id,
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        let lanes = lanes.entry(id).or_insert_with(|| Lanes {
             fresh: Arc::new(tokio::sync::Semaphore::new(if count < 0 {
                 32
             } else {
                 count.clamp(1, 128) as usize
             })),
             retry: Arc::new(tokio::sync::Semaphore::new(1)),
+        });
+        RetryPolicy {
+            recovery: self.clone(),
+            id,
+            fresh: lanes.fresh.clone(),
+            retry: lanes.retry.clone(),
         }
     }
 

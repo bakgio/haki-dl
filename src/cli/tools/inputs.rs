@@ -226,12 +226,14 @@ impl Recording {
 #[derive(Default)]
 pub(super) struct Plan {
     pub(super) groups: Vec<Vec<PathBuf>>,
+    pub(super) owners: Vec<usize>,
     pub(super) sources: Vec<PathBuf>,
     pub(super) demux: bool,
 }
 
 impl Plan {
-    fn push(&mut self, group: Vec<PathBuf>) {
+    fn push(&mut self, group: Vec<PathBuf>, owner: usize) {
+        self.owners.push(owner);
         if !group.first().is_some_and(|p| name(p).starts_with("_init")) {
             self.demux |= group.iter().any(|p| {
                 matches!(
@@ -257,6 +259,7 @@ impl Plan {
         listing: Listing,
         explicit: bool,
         rules: &Recording,
+        owner: usize,
         op: &str,
     ) -> Result<bool> {
         let part = listing.parts.is_some();
@@ -267,7 +270,7 @@ impl Plan {
         };
         if let Some(paths) = rules.track(&files, explicit || part, op == "concat")? {
             self.sources.extend(files);
-            self.push(paths);
+            self.push(paths, owner);
             return Ok(true);
         }
         if part {
@@ -296,10 +299,10 @@ impl Plan {
         let rules = Recording::new()?;
         let mut plan = Self::default();
         let mut directory = false;
-        for path in files {
+        for (owner, path) in files.into_iter().enumerate() {
             if !tokio::fs::metadata(&path).await?.is_dir() {
                 plan.sources.push(path.clone());
-                plan.push(vec![path]);
+                plan.push(vec![path], owner);
                 continue;
             }
             directory = true;
@@ -307,7 +310,8 @@ impl Plan {
             let start = plan.groups.len();
             if pattern.is_none() {
                 for track in &listing.tracks {
-                    plan.recording(list(track).await?, true, &rules, op).await?;
+                    plan.recording(list(track).await?, true, &rules, owner, op)
+                        .await?;
                 }
                 if plan.groups.len() > start {
                     if op != "mux" && plan.groups.len() > start + 1 {
@@ -323,7 +327,7 @@ impl Plan {
                     ..Default::default()
                 };
                 if plan
-                    .recording(candidate, track_name(&path), &rules, op)
+                    .recording(candidate, track_name(&path), &rules, owner, op)
                     .await?
                 {
                     continue;
@@ -336,7 +340,7 @@ impl Plan {
                     |p| p.is_match(&base),
                 ) {
                     plan.sources.push(file.clone());
-                    plan.push(vec![file])
+                    plan.push(vec![file], owner)
                 }
             }
             if plan.groups.len() == start {
@@ -349,17 +353,23 @@ impl Plan {
         Ok(plan)
     }
 
-    pub(super) async fn materialize(self, dir: &Path, mux: bool) -> Result<Vec<PathBuf>> {
+    pub(super) async fn materialize(
+        &self,
+        dir: &Path,
+        mux: bool,
+        demux: bool,
+    ) -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
-        for (i, group) in self.groups.into_iter().enumerate() {
-            if mux && group.len() > 1 {
+        for (i, group) in self.groups.iter().enumerate() {
+            let initialized = group.first().is_some_and(|p| name(p).starts_with("_init"));
+            if (mux || (demux && initialized)) && group.len() > 1 {
                 let tracks = dir.join("tracks");
                 tokio::fs::create_dir_all(&tracks).await?;
                 let path = tracks.join(format!("{i}.{}", extension(&group[0])));
-                crate::combine_files(&group, &path).await?;
+                crate::combine_files(group, &path).await?;
                 paths.push(path)
             } else {
-                paths.extend(group)
+                paths.extend(group.iter().cloned())
             }
         }
         Ok(paths)

@@ -1,5 +1,6 @@
 //! Session state models.
 
+mod cleanup;
 mod direct;
 mod key_resolution;
 mod output;
@@ -65,8 +66,8 @@ use crate::mss::MssParser;
 use crate::mux::{
     FfmpegMergeMetadata, FfmpegMergeRequest, MediaInfo, MergeOutputFormat, Mp4forgeSupportMatrix,
     MuxCommandPlan, MuxFormat, OutputArtifact, OutputFile, combine_files,
-    mp4forge_support_for_stream, mux_extension, output_files_with_imports, partial_combine_files,
-    plan_ffmpeg_mux, plan_mkvmerge_mux, validate_mp4forge_mux_after_done,
+    mp4forge_support_for_stream, mux_extension, output_files_with_imports, plan_ffmpeg_mux,
+    plan_mkvmerge_mux, validate_mp4forge_mux_after_done,
 };
 use crate::observability::{
     DEFAULT_UPDATE_CHECK_URL, LogFilePlan, LogPlanConfig, UpdateCheckHttpClient, append_log_file,
@@ -340,7 +341,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             "VOD options do not apply to a direct live stream",
         ));
     }
-    let dirs = prepare_work_directories(&request.options)?;
+    let mut dirs = prepare_work_directories(&request.options)?;
     if matches!(
         loaded.kind,
         LoadedSourceKind::Iptv | LoadedSourceKind::HttpLiveTs | LoadedSourceKind::BinaryData
@@ -425,8 +426,9 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     events.push(ProgressEvent::ManifestParsed {
         stream_count: manifest.streams.len(),
     });
-    let raw_streams = manifest.streams.clone();
+    let mut cleanup = cleanup::OwnedFiles::default();
     if request.options.write_meta_json && !request.options.vod_list_parts {
+        dirs.temp_root = cleanup::reserve(&dirs.temp_root).await?;
         push_session_log(
             &mut events,
             &log_plan,
@@ -435,7 +437,8 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             "Writing meta json",
         )
         .await;
-        let _ = write_source_sidecars(&dirs.temp_root, &loaded.raw_files, &raw_streams).await?;
+        cleanup.sidecars =
+            write_source_sidecars(&dirs.temp_root, &loaded.raw_files, &manifest.streams).await?;
     }
     push_extracted_stream_logs(
         &mut events,
@@ -449,6 +452,52 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         progress_callback.as_ref(),
         &mut emitted_event_count,
     )?;
+    // Resolve exclusions against the whole presentation, including periods
+    // whose codecs prevent them from sharing a track with the main program.
+    let dash_vod = loaded.kind == LoadedSourceKind::Dash
+        && !manifest.streams.iter().any(stream_is_live)
+        && !request.options.vod_list_parts;
+    let prompt_parts = request.options.vod_select_parts.unwrap_or_else(|| {
+        request.stream_selector == StreamSelector::Interactive
+            && !request.options.auto_select
+            && !has_keep_filters(&request.options)
+            && request.options.vod_drop_parts.is_empty()
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+    });
+    if dash_vod && prompt_parts {
+        let parts = crate::vod::list_parts(&manifest.streams)?;
+        if parts.len() > 1 || request.options.vod_select_parts == Some(true) {
+            request.options.vod_drop_parts = crate::vod::prompt(parts).await?;
+        }
+    }
+    let dash_range = dash_vod
+        && request.options.custom_range.is_some()
+        && crate::vod::list_parts(&manifest.streams)?.len() > 1;
+    if dash_vod {
+        if dash_range {
+            crate::vod::index_dash_parts(&mut manifest.streams);
+            for p in manifest
+                .streams
+                .iter_mut()
+                .filter_map(|s| s.playlist.as_mut())
+            {
+                p.capture_vod_timeline();
+            }
+        }
+        crate::vod::drop_parts(&mut manifest.streams, &request.options.vod_drop_parts)?;
+        if dash_range {
+            apply_custom_range(&mut manifest.streams, request.options.custom_range.as_ref());
+            manifest.streams.retain(|s| s.segments_count() > 0);
+        }
+        if request.stream_selector == StreamSelector::Auto
+            || (request.stream_selector == StreamSelector::Interactive
+                && request.options.auto_select
+                && !has_keep_filters(&request.options))
+        {
+            crate::vod::prefer_complete_tracks(&mut manifest.streams);
+        }
+    }
     let mut selected = if request.options.vod_list_parts {
         manifest.streams.clone()
     } else {
@@ -484,7 +533,10 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         }
         push_parser_diagnostics(&mut events, &log_plan, request.options.log_level, &config).await;
     }
-    if loaded.kind == LoadedSourceKind::Dash && request.options.custom_range.is_some() {
+    if loaded.kind == LoadedSourceKind::Dash
+        && !dash_range
+        && request.options.custom_range.is_some()
+    {
         request
             .cancellation_token
             .until_cancelled(DashParser::new().resolve_segment_indexes(
@@ -506,18 +558,14 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             if loaded.kind == LoadedSourceKind::Dash && !p.is_live {
                 p.refresh_interval_ms = crate::Playlist::default().refresh_interval_ms;
             }
-            p.capture_vod_timeline();
+            if !dash_range {
+                p.capture_vod_timeline();
+            }
         }
     }
-    let interactive = request.options.vod_select_parts.unwrap_or_else(|| {
-        !selected_is_live
-            && request.stream_selector == StreamSelector::Interactive
-            && !request.options.auto_select
-            && !has_keep_filters(&request.options)
-            && request.options.vod_drop_parts.is_empty()
-            && std::io::stdin().is_terminal()
-            && std::io::stdout().is_terminal()
-    });
+    let interactive = !dash_vod
+        && prompt_parts
+        && (!selected_is_live || request.options.vod_select_parts == Some(true));
     if request.options.vod_list_parts || interactive {
         let parts = crate::vod::list_parts(&selected)?;
         if request.options.vod_list_parts {
@@ -539,7 +587,11 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             request.options.vod_drop_parts = crate::vod::prompt(parts).await?;
         }
     }
-    crate::vod::drop_parts(&mut selected, &request.options.vod_drop_parts)?;
+    if !dash_vod {
+        crate::vod::drop_parts(&mut selected, &request.options.vod_drop_parts)?;
+    } else {
+        crate::vod::check_dash_coverage(&manifest.streams, &selected, &request.options)?;
+    }
     let mut live_states = Vec::new();
     let mut live_record_limit_reached_logged = false;
     if selected_is_live && !request.options.live_perform_as_vod {
@@ -577,7 +629,9 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             )
             .await;
         }
-        apply_custom_range(&mut selected, request.options.custom_range.as_ref());
+        if !dash_range {
+            apply_custom_range(&mut selected, request.options.custom_range.as_ref());
+        }
     }
     clean_ad_segments_with_logs(
         &mut selected,
@@ -619,6 +673,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             streams_metadata_json(&selected),
         );
         for path in write_raw_files(&selected_file, &dirs.temp_root).await? {
+            cleanup.sidecars.push(path.clone());
             events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(path)));
         }
     }
@@ -652,7 +707,9 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         request.options.save_name.as_deref(),
     )
     .await;
-    tokio::fs::create_dir_all(&dirs.temp_root).await?;
+    if !request.options.write_meta_json {
+        dirs.temp_root = cleanup::reserve(&dirs.temp_root).await?;
+    }
     tokio::fs::create_dir_all(&dirs.save_dir).await?;
     if selected_is_live && !request.options.live_perform_as_vod {
         if request.options.live_catchup.is_none() {
@@ -737,6 +794,9 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
                 &config,
                 &transport,
                 catchup,
+                &live_states,
+                &dirs,
+                &session_http_client,
             )
         });
     if !live_states.is_empty() {
@@ -798,6 +858,15 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     } else {
         None
     };
+    let retire = request.options.del_after_done
+        && !request.options.skip_merge
+        && (!is_live_session
+            || (request.options.live_real_time_merge && !request.options.live_keep_segments));
+    if retire {
+        for result in &download_results {
+            cleanup.track(result);
+        }
+    }
     if is_live_session && request.options.live_pipe_mux {
         let mut live_pipe_session = LivePipeMuxSession::start(
             &selected,
@@ -841,11 +910,8 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
                 &selected,
                 &mut live_states,
                 &download_results,
+                retire.then_some(&mut cleanup),
                 &request,
-                loaded.kind,
-                &mut config,
-                &dirs,
-                &transport,
                 Some(&mut live_pipe_session),
                 live_audio_start_ms,
                 &mut events,
@@ -922,11 +988,8 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
                 &selected,
                 &mut live_states,
                 &download_results,
+                retire.then_some(&mut cleanup),
                 &request,
-                loaded.kind,
-                &mut config,
-                &dirs,
-                &transport,
                 None,
                 live_audio_start_ms,
                 &mut events,
@@ -947,6 +1010,14 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             )?;
         }
         if !merged_outputs.is_empty() {
+            for output in &merged_outputs {
+                if !tokio::fs::symlink_metadata(&output.file_path)
+                    .await
+                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+                {
+                    return Err(Error::mux("merge produced no media"));
+                }
+            }
             run_mux_after_done(
                 &merged_outputs,
                 &request.options,
@@ -970,8 +1041,8 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             "recording incomplete because media expired, available media retained",
         ));
     }
-    if should_cleanup_task_temp_root(&request.options, is_live_session) {
-        cleanup_task_temp_root(&dirs.temp_root, &mut events).await?;
+    if retire {
+        cleanup.finish(&dirs.temp_root, &mut events).await?;
         emit_new_progress_events(
             &events,
             progress_callback.as_ref(),
@@ -2487,11 +2558,8 @@ async fn download_live_refreshes(
     base_streams: &[Stream],
     states: &mut [LiveStreamState],
     initial_results: &[StreamDownloadResult],
+    mut cleanup: Option<&mut cleanup::OwnedFiles>,
     request: &DownloadRequest,
-    source_kind: LoadedSourceKind,
-    config: &mut ParserConfig,
-    dirs: &WorkDirectories,
-    transport: &DefaultHttpClient,
     live_pipe_session: Option<&mut LivePipeMuxSession>,
     live_audio_start_ms: Option<i64>,
     events: &mut Vec<ProgressEvent>,
@@ -2504,8 +2572,6 @@ async fn download_live_refreshes(
         .map(|result| result.output_path.clone())
         .collect::<Vec<_>>();
     let pipe_indexes = live_pipe_indexes(base_streams);
-    let http_client = transport.async_client().await?;
-    let extractor_is_hls = source_kind == LoadedSourceKind::Hls;
     let mut live_pipe_session = live_pipe_session;
     let Some(feed) = feed else { return Ok(()) };
     let mut last_new = Instant::now();
@@ -2528,95 +2594,52 @@ async fn download_live_refreshes(
         } else {
             refresh.await??
         };
-        let mut refreshed_streams = next.streams;
-        events.extend(next.events);
-        let mut batches = Vec::new();
-        for (stream_index, (stream, state)) in refreshed_streams
-            .iter_mut()
-            .zip(states.iter_mut())
-            .enumerate()
-        {
-            if state.record_limit_reached {
-                clear_stream_media_segments(stream);
-                continue;
-            }
-            let refresh = filter_new_live_segments(
-                stream,
-                state,
-                extractor_is_hls,
-                request
-                    .options
-                    .live_record_limit
-                    .filter(|_| request.options.live_catchup.is_none()),
-            )?;
-            if next.ended[stream_index] || !stream_is_live(stream) {
-                state.record_limit_reached = true;
-            }
-            if refresh.new_segments.is_empty() {
-                continue;
-            }
-            let mut queued_events = Vec::new();
-            let mut refresh_events = refresh.events;
-            annotate_live_refresh_events(&mut refresh_events, stream, stream_index, false, None);
-            queued_events.extend(refresh_events);
-            batches.push(LiveQueuedSegments {
-                stream_index,
-                stream: stream.clone(),
-                events: queued_events,
-            });
+        let mut next = next;
+        events.append(&mut next.events);
+        for (state, updated) in states.iter_mut().zip(next.states) {
+            state.advance_window(updated);
         }
-        if request.options.live_catchup.is_some()
-            && refreshed_streams
-                .iter()
-                .any(|s| s.media_type != Some(MediaType::Subtitles))
-            && refreshed_streams
-                .iter()
-                .zip(states.iter())
-                .all(|(s, state)| {
-                    s.media_type == Some(MediaType::Subtitles) || state.record_limit_reached
-                })
-        {
-            for state in states.iter_mut() {
-                state.record_limit_reached = true;
-            }
-        }
-        if batches.is_empty() {
-            if states.iter().all(|state| state.record_limit_reached) {
-                break;
-            }
+        if next.jobs.is_empty() {
             continue;
-        }
-        for batch in &batches {
-            events.extend(batch.events.clone());
         }
         let download = request
             .cancellation_token
-            .until_cancelled(download_live_batches(
-                &mut batches,
-                request,
-                source_kind,
-                dirs,
-                &config.headers,
-                &http_client,
-                &output_paths,
-                events,
-                next.timeouts,
-                &feed.recovery,
-            ));
-        let downloaded = if let Some(limit) = remaining() {
-            match tokio::time::timeout(limit, download).await {
-                Ok(result) => result??,
-                Err(_) => {
-                    events.push(ProgressEvent::Log {
-                        level: LogLevel::Info,
-                        message: "Live idle timeout reached".into(),
-                    });
-                    break;
-                }
-            }
+            .until_cancelled(next.jobs.join_next());
+        let job = if let Some(limit) = remaining() {
+            tokio::time::timeout(limit, download)
+                .await
+                .map_err(|_| Error::live("live idle timeout while downloading media"))??
         } else {
-            download.await??
+            download.await?
         };
+        let (mut downloaded, mut progress) = job
+            .ok_or_else(|| Error::live("missing live media batch"))?
+            .map_err(|_| Error::live("live media batch stopped"))??;
+        // Snapshots may have been queued before a previous batch was written.
+        for event in &mut progress {
+            if let ProgressEvent::LiveRefresh {
+                stream_id: Some(id),
+                recorded_duration,
+                recorded_segments,
+                total_segments,
+                ..
+            } = event
+                && let Some(item) = downloaded
+                    .iter()
+                    .find(|item| live_stream_task_id(&item.stream, item.stream_index) == *id)
+                && let Some(state) = states.get(item.stream_index)
+            {
+                *recorded_duration = state.recorded_duration();
+                (*recorded_segments, *total_segments) =
+                    live_display_segment_counts(&item.stream, state);
+            }
+        }
+        events.append(&mut progress);
+        for batch in &mut downloaded {
+            if let Some(path) = output_paths.get(batch.stream_index) {
+                batch.result.output_path = path.clone();
+            }
+        }
         if let Some(session) = live_pipe_session.as_deref_mut() {
             stream_indexed_downloads_to_live_pipe(
                 &downloaded,
@@ -2638,6 +2661,11 @@ async fn download_live_refreshes(
                 &request.cancellation_token,
             )
             .await?;
+        }
+        if let Some(files) = &mut cleanup {
+            for item in &downloaded {
+                files.track(&item.result);
+            }
         }
         record_live_downloaded_indexed(&downloaded, states, events);
         last_new = Instant::now();
@@ -2668,7 +2696,6 @@ async fn download_live_batches(
     dirs: &WorkDirectories,
     headers: &BTreeMap<String, String>,
     http_client: &reqwest::Client,
-    output_paths: &[PathBuf],
     events: &mut Vec<ProgressEvent>,
     timeouts: (Duration, Duration),
     recovery: &crate::live::recovery::Recovery,
@@ -2722,9 +2749,6 @@ async fn download_live_batches(
         match joined {
             Ok(Ok(mut batch)) => {
                 recovery.remove_missing(batch.stream_index, &mut batch.stream);
-                if let Some(output_path) = output_paths.get(batch.stream_index) {
-                    batch.result.output_path = output_path.clone();
-                }
                 downloaded.push(batch);
             }
             Ok(Err(error)) => return Err(error),
@@ -2886,16 +2910,10 @@ async fn append_live_refresh_downloads(
         let stream = &batch.stream;
         let result = &batch.result;
         if !options.live_real_time_merge {
-            if should_cleanup_stream_temp_dir(options, true) {
-                cleanup_stream_temp_dir(&result.temp_dir, events).await?;
-            }
             continue;
         }
         decrypt_stream_files(stream, result, options, events, cancellation_token).await?;
         if result.files.is_empty() {
-            if should_cleanup_stream_temp_dir(options, true) {
-                cleanup_stream_temp_dir(&result.temp_dir, events).await?;
-            }
             continue;
         }
         if options.skip_merge {
@@ -2926,9 +2944,6 @@ async fn append_live_refresh_downloads(
             events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(
                 result.output_path.clone(),
             )));
-            if should_cleanup_stream_temp_dir(options, true) {
-                cleanup_stream_temp_dir(&result.temp_dir, events).await?;
-            }
             continue;
         }
         events.push(ProgressEvent::MergeProgress {
@@ -2941,28 +2956,8 @@ async fn append_live_refresh_downloads(
         events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(
             result.output_path.clone(),
         )));
-        if should_cleanup_stream_temp_dir(options, true) {
-            cleanup_stream_temp_dir(&result.temp_dir, events).await?;
-        }
     }
     Ok(())
-}
-
-fn should_cleanup_stream_temp_dir(options: &DownloadOptions, is_live_session: bool) -> bool {
-    options.del_after_done && !(is_live_session && options.live_keep_segments)
-}
-
-fn should_cleanup_task_temp_root(options: &DownloadOptions, is_live_session: bool) -> bool {
-    if !options.del_after_done {
-        return false;
-    }
-    if options.skip_merge || options.skip_download {
-        return false;
-    }
-    if is_live_session && options.live_keep_segments {
-        return false;
-    }
-    true
 }
 
 async fn append_files(files: &[PathBuf], output_path: &Path) -> Result<()> {
@@ -3762,6 +3757,7 @@ fn prepare_work_directories(options: &DownloadOptions) -> Result<WorkDirectories
         .as_deref()
         .filter(|value| !value.is_empty())
         .map(|value| valid_file_name(value, "_", false))
+        .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "haki-dl".to_string());
     let temp_root = temp_base.join(temp_name);
     Ok(WorkDirectories {
@@ -4195,11 +4191,6 @@ async fn finalize_downloads(
         if let Some(stream) = streams.get(index) {
             merged_outputs.push(output_file_from_stream(index, stream, result, &output_path));
         }
-        if should_cleanup_stream_temp_dir(options, is_live_session)
-            && !subtitle_write.retain_temp_dir
-        {
-            cleanup_stream_temp_dir(&result.temp_dir, events).await?;
-        }
     }
     Ok(merged_outputs)
 }
@@ -4265,12 +4256,23 @@ async fn merge_stream_files(
     } else {
         options.ffmpeg_concat_mode
     };
+    let staging;
     let merge_files = if files.len() >= 1800 && mode == crate::FfmpegConcatMode::Protocol {
         events.push(ProgressEvent::MergeProgress {
             stream_id: Some(result.stream_id.clone()),
             message: "Segments more than 1800, start partial merge...".to_string(),
         });
-        partial_combine_files(&files).await?
+        staging = tempfile::tempdir_in(&result.temp_dir)?;
+        let mut combined = Vec::new();
+        for (i, chunk) in files
+            .chunks(if files.len() <= 90_000 { 100 } else { 200 })
+            .enumerate()
+        {
+            let path = staging.path().join(format!("T{i:04}.ts"));
+            crate::combine_files(chunk, &path).await?;
+            combined.push(path);
+        }
+        combined
     } else {
         files
     };
@@ -4316,6 +4318,11 @@ async fn merge_stream_files(
     )?;
     run_mux_command_plan(&plan, cancellation_token, events).await?;
     drop(local);
+    if let Some(list) = concat_list_path
+        && options.del_after_done
+    {
+        tokio::fs::remove_file(list).await?;
+    }
     external_decrypt_if_needed(
         stream,
         &plan.output_path,
@@ -4646,10 +4653,7 @@ async fn write_subtitle_output_if_needed(
         ),
     )
     .await?;
-    Ok(SubtitleWriteOutcome {
-        wrote: true,
-        retain_temp_dir: !images.is_empty(),
-    })
+    Ok(SubtitleWriteOutcome { wrote: true })
 }
 
 fn subtitle_output_bytes(text: &str, omit_bom: bool) -> Vec<u8> {
@@ -4672,7 +4676,6 @@ struct SubtitleTimingContext<'a> {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct SubtitleWriteOutcome {
     wrote: bool,
-    retain_temp_dir: bool,
 }
 
 #[derive(Debug, Default)]
@@ -5148,7 +5151,11 @@ impl LivePipeMuxSession {
             if !status.success() {
                 return Err(Error::mux("live pipe mux process failed"));
             }
-            if !session.output_path.exists() {
+            if !session
+                .output_path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
                 return Err(Error::mux("live pipe mux did not create the output file"));
             }
             Ok(session.output_path)
@@ -5175,7 +5182,6 @@ async fn stream_downloads_to_live_pipe(
 ) -> Result<()> {
     let mut pipe_index = 0_usize;
     let mut pipe_jobs = Vec::new();
-    let mut cleanup_dirs = Vec::new();
     for (index, result) in results.iter().enumerate() {
         let Some(stream) = streams.get(index) else {
             continue;
@@ -5205,30 +5211,16 @@ async fn stream_downloads_to_live_pipe(
                     result.output_path.clone(),
                 )));
             }
-            if should_cleanup_stream_temp_dir(options, is_live_session)
-                && !subtitle_write.retain_temp_dir
-            {
-                cleanup_stream_temp_dir(&result.temp_dir, events).await?;
-            }
             continue;
         }
         if result.files.is_empty() {
-            if should_cleanup_stream_temp_dir(options, is_live_session) {
-                cleanup_stream_temp_dir(&result.temp_dir, events).await?;
-            }
             pipe_index = pipe_index.saturating_add(1);
             continue;
         }
         pipe_jobs.push((pipe_index, result.files.clone()));
-        if should_cleanup_stream_temp_dir(options, is_live_session) {
-            cleanup_dirs.push(result.temp_dir.clone());
-        }
         pipe_index = pipe_index.saturating_add(1);
     }
     session.write_stream_files_parallel(pipe_jobs).await?;
-    for temp_dir in cleanup_dirs {
-        cleanup_stream_temp_dir(&temp_dir, events).await?;
-    }
     Ok(())
 }
 
@@ -5260,7 +5252,6 @@ async fn stream_indexed_downloads_to_live_pipe(
     cancellation_token: &CancellationToken,
 ) -> Result<()> {
     let mut pipe_jobs = Vec::new();
-    let mut cleanup_dirs = Vec::new();
     for item in downloaded {
         let stream = &item.stream;
         let result = &item.result;
@@ -5289,11 +5280,6 @@ async fn stream_indexed_downloads_to_live_pipe(
                     result.output_path.clone(),
                 )));
             }
-            if should_cleanup_stream_temp_dir(options, is_live_session)
-                && !subtitle_write.retain_temp_dir
-            {
-                cleanup_stream_temp_dir(&result.temp_dir, events).await?;
-            }
             continue;
         }
         let pipe_index = pipe_indexes
@@ -5301,20 +5287,11 @@ async fn stream_indexed_downloads_to_live_pipe(
             .and_then(|value| *value)
             .ok_or_else(|| Error::live("live pipe writer is missing"))?;
         if result.files.is_empty() {
-            if should_cleanup_stream_temp_dir(options, is_live_session) {
-                cleanup_stream_temp_dir(&result.temp_dir, events).await?;
-            }
             continue;
         }
         pipe_jobs.push((pipe_index, result.files.clone()));
-        if should_cleanup_stream_temp_dir(options, is_live_session) {
-            cleanup_dirs.push(result.temp_dir.clone());
-        }
     }
     session.write_stream_files_parallel(pipe_jobs).await?;
-    for temp_dir in cleanup_dirs {
-        cleanup_stream_temp_dir(&temp_dir, events).await?;
-    }
     Ok(())
 }
 
@@ -6085,8 +6062,13 @@ async fn decrypt_stream_files(
         .iter()
         .flat_map(|part| part.media_segments.iter())
         .collect::<Vec<_>>();
-    let offset = usize::from(playlist.media_init.is_some());
-    for (segment, path) in media_segments.iter().zip(result.files.iter().skip(offset)) {
+    let files = result.files.iter().filter(|path| {
+        !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("_init"))
+    });
+    for (segment, path) in media_segments.iter().zip(files) {
         if matches!(
             segment.encryption.method,
             EncryptionMethod::Cenc | EncryptionMethod::SampleAes | EncryptionMethod::Unknown
@@ -6559,26 +6541,6 @@ async fn decrypt_segment_file(segment: &MediaSegment, path: &Path) -> Result<()>
         )),
         EncryptionMethod::Unknown => Ok(()),
     }
-}
-
-async fn cleanup_stream_temp_dir(path: &Path, events: &mut Vec<ProgressEvent>) -> Result<()> {
-    if tokio::fs::try_exists(path).await? {
-        tokio::fs::remove_dir_all(path).await?;
-        events.push(ProgressEvent::Cleanup {
-            path: path.to_path_buf(),
-        });
-    }
-    Ok(())
-}
-
-async fn cleanup_task_temp_root(path: &Path, events: &mut Vec<ProgressEvent>) -> Result<()> {
-    if tokio::fs::try_exists(path).await? {
-        tokio::fs::remove_dir_all(path).await?;
-        events.push(ProgressEvent::Cleanup {
-            path: path.to_path_buf(),
-        });
-    }
-    Ok(())
 }
 
 fn stream_is_live(stream: &Stream) -> bool {

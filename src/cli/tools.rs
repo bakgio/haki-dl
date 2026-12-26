@@ -108,17 +108,13 @@ async fn map_tracks(
     cmd: &mut Command,
     program: &Path,
     paths: &[PathBuf],
-    imports: &[crate::mux::MuxImport],
+    imports: &[Option<&crate::mux::MuxImport>],
     audio_only: bool,
 ) -> Result<()> {
     let mut index = 0;
-    for (i, path) in paths
-        .iter()
-        .chain(imports.iter().map(|v| &v.path))
-        .enumerate()
-    {
-        let import = i.checked_sub(paths.len()).and_then(|n| imports.get(n));
-        if imports.is_empty() {
+    let metadata = imports.iter().any(Option::is_some);
+    for (i, (path, &import)) in paths.iter().zip(imports).enumerate() {
+        if !metadata {
             cmd.arg("-map").arg(if audio_only {
                 format!("{i}:a?")
             } else {
@@ -172,7 +168,8 @@ async fn map_tracks(
 async fn process(name: &str, args: &[String]) -> Result<()> {
     let mut args = args.iter();
     let mut files = Vec::new();
-    let mut imports = Vec::new();
+    let mut metadata = std::collections::BTreeMap::new();
+    let mut extra_imports = Vec::new();
     let mut output = None;
     let mut mode = None;
     let mut dry = false;
@@ -189,7 +186,9 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
             "-i" | "--input" => {
                 let input = next(&mut args)?;
                 if name == "mux" && input.starts_with("path=") {
-                    imports.push(super::parse_mux_import(&input).await?);
+                    let import = super::parse_mux_fields(&input)?;
+                    metadata.insert(files.len(), import.clone());
+                    files.push(import.path);
                 } else {
                     files.push(PathBuf::from(input));
                 }
@@ -219,7 +218,7 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
             "--muxer" if name == "mux" => muxer = next(&mut args)?.to_ascii_lowercase(),
             "--title" if name == "mux" => title = Some(next(&mut args)?),
             "--mux-import" if name == "mux" => {
-                imports.push(super::parse_mux_import(&next(&mut args)?).await?)
+                extra_imports.push(super::parse_mux_import(&next(&mut args)?).await?);
             }
             _ => return Err(Error::config("unexpected file tool option, see --help")),
         }
@@ -233,7 +232,12 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         }
         files.push(dir);
     }
-    if files.is_empty() && imports.is_empty() {
+    // Explicit imports follow all positional inputs, including --input-dir.
+    for import in extra_imports {
+        metadata.insert(files.len(), import.clone());
+        files.push(import.path);
+    }
+    if files.is_empty() {
         return Err(Error::config("at least one input is required"));
     }
     let out = output.ok_or_else(|| Error::config("missing -o output"))?;
@@ -260,7 +264,17 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         return Err(Error::config("expected MP4, M4A, MKV or TS output"));
     }
     let plan = inputs::Plan::resolve(files, name, pattern.as_deref()).await?;
-    for p in plan.sources.iter().chain(imports.iter().map(|i| &i.path)) {
+    let imports = plan
+        .owners
+        .iter()
+        .map(|i| metadata.get(i))
+        .collect::<Vec<_>>();
+    let strategy = mode.unwrap_or(if plan.demux {
+        FfmpegConcatMode::Demuxer
+    } else {
+        FfmpegConcatMode::LocalHttp
+    });
+    for p in &plan.sources {
         if !tokio::fs::metadata(p).await?.is_file() {
             return Err(Error::config("expected a regular file"));
         }
@@ -269,11 +283,22 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         }
     }
     if dry {
-        println!(
-            "{name} {} inputs -> {}",
-            plan.groups.len() + imports.len(),
-            out.display()
-        );
+        println!("{name} {} inputs -> {}", plan.groups.len(), out.display());
+        match name {
+            "merge" => println!("FFmpeg {strategy:?}"),
+            "mux" => println!("Muxer {muxer}"),
+            _ => {}
+        }
+        for (i, (group, import)) in plan.groups.iter().zip(&imports).enumerate() {
+            let language = import
+                .and_then(|m| m.language.as_deref())
+                .unwrap_or_default();
+            let title = import.and_then(|m| m.name.as_deref()).unwrap_or_default();
+            println!("[{i}] {} file(s) {language} {title}", group.len());
+            for path in group {
+                println!("  {}", path.display());
+            }
+        }
         return Ok(());
     }
     let parent = out
@@ -282,8 +307,13 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     tokio::fs::create_dir_all(parent).await?;
     let temp = tempfile::tempdir_in(parent)?;
-    let demux = plan.demux;
-    let paths = plan.materialize(temp.path(), name == "mux").await?;
+    let paths = plan
+        .materialize(
+            temp.path(),
+            name == "mux",
+            name == "merge" && strategy == FfmpegConcatMode::Demuxer,
+        )
+        .await?;
     let target = temp.path().join(
         out.file_name()
             .ok_or_else(|| Error::config("output file name required"))?,
@@ -302,11 +332,6 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
             cmd.args(["-nostdin", "-loglevel", "error"]);
         }
         if name == "merge" {
-            let strategy = mode.unwrap_or(if demux {
-                FfmpegConcatMode::Demuxer
-            } else {
-                FfmpegConcatMode::LocalHttp
-            });
             match strategy {
                 FfmpegConcatMode::LocalHttp => {
                     let input = crate::concat::Input::serve(&paths).await?;
@@ -331,24 +356,18 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
             }
             cmd.args(["-map", if ext == "m4a" { "0:a" } else { "0" }]);
         } else {
-            for path in &paths {
-                if !mkv {
-                    cmd.arg("-i");
-                }
-                cmd.arg(tokio::fs::canonicalize(path).await?);
-            }
-            for import in &imports {
+            for (path, &import) in paths.iter().zip(&imports) {
                 if mkv {
-                    if let Some(lang) = &import.language {
+                    if let Some(lang) = import.and_then(|i| i.language.as_ref()) {
                         cmd.arg("--language").arg(format!("0:{lang}"));
                     }
-                    if let Some(label) = &import.name {
+                    if let Some(label) = import.and_then(|i| i.name.as_ref()) {
                         cmd.arg("--track-name").arg(format!("0:{label}"));
                     }
                 } else {
                     cmd.arg("-i");
                 }
-                cmd.arg(tokio::fs::canonicalize(&import.path).await?);
+                cmd.arg(tokio::fs::canonicalize(path).await?);
             }
             if !mkv {
                 map_tracks(&mut cmd, &program, &paths, &imports, ext == "m4a").await?;

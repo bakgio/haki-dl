@@ -1196,22 +1196,30 @@ fn replace_template(
         .replace("$Bandwidth$", bandwidth);
     if let Some(number) = number {
         value = value.replace("$Number$", &number.to_string());
-        if value.contains("$Number%") {
-            value = format_numbers(&value, number);
-        }
+        value = format_variable(value, "$Number%", number);
     }
     if let Some(time) = time {
         value = value.replace("$Time$", &time.to_string());
+        value = format_variable(value, "$Time%", time);
+    }
+    if value.contains("$Bandwidth%")
+        && let Ok(rate) = bandwidth.parse()
+    {
+        value = format_variable(value, "$Bandwidth%", rate);
     }
     value
 }
 
-fn format_numbers(mut input: &str, number: i64) -> String {
+fn format_variable(value: String, prefix: &str, number: i64) -> String {
+    if !value.contains(prefix) {
+        return value;
+    }
+    let mut input = value.as_str();
     let mut out = String::with_capacity(input.len());
-    while let Some((before, rest)) = input.split_once("$Number%") {
+    while let Some((before, rest)) = input.split_once(prefix) {
         out.push_str(before);
         let Some((spec, after)) = rest.split_once('$') else {
-            out.push_str("$Number%");
+            out.push_str(prefix);
             out.push_str(rest);
             return out;
         };
@@ -1226,7 +1234,7 @@ fn format_numbers(mut input: &str, number: i64) -> String {
             })
             .filter(|(c, w)| *w <= 64 && matches!(c, b'd' | b'x' | b'X'))
         else {
-            out.push_str("$Number%");
+            out.push_str(prefix);
             out.push_str(spec);
             out.push('$');
             input = after;

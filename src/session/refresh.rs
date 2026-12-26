@@ -6,11 +6,71 @@ use crate::live::{
     recovery::Recovery,
 };
 
+type Batch = Result<(Vec<LiveDownloadedBatch>, Vec<ProgressEvent>)>;
+
 pub(super) struct Snapshot {
-    pub streams: Vec<Stream>,
+    pub states: Vec<LiveStreamState>,
     pub events: Vec<ProgressEvent>,
-    pub ended: Vec<bool>,
-    pub timeouts: (Duration, Duration),
+    // Dropping a queued snapshot aborts its workers, including nested downloads.
+    pub jobs: tokio::task::JoinSet<Batch>,
+}
+
+fn prepare(
+    mut refreshed_streams: Vec<Stream>,
+    states: &mut [LiveStreamState],
+    ended: &[bool],
+    request: &DownloadRequest,
+    extractor_is_hls: bool,
+) -> Result<Vec<LiveQueuedSegments>> {
+    let mut batches = Vec::new();
+    for (stream_index, (stream, state)) in refreshed_streams
+        .iter_mut()
+        .zip(states.iter_mut())
+        .enumerate()
+    {
+        if state.record_limit_reached {
+            clear_stream_media_segments(stream);
+            continue;
+        }
+        let refresh = filter_new_live_segments(
+            stream,
+            state,
+            extractor_is_hls,
+            request
+                .options
+                .live_record_limit
+                .filter(|_| request.options.live_catchup.is_none()),
+        )?;
+        if ended[stream_index] || !stream_is_live(stream) {
+            state.record_limit_reached = true;
+        }
+        if refresh.new_segments.is_empty() {
+            continue;
+        }
+        let mut refresh_events = refresh.events;
+        annotate_live_refresh_events(&mut refresh_events, stream, stream_index, false, None);
+        batches.push(LiveQueuedSegments {
+            stream_index,
+            stream: stream.clone(),
+            events: refresh_events,
+        });
+    }
+    if request.options.live_catchup.is_some()
+        && refreshed_streams
+            .iter()
+            .any(|s| s.media_type != Some(MediaType::Subtitles))
+        && refreshed_streams
+            .iter()
+            .zip(states.iter())
+            .all(|(s, state)| {
+                s.media_type == Some(MediaType::Subtitles) || state.record_limit_reached
+            })
+    {
+        for state in states.iter_mut() {
+            state.record_limit_reached = true;
+        }
+    }
+    Ok(batches)
 }
 
 pub(super) struct Feed {
@@ -25,6 +85,7 @@ impl Drop for Feed {
 }
 
 impl Feed {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         initial: &[Stream],
         request: &DownloadRequest,
@@ -32,9 +93,15 @@ impl Feed {
         config: &ParserConfig,
         transport: &DefaultHttpClient,
         catchup: Option<Catchup>,
+        states: &[LiveStreamState],
+        dirs: &WorkDirectories,
+        client: &reqwest::Client,
     ) -> Self {
         let (sender, queue) = tokio::sync::mpsc::channel(3);
         let mut streams = initial.to_vec();
+        let mut states = states.to_vec();
+        let dirs = dirs.clone();
+        let client = client.clone();
         let request = request.clone();
         let transport = transport.clone();
         let mut config = config.clone();
@@ -94,23 +161,51 @@ impl Feed {
                         Some(window) => window.trim(&mut next, now(), false)?,
                         None => vec![false; next.len()],
                     };
+                    let mut batches = prepare(
+                        next,
+                        &mut states,
+                        &ended,
+                        &request,
+                        source == LoadedSourceKind::Hls,
+                    )?;
+                    let mut jobs = tokio::task::JoinSet::new();
+                    if !batches.is_empty() {
+                        let request = request.clone();
+                        let windows = windows.clone();
+                        let headers = config.headers.clone();
+                        let client = client.clone();
+                        let dirs = dirs.clone();
+                        jobs.spawn(async move {
+                            let mut progress = Vec::new();
+                            for batch in &mut batches {
+                                progress.append(&mut batch.events);
+                            }
+                            let media = download_live_batches(
+                                &mut batches,
+                                &request,
+                                source,
+                                &dirs,
+                                &headers,
+                                &client,
+                                &mut progress,
+                                timeouts,
+                                &windows,
+                            )
+                            .await?;
+                            Ok((media, progress))
+                        });
+                    }
                     Ok(Snapshot {
-                        streams: next,
+                        states: states.clone(),
                         events,
-                        ended,
-                        timeouts,
+                        jobs,
                     })
                 };
                 let result = match request.cancellation_token.until_cancelled(work).await {
                     Ok(r) => r,
                     Err(_) => return,
                 };
-                let done = result.as_ref().map_or(true, |s| {
-                    s.streams
-                        .iter()
-                        .zip(&s.ended)
-                        .all(|(track, end)| *end || !stream_is_live(track))
-                });
+                let done = result.is_err() || states.iter().all(|s| s.record_limit_reached);
                 if sender.send(result).await.is_err() || done {
                     return;
                 }

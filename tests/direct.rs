@@ -180,12 +180,14 @@ async fn expired_live_segment_returns_incomplete_and_keeps_available_media() -> 
     options.live_real_time_merge = true;
     options.binary_merge = true;
     options.save_name = Some("part".into());
+    options.live_keep_segments = false;
     let result = complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await;
     assert!(matches!(result,Err(Error::Live{message}) if message.contains("incomplete")));
     server
         .await
         .map_err(|_| Error::http("expired segment server failed"))??;
     assert_eq!(std::fs::read(dir.path().join("out/part.ts"))?, b"good");
+    assert!(dir.path().join("tmp/part").is_dir());
     Ok(())
 }
 
@@ -648,5 +650,230 @@ async fn cancellation_interrupts_a_stalled_segment_request() -> Result<()> {
             .await
             .is_ok()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn newer_live_batch_downloads_while_the_first_retries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/list.m3u8", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let mut pending = None;
+        let mut failed = false;
+        let mut fresh = false;
+        let mut refreshed = false;
+        let mut headers = 0;
+        for _ in 0..6 {
+            let (mut socket, req) = accept(&listener).await?;
+            let body = if req.starts_with("get /list.m3u8 ") {
+                let mut text = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\na.m4s\n".to_owned();
+                if refreshed {
+                    text.push_str("#EXTINF:1,\nb.m4s\n#EXT-X-ENDLIST\n");
+                }
+                refreshed = true;
+                text
+            } else if req.starts_with("get /init.mp4 ") {
+                headers += 1;
+                "init".into()
+            } else if req.starts_with("get /a.m4s ") {
+                if !failed {
+                    failed = true;
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+                    continue;
+                }
+                if !fresh {
+                    pending = Some(socket);
+                    continue;
+                }
+                "aaaa".into()
+            } else {
+                assert!(req.starts_with("get /b.m4s "));
+                fresh = true;
+                "bbbb".into()
+            };
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            if fresh && let Some(mut old) = pending.take() {
+                old.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\naaaa",
+                )
+                .await?;
+            }
+        }
+        assert_eq!(headers, 1);
+        Ok::<_, std::io::Error>(())
+    });
+    let mut options = local_options(dir.path())?;
+    options.thread_count = 1;
+    options.live_real_time_merge = true;
+    options.live_keep_segments = false;
+    options.live_wait_time = Some(1);
+    options.binary_merge = true;
+    options.save_name = Some("record".into());
+    complete(DownloadRequest::new(url).with_options(options)).await?;
+    server
+        .await
+        .map_err(|_| Error::http("live server failed"))??;
+    let out = std::fs::read_dir(dir.path().join("out"))?
+        .next()
+        .ok_or_else(|| Error::http("missing media"))??;
+    assert_eq!(std::fs::read(out.path())?, b"initaaaainitbbbb");
+    assert!(!dir.path().join("tmp/record").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_initialization_switches_within_a_window_and_unmerged_media_survives() -> Result<()> {
+    for merge in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for (f, data) in [
+            ("i.mp4", "init"),
+            ("j.mp4", "next"),
+            ("a.m4s", "one"),
+            ("b.m4s", "two"),
+        ] {
+            std::fs::write(root.join(f), data)?;
+        }
+        let list = root.join("live.m3u8");
+        std::fs::write(
+            &list,
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF:1,\na.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"j.mp4\"\n#EXTINF:1,\nb.m4s\n",
+        )?;
+        let mut options = local_options(root)?;
+        options.live_record_limit = Some(Duration::from_secs(2));
+        options.allow_hls_multi_ext_map = true;
+        options.live_real_time_merge = merge;
+        options.live_keep_segments = false;
+        options.binary_merge = true;
+        options.save_name = Some("record".into());
+        complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await?;
+        if merge {
+            let out = std::fs::read_dir(root.join("out"))?
+                .next()
+                .ok_or_else(|| Error::http("missing output"))??;
+            assert_eq!(std::fs::read(out.path())?, b"initonenexttwo");
+        } else {
+            let track = std::fs::read_dir(root.join("tmp/record"))?
+                .next()
+                .ok_or_else(|| Error::http("missing track"))??;
+            let bytes = std::fs::read_dir(track.path())?
+                .map(|f| std::fs::read(f?.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            for expected in [b"init".as_slice(), b"next", b"one", b"two"] {
+                assert!(bytes.iter().any(|b| b == expected));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_preserves_preexisting_and_concurrently_created_files() -> Result<()> {
+    for existing in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let task = root.join("tmp/clip");
+        if existing {
+            std::fs::create_dir_all(&task)?;
+            std::fs::write(task.join("meta.json"), "user")?;
+        }
+        let list = root.join("vod.m3u8");
+        std::fs::write(&list, "#EXTM3U\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n")?;
+        std::fs::write(root.join("a.ts"), "data")?;
+        let mut options = local_options(root)?;
+        options.write_meta_json = true;
+        options.binary_merge = true;
+        options.save_name = Some("clip".into());
+        let target = task.clone();
+        let request = DownloadRequest::new(list.to_string_lossy())
+            .with_options(options)
+            .with_progress_callback(ProgressCallback::new(move |event| {
+                if matches!(event, ProgressEvent::SegmentFinished { .. }) {
+                    std::fs::write(target.join("notes.txt"), "unrelated")?;
+                    if !existing {
+                        for entry in std::fs::read_dir(&target)? {
+                            let path = entry?.path();
+                            if path.is_dir() {
+                                std::fs::write(path.join("other.txt"), "sibling")?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        complete(request).await?;
+        assert_eq!(std::fs::read(task.join("notes.txt"))?, b"unrelated");
+        assert_eq!(std::fs::read(root.join("out/clip.ts"))?, b"data");
+        if existing {
+            assert_eq!(std::fs::read(task.join("meta.json"))?, b"user");
+        } else {
+            assert!(!task.join("meta.json").exists());
+            assert!(
+                std::fs::read_dir(&task)?
+                    .flatten()
+                    .any(|f| f.path().join("other.txt").exists())
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_cuts_use_original_time_and_indexes_even_after_an_incompatible_ad() -> Result<()> {
+    use haki_dl::CustomRange;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("video.mpd");
+    let mut mpd = String::from(r#"<MPD type="static" mediaPresentationDuration="PT12S">"#);
+    for (i, codec) in ["hvc1", "avc1", "avc1"].into_iter().enumerate() {
+        mpd.push_str(&format!(r#"<Period id="p{i}" start="PT{}S" duration="PT4S"><AdaptationSet mimeType="video/mp4"><Representation id="v{i}" codecs="{codec}" bandwidth="1000"><SegmentTemplate duration="2" media="p{i}-$Number$.m4s"/></Representation></AdaptationSet></Period>"#,i*4));
+    }
+    std::fs::write(&list, mpd + "</MPD>")?;
+    let mut options = local_options(root)?;
+    options.skip_download = true;
+    let request = |o: DownloadOptions| DownloadRequest::new(list.to_string_lossy()).with_options(o);
+    let err = complete(request(options.clone())).await;
+    assert!(matches!(err, Err(Error::Compatibility { .. })), "{err:?}");
+    options.skip_download = false;
+    options.vod_drop_parts = vec![0, 2];
+    options.binary_merge = true;
+    std::fs::write(root.join("p1-1.m4s"), "one")?;
+    std::fs::write(root.join("p1-2.m4s"), "two")?;
+    for (name, range) in [
+        (
+            "time",
+            CustomRange::Time {
+                input: "00:00:04-00:00:07".into(),
+                start_seconds: 4.,
+                end_seconds: 7.,
+            },
+        ),
+        (
+            "index",
+            CustomRange::Segment {
+                input: "2-3".into(),
+                start_index: 2,
+                end_index: 3,
+            },
+        ),
+    ] {
+        options.custom_range = Some(range);
+        options.save_name = Some(name.into());
+        complete(request(options.clone())).await?;
+        let out = std::fs::read_dir(root.join("out"))?
+            .flatten()
+            .find(|f| f.path().file_stem().is_some_and(|s| s == name))
+            .ok_or_else(|| Error::http("missing cut"))?;
+        assert_eq!(std::fs::read(out.path())?, b"onetwo");
+    }
     Ok(())
 }

@@ -419,14 +419,8 @@ impl SegmentDownloader {
                     || (remaining_retries <= 0 && !extra)
                     || message.starts_with("HTTP status 410 ")
                 {
-                    if not_found
-                        || message.starts_with("HTTP status 410 ")
-                        || message == "live retry window elapsed"
-                    {
-                        p.missed(segment);
-                        return Err(Error::live(EXPIRED_MEDIA));
-                    }
-                    return result;
+                    p.missed(segment);
+                    return Err(Error::live(EXPIRED_MEDIA));
                 }
             }
             match result {
@@ -807,6 +801,66 @@ impl DownloadScheduler {
         emitter: &DownloadEventEmitter,
         hooks: &DownloadHooks,
     ) -> Result<StreamDownloadResult> {
+        let groups = if hooks.recovery.is_some() {
+            live_init_groups(stream)
+        } else {
+            Vec::new()
+        };
+        let mut groups = groups.iter();
+        let mut result = self
+            .download_group(
+                groups.next().unwrap_or(stream),
+                task_id,
+                dir_prefix,
+                save_dir,
+                options,
+                headers,
+                force_first_media_probe,
+                events,
+                http_client,
+                emitter,
+                hooks,
+            )
+            .await?;
+        for group in groups {
+            let next = self
+                .download_group(
+                    group,
+                    task_id,
+                    dir_prefix,
+                    save_dir,
+                    options,
+                    headers,
+                    force_first_media_probe,
+                    events,
+                    http_client,
+                    emitter,
+                    hooks,
+                )
+                .await?;
+            result.files.extend(next.files);
+            if result.media_infos.is_empty() {
+                result.media_infos = next.media_infos;
+            }
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_group(
+        &self,
+        stream: &Stream,
+        task_id: usize,
+        dir_prefix: &Path,
+        save_dir: &Path,
+        options: &DownloadOptions,
+        headers: &BTreeMap<String, String>,
+        force_first_media_probe: bool,
+        events: &mut Vec<ProgressEvent>,
+        http_client: &ReqwestClient,
+        emitter: &DownloadEventEmitter,
+        hooks: &DownloadHooks,
+    ) -> Result<StreamDownloadResult> {
         let stream_id = stream_identifier(stream, task_id);
         let speed = Arc::new(Mutex::new(SpeedState::new(options.max_speed)));
         let mut files = Vec::new();
@@ -935,7 +989,15 @@ impl DownloadScheduler {
                     segment_index: 0,
                 },
             )?;
-            let path = temp_dir.join("_init.mp4.tmp");
+            let slot = hooks
+                .recovery
+                .as_ref()
+                .map(|r| r.init(task_id, init, segments.first().map_or(0, |s| s.index)));
+            let _guard = match &slot {
+                Some(slot) => Some(slot.lock.lock().await),
+                None => None,
+            };
+            let path = temp_dir.join(slot.as_ref().map_or("_init.mp4.tmp", |slot| &slot.name));
             let result = self
                 .downloader
                 .download_segment_with_http_client(
@@ -1642,7 +1704,7 @@ pub fn stream_temp_dir(dir_prefix: &Path, task_id: usize, stream: &Stream) -> Pa
             .unwrap_or_default(),
         stream.language.as_deref().unwrap_or_default()
     );
-    dir_prefix.join(dir_name)
+    dir_prefix.join(valid_file_name(&dir_name, "-", false))
 }
 
 /// Returns the planned output extension for a stream.
@@ -2577,6 +2639,56 @@ fn emit_stream_tasks(
         )?;
     }
     Ok(())
+}
+
+// Live filtering renumbers media for output but retains section keys.
+// Run each contiguous initialization group through the same scheduler so
+// the initialization path supplied to every media hook stays correct.
+fn live_init_groups(stream: &Stream) -> Vec<Stream> {
+    let Some(p) = stream.playlist.as_ref().filter(|p| p.sections.len() > 1) else {
+        return Vec::new();
+    };
+    let mut groups = Vec::new();
+    let mut current = p.media_init.as_ref();
+    let mut start = 0;
+    let segments = p
+        .media_parts
+        .iter()
+        .flat_map(|part| &part.media_segments)
+        .collect::<Vec<_>>();
+    let mut template = stream.clone();
+    if let Some(list) = &mut template.playlist {
+        list.sections.clear();
+        list.media_parts.clear();
+    }
+    let build = |init: Option<&MediaSegment>, media: &[&MediaSegment]| {
+        let mut group = template.clone();
+        if let Some(list) = &mut group.playlist {
+            list.media_init = init.cloned();
+            list.media_parts = vec![crate::MediaPart {
+                media_segments: media.iter().copied().cloned().collect(),
+            }];
+        }
+        group
+    };
+    for (i, segment) in segments.iter().enumerate() {
+        let Some(section) = p.section(segment.index) else {
+            continue;
+        };
+        let init = section.init.as_ref();
+        if current == init && current.map(|m| &m.encryption) == init.map(|m| &m.encryption) {
+            continue;
+        }
+        if i > start {
+            groups.push(build(current, &segments[start..i]));
+        }
+        current = init;
+        start = i;
+    }
+    if !groups.is_empty() {
+        groups.push(build(current, &segments[start..]));
+    }
+    groups
 }
 
 fn media_segments(stream: &Stream) -> Vec<MediaSegment> {
