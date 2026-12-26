@@ -696,7 +696,7 @@ fn mux_language_and_description(file: &OutputFile) -> (String, Option<String>) {
     (language, description)
 }
 
-fn convert_language_code(value: &str) -> String {
+pub(crate) fn convert_language_code(value: &str) -> String {
     let normalized = value.trim();
     let lower = normalized.to_ascii_lowercase();
     if let Some(language) = language_code_map(lower.as_str()) {

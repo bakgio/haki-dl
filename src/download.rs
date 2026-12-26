@@ -28,6 +28,7 @@ use crate::progress::{AggregateProgress, SegmentProgress, StreamProgress};
 use crate::selection::{format_save_pattern, handle_file_collision, valid_file_name};
 use crate::stream_label::{stream_download_label, stream_short_label};
 
+const EXPIRED_MEDIA: &str = "expired live segment, continuing with available media";
 const BUFFER_SIZE: usize = 16 * 1024;
 const LARGE_SPLIT_SIZE: i64 = 10 * 1024 * 1024;
 const SEGMENT_READ_TIMEOUT: Duration = Duration::from_secs(1);
@@ -35,6 +36,7 @@ const SEGMENT_READ_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DownloadEventEmitter {
     live_timeouts: Option<(Duration, Duration)>,
+    recovery: Option<crate::live::recovery::RetryPolicy>,
     callback: Option<ProgressCallback>,
     shared_events: Option<Arc<Mutex<Vec<ProgressEvent>>>>,
 }
@@ -44,6 +46,7 @@ impl DownloadEventEmitter {
         Self {
             callback: callback.cloned(),
             live_timeouts: None,
+            recovery: None,
             shared_events: None,
         }
     }
@@ -57,6 +60,7 @@ impl DownloadEventEmitter {
         Self {
             callback: self.callback.clone(),
             live_timeouts: self.live_timeouts,
+            recovery: self.recovery.clone(),
             shared_events: Some(shared_events),
         }
     }
@@ -100,6 +104,7 @@ pub(crate) type StreamCompletedHook = Arc<dyn Fn(String) -> StreamCompletedFutur
 
 #[derive(Clone, Default)]
 pub(crate) struct DownloadHooks {
+    pub(crate) recovery: Option<crate::live::recovery::Recovery>,
     pub(crate) segment_completed: Option<SegmentCompletedHook>,
     pub(crate) stream_completed: Option<StreamCompletedHook>,
 }
@@ -371,9 +376,17 @@ impl SegmentDownloader {
 
         let mut retry_attempt = 0_u32;
         let mut remaining_retries = options.download_retry_count;
+        let policy = emitter.recovery.as_ref().filter(|_| segment.index >= 0);
+        let mut failure = None;
+        let mut deadline = None;
         loop {
-            match self
-                .download_once(
+            let mut delayed_404 = false;
+            let attempt = async {
+                let _permit = match policy {
+                    Some(p) => Some(p.slot(retry_attempt > 0).await?),
+                    None => None,
+                };
+                self.download_once(
                     segment,
                     save_path,
                     speed,
@@ -384,7 +397,39 @@ impl SegmentDownloader {
                     emitter,
                 )
                 .await
-            {
+            };
+            let result = if let Some(end) = deadline {
+                tokio::time::timeout_at(end, attempt)
+                    .await
+                    .unwrap_or_else(|_| Err(Error::http("live retry window elapsed")))
+            } else {
+                attempt.await
+            };
+            if let (Err(Error::Http { message }), Some(p)) = (&result, policy) {
+                let not_found = message.starts_with("HTTP status 404 ");
+                let (start, (publication, budget)) = *failure
+                    .get_or_insert_with(|| (tokio::time::Instant::now(), p.budgets(segment)));
+                let extra = not_found
+                    && remaining_retries <= 0
+                    && start.elapsed() < publication
+                    && p.present(segment);
+                delayed_404 = extra;
+                deadline = Some(start + if extra { publication } else { budget });
+                if start.elapsed() >= budget
+                    || (remaining_retries <= 0 && !extra)
+                    || message.starts_with("HTTP status 410 ")
+                {
+                    if not_found
+                        || message.starts_with("HTTP status 410 ")
+                        || message == "live retry window elapsed"
+                    {
+                        p.missed(segment);
+                        return Err(Error::live(EXPIRED_MEDIA));
+                    }
+                    return result;
+                }
+            }
+            match result {
                 Ok(mut result) => {
                     if result.actual_file_path != final_path {
                         finalize_segment_file(&mut result, &final_path).await?;
@@ -398,7 +443,8 @@ impl SegmentDownloader {
                     )?;
                     return Ok(result);
                 }
-                Err(error) if remaining_retries > 0 => {
+                Err(Error::UserCancelled) => return Err(Error::UserCancelled),
+                Err(error) if remaining_retries > 0 || delayed_404 => {
                     push_retry_extra_logs(
                         emitter,
                         events,
@@ -413,7 +459,7 @@ impl SegmentDownloader {
                             level: LogLevel::Debug,
                             message: format!(
                                 "{} retryCount: {remaining_retries}",
-                                download_error_message(&error)
+                                redact_secrets(&download_error_message(&error))
                             ),
                         },
                     )?;
@@ -421,10 +467,10 @@ impl SegmentDownloader {
                         events,
                         ProgressEvent::Log {
                             level: LogLevel::Debug,
-                            message: format!("{} {}", segment.url, error),
+                            message: redact_secrets(&format!("{} {}", segment.url, error)),
                         },
                     )?;
-                    remaining_retries -= 1;
+                    remaining_retries = remaining_retries.saturating_sub(1).max(0);
                     retry_attempt = retry_attempt.saturating_add(1);
                     emitter.push(
                         events,
@@ -434,9 +480,14 @@ impl SegmentDownloader {
                             retry_attempt,
                         },
                     )?;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if matches!(error, Error::UserCancelled) {
-                        return Err(error);
+                    tokio::time::sleep(Duration::from_millis(if delayed_404 { 300 } else { 1000 }))
+                        .await;
+                    if delayed_404
+                        && let Some(p) = policy
+                        && !p.present(segment)
+                    {
+                        p.missed(segment);
+                        return Err(Error::live(EXPIRED_MEDIA));
                     }
                 }
                 Err(error) => {
@@ -766,6 +817,7 @@ impl DownloadScheduler {
         let mut segments = media_segments(stream);
         let mut large_single_file_split = false;
         if segments.len() == 1
+            && hooks.recovery.is_none()
             && !stream
                 .playlist
                 .as_ref()
@@ -838,7 +890,10 @@ impl DownloadScheduler {
         };
         let policy = merge_policy_for_stream(stream, large_single_file_split, false);
         let hooks = if policy.disable_real_time_decryption {
-            DownloadHooks::default()
+            DownloadHooks {
+                recovery: hooks.recovery.clone(),
+                ..DownloadHooks::default()
+            }
         } else {
             hooks.clone()
         };
@@ -945,7 +1000,15 @@ impl DownloadScheduler {
             .and_then(|playlist| playlist.media_init.as_ref())
             .is_some();
         let init_file_path = files.first().cloned().filter(|_| has_init);
-        let probe_first_media = !segments.is_empty() && (!has_init || force_first_media_probe);
+        let mut media_emitter = emitter.clone();
+        media_emitter.recovery = hooks
+            .recovery
+            .as_ref()
+            .map(|r| r.for_task(task_id, options.thread_count));
+        let emitter = &media_emitter;
+        let live_queue = emitter.recovery.is_some() && !force_first_media_probe;
+        let probe_first_media =
+            !live_queue && !segments.is_empty() && (!has_init || force_first_media_probe);
         if probe_first_media {
             let first = segments.remove(0);
             let result = self
@@ -1007,7 +1070,15 @@ impl DownloadScheduler {
                 emitter,
             )?;
         }
-        match thread_mode(options.thread_count, segments.len())? {
+        let mode = if live_queue {
+            // Reserve room for fresh media while a failed segment sleeps.
+            ThreadMode::Concurrent(
+                thread_chunk_size(options.thread_count, segments.len())?.clamp(1, 128) + 8,
+            )
+        } else {
+            thread_mode(options.thread_count, segments.len())?
+        };
+        match mode {
             ThreadMode::Sequential => {
                 for segment in &segments {
                     let result = match self
@@ -1107,6 +1178,22 @@ impl DownloadScheduler {
                 )?;
             }
         }
+        if live_queue
+            && !has_init
+            && let Some(path) = files.first()
+        {
+            push_download_protection_logs(events, &stream_id, path, emitter).await?;
+            probe_and_log_media_info_once(
+                &mut media_infos,
+                &mut media_info_read,
+                &stream_id,
+                options,
+                path,
+                events,
+                emitter,
+            )
+            .await?;
+        }
         if options.check_segments_count && missing_later_segments > 0 {
             return Err(segment_count_mismatch_error(
                 total_segments,
@@ -1201,78 +1288,98 @@ impl DownloadScheduler {
             .unwrap_or_else(|| emitter.clone());
         let mut downloaded = Vec::new();
         let mut missing = 0_usize;
-        for (chunk_index, chunk) in segments.chunks(chunk_size).enumerate() {
+        // Keep the VOD batches intact. A live worker that finishes frees its
+        // slot immediately, even when an older segment is waiting to retry.
+        let batch_size = if emitter.recovery.is_some() {
+            segments.len().max(1)
+        } else {
+            chunk_size
+        };
+        let stream = Arc::new(stream.clone());
+        for chunk in segments.chunks(batch_size) {
             let mut handles = tokio::task::JoinSet::new();
-            for (offset, segment) in chunk.iter().enumerate() {
-                let order = chunk_index
-                    .saturating_mul(chunk_size)
-                    .saturating_add(offset);
-                let downloader = self.downloader.clone();
-                let segment = segment.clone();
-                let temp_dir = temp_dir.to_path_buf();
-                let stream = stream.clone();
-                let speed = Arc::clone(speed);
-                let headers = headers.clone();
-                let options = options.clone();
-                let http_client = http_client.clone();
-                let emitter = concurrent_emitter.clone();
-                let hooks = hooks.clone();
-                let init_file_path = init_file_path.map(Path::to_path_buf);
-                let stream_id = stream_id.to_string();
-                handles.spawn(async move {
-                    let mut local_events = Vec::new();
-                    let extension = stream.extension.as_deref().unwrap_or("clip");
-                    emitter.push(
-                        &mut local_events,
-                        ProgressEvent::SegmentQueued {
-                            stream_id: stream_id.clone(),
-                            segment_index: u64_from_i64(segment.index),
-                        },
-                    )?;
-                    let path = temp_dir.join(format!(
-                        "{:0width$}.{extension}.tmp",
-                        segment.index,
-                        width = pad_width
-                    ));
-                    let result = downloader
-                        .download_segment_with_http_client(
-                            &segment,
-                            &path,
-                            &speed,
-                            &headers,
-                            &options,
-                            &mut local_events,
-                            &stream_id,
-                            &http_client,
-                            &emitter,
-                        )
-                        .await?;
-                    if result.success() {
-                        emit_hook_events(
-                            &mut local_events,
-                            handle_segment_completed(
-                                &hooks,
-                                SegmentCompletedContext {
-                                    stream,
-                                    segment,
-                                    actual_file_path: result.actual_file_path.clone(),
-                                    init_file_path,
-                                    stream_id,
-                                    is_init: false,
-                                },
-                            )
-                            .await?,
-                            &emitter,
-                        )?;
-                    }
-                    Ok::<_, Error>((order, result))
-                });
-            }
             let mut chunk_results = Vec::new();
-            while let Some(joined) = handles.join_next().await {
+            let mut queue = chunk.iter().enumerate();
+            loop {
+                while handles.len() < chunk_size {
+                    let Some((order, segment)) = queue.next() else {
+                        break;
+                    };
+                    let downloader = self.downloader.clone();
+                    let segment = segment.clone();
+                    let temp_dir = temp_dir.to_path_buf();
+                    let stream = stream.clone();
+                    let speed = Arc::clone(speed);
+                    let headers = headers.clone();
+                    let options = options.clone();
+                    let http_client = http_client.clone();
+                    let emitter = concurrent_emitter.clone();
+                    let hooks = hooks.clone();
+                    let init_file_path = init_file_path.map(Path::to_path_buf);
+                    let stream_id = stream_id.to_string();
+                    handles.spawn(async move {
+                        let mut local_events = Vec::new();
+                        let extension = stream.extension.as_deref().unwrap_or("clip");
+                        emitter.push(
+                            &mut local_events,
+                            ProgressEvent::SegmentQueued {
+                                stream_id: stream_id.clone(),
+                                segment_index: u64_from_i64(segment.index),
+                            },
+                        )?;
+                        let path = temp_dir.join(format!(
+                            "{:0width$}.{extension}.tmp",
+                            segment.index,
+                            width = pad_width
+                        ));
+                        let result = downloader
+                            .download_segment_with_http_client(
+                                &segment,
+                                &path,
+                                &speed,
+                                &headers,
+                                &options,
+                                &mut local_events,
+                                &stream_id,
+                                &http_client,
+                                &emitter,
+                            )
+                            .await?;
+                        if result.success() && hooks.segment_completed.is_some() {
+                            emit_hook_events(
+                                &mut local_events,
+                                handle_segment_completed(
+                                    &hooks,
+                                    SegmentCompletedContext {
+                                        stream: (*stream).clone(),
+                                        segment,
+                                        actual_file_path: result.actual_file_path.clone(),
+                                        init_file_path,
+                                        stream_id,
+                                        is_init: false,
+                                    },
+                                )
+                                .await?,
+                                &emitter,
+                            )?;
+                        }
+                        Ok::<_, Error>((order, result))
+                    });
+                }
+                let Some(joined) = handles.join_next().await else {
+                    break;
+                };
                 match joined {
                     Ok(Ok(result)) => chunk_results.push(result),
-                    Ok(Err(error)) if should_collect_later_segment_error(&error) => {
+                    Ok(Err(Error::Live { message }))
+                        if emitter.recovery.is_some() && message == EXPIRED_MEDIA =>
+                    {
+                        concurrent_emitter.push(events, ProgressEvent::Warning { message })?;
+                    }
+                    Ok(Err(error))
+                        if emitter.recovery.is_none()
+                            && should_collect_later_segment_error(&error) =>
+                    {
                         missing = missing.saturating_add(1);
                         concurrent_emitter.push(
                             events,
@@ -1987,14 +2094,13 @@ async fn download_http(
                         )?,
                     },
                 )?;
-                let _ = response.bytes().await;
                 continue;
             }
         }
         if !(200..=299).contains(&status) {
-            let _ = response.bytes().await;
             return Err(Error::http(format!(
-                "HTTP status {status} for {current_url}"
+                "HTTP status {status} for {}",
+                redact_fetch_value(&current_url)
             )));
         }
         crate::transfer::check_response(&response, segment.start_range, segment.stop_range())?;

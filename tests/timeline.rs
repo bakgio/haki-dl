@@ -36,6 +36,109 @@ async fn scoped_overrides_apply_only_to_the_chosen_rendition() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn period_continuity_preserves_ranges_and_uses_the_current_live_ladder() -> Result<()> {
+    use haki_dl::live::compute_live_wait_seconds;
+    let url = "https://example.test/manifest.mpd";
+    let config = ParserConfig::default();
+    let xml = r#"<MPD type="dynamic" minimumUpdatePeriod="PT2.2S">
+    <Period id="first" duration="PT2S"><AdaptationSet mimeType="video/mp4">
+    <Representation id="old" bandwidth="1000"><SegmentList duration="2"><SegmentURL media="clip.mp4" mediaRange="10-19"/></SegmentList></Representation>
+    <Representation id="gone" bandwidth="4000"><SegmentList duration="2"><SegmentURL media="other.mp4"/></SegmentList></Representation>
+    </AdaptationSet></Period>
+    <Period id="second" duration="PT4S"><AdaptationSet mimeType="video/mp4">
+    <Representation id="new" bandwidth="1000"><SegmentList duration="2"><SegmentURL media="clip.mp4" mediaRange="10-19"/><SegmentURL media="clip.mp4" mediaRange="20-29"/><SegmentURL media="clip.mp4" mediaRange="20-29"/></SegmentList></Representation>
+    </AdaptationSet></Period></MPD>"#;
+    let parser = DashParser::new();
+    let mut tracks = parser.parse(xml, url, &config)?.streams;
+    assert_eq!(tracks.len(), 1);
+    let list = tracks[0]
+        .playlist
+        .as_ref()
+        .ok_or_else(|| Error::config("playlist"))?;
+    assert_eq!(
+        list.media_parts
+            .iter()
+            .flat_map(|p| &p.media_segments)
+            .map(|s| s.start_range)
+            .collect::<Vec<_>>(),
+        [Some(10), Some(20)]
+    );
+    assert_eq!(compute_live_wait_seconds(&tracks, None), 3);
+    assert_eq!(compute_live_wait_seconds(&tracks, Some(28)), 28);
+    parser.refresh_streams(&mut tracks, &xml.replace("dynamic", "static"), url, &config)?;
+    assert!(tracks[0].playlist.as_ref().is_some_and(|p| !p.is_live));
+    Ok(())
+}
+
+#[test]
+fn template_inherits_timing_and_distinguishes_description_tracks() -> Result<()> {
+    let xml = r#"<MPD type="static" mediaPresentationDuration="PT6S">
+    <Period id="one" duration="PT3S"><AdaptationSet mimeType="audio/mp4" lang="en">
+    <SegmentTemplate startNumber="10" media="a-$Number%08x$.m4s"><SegmentTimeline><S d="1" r="2"/></SegmentTimeline><Initialization sourceURL="init.mp4" range="0-99"/></SegmentTemplate>
+    <Representation id="a" bandwidth="128"><SegmentTemplate timescale="1"/></Representation></AdaptationSet></Period>
+    <Period id="two" duration="PT3S"><AdaptationSet mimeType="audio/mp4" lang="en">
+    <Representation id="b" bandwidth="128"><SegmentTemplate startNumber="10" media="b-$Number%02X$.m4s" duration="1"/></Representation></AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="en"><Accessibility schemeIdUri="urn:tva:metadata:cs:AudioPurposeCS:2007" value="1"/>
+    <Representation id="ad" bandwidth="128"><SegmentTemplate media="description-$Number$.m4s" duration="1"/></Representation>
+    </AdaptationSet></Period></MPD>"#;
+    let tracks = DashParser::new()
+        .parse(
+            xml,
+            "https://example.test/list.mpd",
+            &ParserConfig::default(),
+        )?
+        .streams;
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0].segments_count(), 6);
+    let list = tracks[0]
+        .playlist
+        .as_ref()
+        .ok_or_else(|| Error::config("playlist"))?;
+    assert!(
+        list.media_init
+            .as_ref()
+            .is_some_and(|s| s.url.ends_with("/init.mp4") && s.stop_range() == Some(99))
+    );
+    assert!(
+        list.media_parts[0].media_segments[0]
+            .url
+            .ends_with("/a-0000000a.m4s")
+    );
+    assert!(
+        list.media_parts[1].media_segments[0]
+            .url
+            .ends_with("/b-0A.m4s")
+    );
+    assert!(tracks[1].roles.contains(&haki_dl::RoleType::Description));
+    Ok(())
+}
+
+#[tokio::test]
+async fn hls_repairs_only_invalid_durations_and_catchup_requires_an_anchor() -> Result<()> {
+    let config = ParserConfig::default();
+    let raw = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:-1,\na.ts\n#EXTINF:0,\nb.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:bad,\nc.ts\n#EXTINF:2,\nd.ts\n";
+    let mut tracks = HlsParser::new()
+        .parse(raw, "https://example.test/live.m3u8", &config)
+        .await?
+        .streams;
+    assert_eq!(tracks[0].total_duration(), Some(12.));
+    assert!(
+        config
+            .drain_diagnostics()
+            .iter()
+            .any(|d| d.message.contains("estimated"))
+    );
+    assert!(apply_catchup(&mut tracks, "00:00:02".parse()?).is_err());
+    let raw = raw.replace("#EXT-X-TARGETDURATION:5\n", "");
+    let tracks = HlsParser::new()
+        .parse(&raw, "https://example.test/live.m3u8", &config)
+        .await?
+        .streams;
+    assert_eq!(tracks[0].total_duration(), Some(6.));
+    Ok(())
+}
+
 #[tokio::test]
 async fn hls_discontinuity_sequence_and_initialization_survive_cuts() -> Result<()> {
     let config = ParserConfig {

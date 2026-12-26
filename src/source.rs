@@ -113,6 +113,17 @@ impl SourceLoader {
         input: &str,
         config: &mut ParserConfig,
     ) -> Result<LoadedSource> {
+        self.load_for_session(input, config)
+            .await
+            .map(|(loaded, _)| loaded)
+    }
+
+    pub(crate) async fn load_for_session(
+        &self,
+        input: &str,
+        config: &mut ParserConfig,
+    ) -> Result<(LoadedSource, Option<crate::http::DirectResponse>)> {
+        let mut direct = None;
         let (mut text, original_url, final_url, mut debug_logs) = if input.starts_with("file:") {
             let path = file_uri_to_path(input);
             (
@@ -122,7 +133,9 @@ impl SourceLoader {
                 Vec::new(),
             )
         } else if input.starts_with("http://") || input.starts_with("https://") {
-            let response = self.get_web_source(input, &config.headers).await?;
+            let response = self
+                .get_web_source(input, &config.headers, &mut direct)
+                .await?;
             (response.0, input.to_string(), response.1, response.2)
         } else if tokio::fs::metadata(input).await.is_ok() {
             let path = tokio::fs::canonicalize(input).await?;
@@ -153,14 +166,17 @@ impl SourceLoader {
             }
         }
         debug_logs.retain(|line| !line.trim().is_empty());
-        Ok(LoadedSource {
-            kind,
-            text,
-            original_url,
-            final_url,
-            raw_files,
-            debug_logs,
-        })
+        Ok((
+            LoadedSource {
+                kind,
+                text,
+                original_url,
+                final_url,
+                raw_files,
+                debug_logs,
+            },
+            direct,
+        ))
     }
 
     /// Loads one segment-like byte source.
@@ -186,14 +202,21 @@ impl SourceLoader {
         &self,
         url: &str,
         headers: &BTreeMap<String, String>,
+        direct: &mut Option<crate::http::DirectResponse>,
     ) -> Result<(String, String, Vec<String>)> {
         let mut request = HttpRequest::new(url);
         request.headers = headers.clone();
-        let response = self.http.send_source(request).await?;
+        let (mut response, mut incoming) = self.http.probe_source(request).await?;
         let mut debug_logs = response.debug_logs.clone();
         if is_mpeg2_ts_buffer(&response.body) {
             debug_logs.push("Detected MPEG-TS stream".to_string());
-            return Ok((HTTP_LIVE_TS_MARKER.to_string(), url.to_string(), debug_logs));
+            incoming.prefix = std::mem::take(&mut response.body);
+            *direct = Some(incoming);
+            return Ok((
+                HTTP_LIVE_TS_MARKER.to_string(),
+                response.final_url,
+                debug_logs,
+            ));
         }
         if let Some(encoding) = response.headers.get("content-encoding")
             && !encoding.trim().is_empty()
@@ -201,11 +224,17 @@ impl SourceLoader {
             debug_logs.push(format!("Detected compression: {encoding}"));
         }
         let charset = response_charset(&response);
-        if charset.is_some() || has_text_bom(&response.body) {
+        let media = crate::http::binary_mime(
+            response.headers.get("content-type").map(String::as_str),
+            &response.body,
+        );
+        if (!media && charset.is_some()) || has_text_bom(&response.body) {
             let text = decode_text_bytes(&response.body, charset.as_deref())?;
             return Ok((text, response.final_url, debug_logs));
         }
-        if looks_like_binary(&sample(&response.body)) {
+        if media || looks_like_binary(&sample(&response.body)) {
+            incoming.prefix = std::mem::take(&mut response.body);
+            *direct = Some(incoming);
             debug_logs.push("Heuristic detection: binary data".to_string());
             return Ok((
                 BINARY_DATA_MARKER.to_string(),

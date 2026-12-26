@@ -722,7 +722,7 @@ async fn write_n_utf8_text_file(path: &Path, text: &str) -> std::io::Result<()> 
     tokio::fs::write(path, bytes).await
 }
 
-fn object_json(fields: &[(String, String)], indent: usize) -> String {
+pub(crate) fn object_json(fields: &[(String, String)], indent: usize) -> String {
     if fields.is_empty() {
         return "{}".to_string();
     }
@@ -744,7 +744,7 @@ fn object_json(fields: &[(String, String)], indent: usize) -> String {
     output
 }
 
-fn array_json(values: &[String], indent: usize) -> String {
+pub(crate) fn array_json(values: &[String], indent: usize) -> String {
     if values.is_empty() {
         return "[]".to_string();
     }
@@ -841,7 +841,7 @@ fn number_json(value: f64) -> String {
     value.to_string()
 }
 
-fn json_string(value: &str) -> String {
+pub(crate) fn json_string(value: &str) -> String {
     format!("\"{}\"", escape_json(value))
 }
 
@@ -854,6 +854,7 @@ fn escape_json(value: &str) -> String {
             '\n' => output.push_str("\\n"),
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
+            c if c.is_ascii_control() => output.push_str(&format!("\\u{:04x}", u32::from(c))),
             _ => output.push(ch),
         }
     }

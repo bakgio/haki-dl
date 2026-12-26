@@ -296,6 +296,24 @@ impl MediaPart {
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DashPeriod {
+    /// Minimum live refresh period from the MPD, in seconds.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub minimum_update_period: Option<f64>,
+    /// Explicit live DVR window, in seconds.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub time_shift_buffer_depth: Option<f64>,
+    /// Dialogue enhancement level, kept separate from template identifiers.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub volume_adjust: Option<String>,
     /// Manifest period identifier.
     pub id: Option<String>,
     /// Original period start in seconds.

@@ -1,7 +1,9 @@
 //! Session state models.
 
+mod direct;
 mod key_resolution;
 mod output;
+mod refresh;
 use output::{cleanup_mux_inputs, finalize_mux_output_path, install_processed_file};
 
 use key_resolution::{
@@ -265,10 +267,16 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         )
         .await;
     }
+    let clock = crate::live::catchup::now();
+    let catchup = request
+        .options
+        .live_catchup
+        .map(|s| crate::live::catchup::Catchup::new(s, request.options.live_record_limit, clock))
+        .transpose()?;
     let transport = DefaultHttpClient::from_options(&request.options);
     let loader = source_loader_for_transport(&transport);
     let session_http_client = transport.async_client().await?;
-    let loaded = tokio::select! {
+    let (loaded, direct_input) = tokio::select! {
         _ = request.cancellation_token.cancelled() => return Err(Error::UserCancelled),
         result = load_source_with_retry(&loader, &request, &mut config, &mut events, &log_plan) => result?,
     };
@@ -305,6 +313,10 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         progress_callback.as_ref(),
         &mut emitted_event_count,
     )?;
+    let finite = loaded.kind == LoadedSourceKind::BinaryData
+        || direct_input
+            .as_ref()
+            .is_some_and(|d| crate::transfer::length(&d.response).is_some());
     if !matches!(
         loaded.kind,
         LoadedSourceKind::Iptv | LoadedSourceKind::HttpLiveTs | LoadedSourceKind::BinaryData
@@ -342,7 +354,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
                 || !opts.mux_imports.is_empty()
                 || !opts.keys.is_empty()
                 || opts.key_text_file.is_some()
-                || opts.save_pattern.is_some())
+                || (finite && opts.save_pattern.is_some()))
         {
             return Err(Error::config(
                 "Range, mux, decryption, and save-pattern options do not apply to binary direct downloads.",
@@ -378,6 +390,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             &request,
             &loaded.original_url,
             loaded.kind,
+            direct_input,
             &mut emitted_event_count,
             &config.headers,
             &dirs,
@@ -483,9 +496,9 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         push_parser_diagnostics(&mut events, &log_plan, request.options.log_level, &config).await;
     }
     let selected_is_live = selected.iter().any(stream_is_live);
-    if let Some(start) = request.options.live_catchup {
-        crate::live::apply_catchup(&mut selected, start)?;
-    }
+    let ended = catchup
+        .map(|window| window.trim(&mut selected, crate::live::catchup::now(), true))
+        .transpose()?;
     if matches!(loaded.kind, LoadedSourceKind::Hls | LoadedSourceKind::Dash)
         && (!selected_is_live || request.options.live_perform_as_vod)
     {
@@ -672,13 +685,20 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             loaded.kind,
             LoadedSourceKind::Hls | LoadedSourceKind::Dash | LoadedSourceKind::Mss
         ) {
-            validate_live_refresh_request(&selected, &request.options)?;
             live_states = seed_live_states(
                 &mut selected,
                 loaded.kind == LoadedSourceKind::Hls,
-                request.options.live_record_limit,
+                request
+                    .options
+                    .live_record_limit
+                    .filter(|_| catchup.is_none()),
                 &mut events,
             )?;
+            if let Some(ended) = ended {
+                for (state, done) in live_states.iter_mut().zip(ended) {
+                    state.record_limit_reached = done;
+                }
+            }
             log_live_record_limit_reached_if_needed(
                 &live_states,
                 &request.options,
@@ -705,7 +725,31 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         progress_callback.as_ref(),
         &mut emitted_event_count,
     )?;
-    let realtime_hooks = realtime_decrypt_hooks(&request.options, &request.cancellation_token);
+    let mut realtime_hooks = realtime_decrypt_hooks(&request.options, &request.cancellation_token);
+    let mut feed = live_states
+        .iter()
+        .any(|s| !s.record_limit_reached)
+        .then(|| {
+            refresh::Feed::start(
+                &selected,
+                &request,
+                loaded.kind,
+                &config,
+                &transport,
+                catchup,
+            )
+        });
+    if !live_states.is_empty() {
+        let recovery = feed
+            .as_ref()
+            .map(|f| f.recovery.clone())
+            .unwrap_or_default();
+        recovery.update(
+            &selected,
+            compute_live_wait_seconds(&selected, request.options.live_wait_time),
+        );
+        realtime_hooks.recovery = Some(recovery);
+    }
     let (download_result, download_events) = request
         .cancellation_token
         .until_cancelled(
@@ -727,6 +771,11 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     events.extend(download_events);
     emitted_event_count = events.len();
     let mut download_results = download_result?;
+    if let Some(recovery) = &realtime_hooks.recovery {
+        for (i, s) in selected.iter_mut().enumerate() {
+            recovery.remove_missing(i, s);
+        }
+    }
     apply_media_info_decisions(
         &mut selected,
         &mut download_results,
@@ -788,6 +837,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         {
             record_live_downloaded_durations(&selected, &mut live_states, &mut events);
             download_live_refreshes(
+                feed.as_mut(),
                 &selected,
                 &mut live_states,
                 &download_results,
@@ -868,6 +918,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         {
             record_live_downloaded_durations(&selected, &mut live_states, &mut events);
             download_live_refreshes(
+                feed.as_mut(),
                 &selected,
                 &mut live_states,
                 &download_results,
@@ -909,6 +960,15 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             progress_callback.as_ref(),
             &mut emitted_event_count,
         )?;
+    }
+    if realtime_hooks
+        .recovery
+        .as_ref()
+        .is_some_and(|r| r.incomplete())
+    {
+        return Err(Error::live(
+            "recording incomplete because media expired, available media retained",
+        ));
     }
     if should_cleanup_task_temp_root(&request.options, is_live_session) {
         cleanup_task_temp_root(&dirs.temp_root, &mut events).await?;
@@ -1086,14 +1146,14 @@ async fn load_source_with_retry(
     config: &mut ParserConfig,
     events: &mut Vec<ProgressEvent>,
     log_plan: &LogFilePlan,
-) -> Result<LoadedSource> {
+) -> Result<(LoadedSource, Option<crate::http::DirectResponse>)> {
     if SOURCE_RETRY_ATTEMPTS == 0 {
         return Err(Error::http("Failed to execute action after 0 retries."));
     }
     let mut retry_count = 0_usize;
     let mut next_delay = SOURCE_RETRY_DELAY;
     loop {
-        match loader.load_source(&request.input, config).await {
+        match loader.load_for_session(&request.input, config).await {
             Ok(loaded) => return Ok(loaded),
             Err(error) if source_retryable_error(&error) => {
                 retry_count += 1;
@@ -2003,13 +2063,6 @@ fn runtime_tool_file_names(name: &str) -> Vec<String> {
     }
 }
 
-fn validate_live_refresh_request(_streams: &[Stream], options: &DownloadOptions) -> Result<()> {
-    if options.live_record_limit.is_none() {
-        return Ok(());
-    }
-    Ok(())
-}
-
 fn apply_live_runtime_option_effects(options: &mut DownloadOptions, streams: &[Stream]) {
     let effects = live_option_effects(options, streams);
     if effects.concurrent_download {
@@ -2430,6 +2483,7 @@ fn apply_change_spec_info(
 
 #[allow(clippy::too_many_arguments)]
 async fn download_live_refreshes(
+    feed: Option<&mut refresh::Feed>,
     base_streams: &[Stream],
     states: &mut [LiveStreamState],
     initial_results: &[StreamDownloadResult],
@@ -2453,57 +2507,16 @@ async fn download_live_refreshes(
     let http_client = transport.async_client().await?;
     let extractor_is_hls = source_kind == LoadedSourceKind::Hls;
     let mut live_pipe_session = live_pipe_session;
-    let mut refresh_wait_seconds =
-        compute_live_wait_seconds(base_streams, request.options.live_wait_time);
-    let mut timeouts = crate::live::live_timeouts(base_streams, &request.options);
+    let Some(feed) = feed else { return Ok(()) };
     let mut last_new = Instant::now();
     while states.iter().any(|state| !state.record_limit_reached) {
         request.cancellation_token.check()?;
         let idle = request.options.live_idle_timeout;
         let remaining = || idle.map(|d| d.saturating_sub(last_new.elapsed()));
-        let mut refreshed_streams = base_streams.to_vec();
-        let mut retry_events = Vec::new();
-        let refresh = async {
-            wait_for_live_refresh(refresh_wait_seconds, &request.cancellation_token).await?;
-            let mut attempt = 0_usize;
-            loop {
-                attempt = attempt.saturating_add(1);
-                match tokio::time::timeout(
-                    timeouts.0,
-                    refresh_live_streams(
-                        &mut refreshed_streams,
-                        source_kind,
-                        request,
-                        config,
-                        transport,
-                    ),
-                )
-                .await
-                .unwrap_or_else(|_| Err(Error::http("live refresh timed out")))
-                {
-                    Ok(()) => break,
-                    Err(error) if attempt < LIVE_REFRESH_RETRY_ATTEMPTS => {
-                        retry_events.push(ProgressEvent::Warning {
-                            message: format!(
-                                "{} ({attempt}/{LIVE_REFRESH_RETRY_ATTEMPTS})",
-                                error.compatibility_message()
-                            ),
-                        });
-                        sleep_for_retry(
-                            LIVE_REFRESH_RETRY_DELAY,
-                            Some(&request.cancellation_token),
-                        )
-                        .await?;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok::<(), Error>(())
-        };
-        let refresh = async { request.cancellation_token.until_cancelled(refresh).await? };
-        if let Some(limit) = remaining() {
+        let refresh = request.cancellation_token.until_cancelled(feed.next());
+        let next = if let Some(limit) = remaining() {
             match tokio::time::timeout(limit, refresh).await {
-                Ok(result) => result?,
+                Ok(result) => result??,
                 Err(_) => {
                     events.push(ProgressEvent::Log {
                         level: LogLevel::Info,
@@ -2513,12 +2526,10 @@ async fn download_live_refreshes(
                 }
             }
         } else {
-            refresh.await?;
-        }
-        retry_events.extend(parser_diagnostic_events(config));
-        refresh_wait_seconds =
-            compute_live_wait_seconds(&refreshed_streams, request.options.live_wait_time);
-        timeouts = crate::live::live_timeouts(&refreshed_streams, &request.options);
+            refresh.await??
+        };
+        let mut refreshed_streams = next.streams;
+        events.extend(next.events);
         let mut batches = Vec::new();
         for (stream_index, (stream, state)) in refreshed_streams
             .iter_mut()
@@ -2533,15 +2544,18 @@ async fn download_live_refreshes(
                 stream,
                 state,
                 extractor_is_hls,
-                request.options.live_record_limit,
+                request
+                    .options
+                    .live_record_limit
+                    .filter(|_| request.options.live_catchup.is_none()),
             )?;
-            if !stream_is_live(stream) {
+            if next.ended[stream_index] || !stream_is_live(stream) {
                 state.record_limit_reached = true;
             }
             if refresh.new_segments.is_empty() {
                 continue;
             }
-            let mut queued_events = retry_events.clone();
+            let mut queued_events = Vec::new();
             let mut refresh_events = refresh.events;
             annotate_live_refresh_events(&mut refresh_events, stream, stream_index, false, None);
             queued_events.extend(refresh_events);
@@ -2550,6 +2564,21 @@ async fn download_live_refreshes(
                 stream: stream.clone(),
                 events: queued_events,
             });
+        }
+        if request.options.live_catchup.is_some()
+            && refreshed_streams
+                .iter()
+                .any(|s| s.media_type != Some(MediaType::Subtitles))
+            && refreshed_streams
+                .iter()
+                .zip(states.iter())
+                .all(|(s, state)| {
+                    s.media_type == Some(MediaType::Subtitles) || state.record_limit_reached
+                })
+        {
+            for state in states.iter_mut() {
+                state.record_limit_reached = true;
+            }
         }
         if batches.is_empty() {
             if states.iter().all(|state| state.record_limit_reached) {
@@ -2571,7 +2600,8 @@ async fn download_live_refreshes(
                 &http_client,
                 &output_paths,
                 events,
-                timeouts,
+                next.timeouts,
+                &feed.recovery,
             ));
         let downloaded = if let Some(limit) = remaining() {
             match tokio::time::timeout(limit, download).await {
@@ -2600,19 +2630,9 @@ async fn download_live_refreshes(
             )
             .await?;
         } else {
-            let streams = downloaded
-                .iter()
-                .map(|item| item.stream.clone())
-                .collect::<Vec<_>>();
-            let results = downloaded
-                .iter()
-                .map(|item| item.result.clone())
-                .collect::<Vec<_>>();
             append_live_refresh_downloads(
-                &streams,
-                &results,
+                &downloaded,
                 &request.options,
-                true,
                 live_audio_start_ms,
                 events,
                 &request.cancellation_token,
@@ -2651,11 +2671,13 @@ async fn download_live_batches(
     output_paths: &[PathBuf],
     events: &mut Vec<ProgressEvent>,
     timeouts: (Duration, Duration),
+    recovery: &crate::live::recovery::Recovery,
 ) -> Result<Vec<LiveDownloadedBatch>> {
     clean_ad_segments_in_batches(batches, &request.options.ad_keywords)?;
     let shared_events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let emitter = DownloadEventEmitter::default().with_live_timeouts(timeouts);
-    let realtime_hooks = realtime_decrypt_hooks(&request.options, &request.cancellation_token);
+    let mut realtime_hooks = realtime_decrypt_hooks(&request.options, &request.cancellation_token);
+    realtime_hooks.recovery = Some(recovery.clone());
     let mut handles = tokio::task::JoinSet::new();
     for batch in batches.iter() {
         let scheduler = DownloadScheduler::new();
@@ -2699,6 +2721,7 @@ async fn download_live_batches(
     while let Some(joined) = handles.join_next().await {
         match joined {
             Ok(Ok(mut batch)) => {
+                recovery.remove_missing(batch.stream_index, &mut batch.stream);
                 if let Some(output_path) = output_paths.get(batch.stream_index) {
                     batch.result.output_path = output_path.clone();
                 }
@@ -2853,28 +2876,24 @@ async fn wait_for_live_refresh(
 }
 
 async fn append_live_refresh_downloads(
-    streams: &[Stream],
-    results: &[StreamDownloadResult],
+    batches: &[LiveDownloadedBatch],
     options: &DownloadOptions,
-    is_live_session: bool,
     live_audio_start_ms: Option<i64>,
     events: &mut Vec<ProgressEvent>,
     cancellation_token: &CancellationToken,
 ) -> Result<()> {
-    if is_live_session && !options.live_real_time_merge {
-        for result in results {
-            if should_cleanup_stream_temp_dir(options, is_live_session) {
+    for batch in batches {
+        let stream = &batch.stream;
+        let result = &batch.result;
+        if !options.live_real_time_merge {
+            if should_cleanup_stream_temp_dir(options, true) {
                 cleanup_stream_temp_dir(&result.temp_dir, events).await?;
             }
+            continue;
         }
-        return Ok(());
-    }
-    for (index, result) in results.iter().enumerate() {
-        if let Some(stream) = streams.get(index) {
-            decrypt_stream_files(stream, result, options, events, cancellation_token).await?;
-        }
+        decrypt_stream_files(stream, result, options, events, cancellation_token).await?;
         if result.files.is_empty() {
-            if should_cleanup_stream_temp_dir(options, is_live_session) {
+            if should_cleanup_stream_temp_dir(options, true) {
                 cleanup_stream_temp_dir(&result.temp_dir, events).await?;
             }
             continue;
@@ -2887,9 +2906,7 @@ async fn append_live_refresh_downloads(
             }
             continue;
         }
-        if let Some(stream) = streams.get(index)
-            && should_format_subtitle(stream, options)
-        {
+        if should_format_subtitle(stream, options) {
             events.push(ProgressEvent::MergeProgress {
                 stream_id: Some(result.stream_id.clone()),
                 message: "appending refreshed live segments".to_string(),
@@ -2899,7 +2916,7 @@ async fn append_live_refresh_downloads(
                 result,
                 options,
                 SubtitleTimingContext {
-                    is_live_session,
+                    is_live_session: true,
                     live_audio_start_ms,
                     hls: None,
                 },
@@ -2909,7 +2926,7 @@ async fn append_live_refresh_downloads(
             events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(
                 result.output_path.clone(),
             )));
-            if should_cleanup_stream_temp_dir(options, is_live_session) {
+            if should_cleanup_stream_temp_dir(options, true) {
                 cleanup_stream_temp_dir(&result.temp_dir, events).await?;
             }
             continue;
@@ -2918,11 +2935,13 @@ async fn append_live_refresh_downloads(
             stream_id: Some(result.stream_id.clone()),
             message: "appending refreshed live segments".to_string(),
         });
+        // Live batches are independently initialized. Header consolidation
+        // belongs to the VOD join, which also rewrites fragment timestamps.
         append_files(&result.files, &result.output_path).await?;
         events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(
             result.output_path.clone(),
         )));
-        if should_cleanup_stream_temp_dir(options, is_live_session) {
+        if should_cleanup_stream_temp_dir(options, true) {
             cleanup_stream_temp_dir(&result.temp_dir, events).await?;
         }
     }
@@ -3030,26 +3049,40 @@ async fn execute_iptv(
                 "IPTV recording requires HTTP or HTTPS channels",
             ));
         }
+        let mut failure = None;
+        let mut reserved = HashSet::new();
+        let mut collect =
+            |joined: std::result::Result<Result<Vec<ProgressEvent>>, tokio::task::JoinError>| {
+                match joined.unwrap_or_else(|_| Err(Error::live("IPTV recording worker failed"))) {
+                    Ok(results) => events.extend(results),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            };
         for (i, stream) in chosen.into_iter().enumerate() {
             request.cancellation_token.check()?;
             if tasks.len() >= opts.thread_count.max(1) as usize
                 && let Some(joined) = tasks.join_next().await
             {
-                events.extend(joined.map_err(|_| Error::live("IPTV recording worker failed"))??);
+                collect(joined);
             }
             let client = session_http_client.clone();
-            let mut job = request.clone();
-            let name = opts
-                .save_name
-                .as_deref()
-                .or(stream.name.as_deref())
-                .unwrap_or("channel");
-            let name = name.strip_suffix(".ts").unwrap_or(name);
-            job.options.save_name = Some(if count > 1 {
-                format!("{name}-{}.ts", i + 1)
+            let job = request.clone();
+            let name = if let Some(pattern) =
+                opts.save_pattern.as_ref().filter(|s| !s.trim().is_empty())
+            {
+                format_save_pattern(pattern, &stream, opts.save_name.as_deref(), i)
             } else {
-                format!("{name}.ts")
-            });
+                match (&opts.save_name, &stream.name) {
+                    (Some(base), Some(channel)) if count > 1 => format!("{base}.{channel}"),
+                    (Some(base), _) => base.clone(),
+                    (_, Some(channel)) => channel.clone(),
+                    _ => format!("channel-{}", i + 1),
+                }
+            };
+            let output = direct::live_path(&dirs.save_dir, &name, &stream, &reserved);
+            reserved.insert(output.clone());
             let dirs = dirs.clone();
             let log = log_plan.clone();
             let mut headers = config.headers.clone();
@@ -3068,6 +3101,8 @@ async fn execute_iptv(
                     &job,
                     stream,
                     LoadedSourceKind::HttpLiveTs,
+                    None,
+                    Some(output),
                     &mut emitted,
                     &headers,
                     &dirs,
@@ -3080,7 +3115,10 @@ async fn execute_iptv(
             });
         }
         while let Some(joined) = tasks.join_next().await {
-            events.extend(joined.map_err(|_| Error::live("IPTV recording worker failed"))??);
+            collect(joined);
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
         emitted_event_count = events.len();
     }
@@ -3100,6 +3138,7 @@ async fn execute_http_live_ts(
     request: &DownloadRequest,
     final_url: &str,
     kind: LoadedSourceKind,
+    direct_input: Option<crate::http::DirectResponse>,
     emitted_event_count: &mut usize,
     headers: &BTreeMap<String, String>,
     dirs: &WorkDirectories,
@@ -3157,6 +3196,8 @@ async fn execute_http_live_ts(
         request,
         stream,
         kind,
+        direct_input,
+        None,
         emitted_event_count,
         headers,
         dirs,
@@ -3174,6 +3215,8 @@ async fn record_http_stream(
     request: &DownloadRequest,
     stream: Stream,
     kind: LoadedSourceKind,
+    direct_input: Option<crate::http::DirectResponse>,
+    planned: Option<PathBuf>,
     emitted_event_count: &mut usize,
     headers: &BTreeMap<String, String>,
     dirs: &WorkDirectories,
@@ -3181,33 +3224,12 @@ async fn record_http_stream(
     log_plan: &LogFilePlan,
 ) -> Result<Vec<ProgressEvent>> {
     let final_url = &stream.url;
-    let mut url = final_url.to_owned();
-    let mut request_headers = headers.clone();
-    let mut redirects = 0;
-    let response = loop {
-        request.cancellation_token.check()?;
-        let response = tokio::select! {
-            _ = request.cancellation_token.cancelled() => return Err(Error::UserCancelled),
-            result = apply_request_headers(client.get(&url), &request_headers).send() =>
-                result.map_err(|e| Error::http(e.without_url().to_string()))?,
-        };
-        if response.status().is_redirection()
-            && let Some(to) = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| response.url().join(v).ok())
-        {
-            crate::http::redirect_headers(&mut request_headers, &url, to.as_str(), &mut redirects)?;
-            url = to.to_string();
-            continue;
-        }
-        if !response.status().is_success() {
-            return Err(Error::http(format!("HTTP status {}", response.status())));
-        }
-        break response;
+    let incoming = match direct_input {
+        Some(input) => input,
+        None => direct::open(client, request, final_url, headers).await?,
     };
-    let live = kind == LoadedSourceKind::HttpLiveTs && response.content_length().is_none();
+    let response = &incoming.response;
+    let live = kind == LoadedSourceKind::HttpLiveTs && crate::transfer::length(response).is_none();
     if live && let Some(limit) = request.options.live_record_limit {
         push_session_log(
             &mut events,
@@ -3221,7 +3243,14 @@ async fn record_http_stream(
         )
         .await;
     }
-    let output_path = direct_output_path(&response, &dirs.save_dir, &request.options, kind);
+    let output_path = planned.unwrap_or_else(|| {
+        if live {
+            let name = direct_http_live_save_name(&request.options, &stream, final_url, 0);
+            direct::live_path(&dirs.save_dir, &name, &stream, &HashSet::new())
+        } else {
+            direct_output_path(response, &dirs.save_dir, &request.options, kind)
+        }
+    });
     if tokio::fs::try_exists(&output_path).await? {
         if !tokio::fs::metadata(&output_path).await?.is_file() {
             return Err(Error::config("direct output must be a file"));
@@ -3268,33 +3297,18 @@ async fn record_http_stream(
         segment_index: 0,
     });
     tokio::fs::create_dir_all(&dirs.save_dir).await?;
-    if response.status() == 206 {
-        return Err(Error::http(
-            "unexpected partial response for direct download",
-        ));
-    }
-    let (staging, response) = request
-        .cancellation_token
-        .until_cancelled(crate::transfer::Transfer::start(
-            client,
-            &request_headers,
-            response,
-            &output_path,
-            !live,
-        ))
-        .await??;
-    record_direct_to_file(
-        response,
+    Box::pin(direct::transfer(
+        client,
         request,
-        live,
         &stream,
-        &staging,
+        headers,
+        incoming,
+        &output_path,
+        live,
         &mut events,
         emitted_event_count,
-    )
+    ))
     .await?;
-    request.cancellation_token.check()?;
-    staging.finish(&output_path)?;
     if let Ok(metadata) = tokio::fs::metadata(&output_path).await {
         push_session_log(
             &mut events,
@@ -3316,7 +3330,7 @@ async fn record_http_stream(
 }
 
 async fn record_direct_to_file(
-    mut reader: reqwest::Response,
+    mut reader: direct::Reader,
     request: &DownloadRequest,
     live: bool,
     stream: &Stream,
@@ -3360,7 +3374,7 @@ async fn record_direct_to_file(
             _ = tokio::time::sleep(deadline.unwrap_or_default()), if deadline.is_some() => break,
             result = reader.chunk() => result,
         };
-        let Some(chunk) = read.map_err(|e| Error::http(e.without_url().to_string()))? else {
+        let Some(chunk) = read? else {
             break;
         };
         let size = chunk.len();
@@ -3379,6 +3393,14 @@ async fn record_direct_to_file(
         tokio::io::AsyncWriteExt::write_all(&mut output, &chunk).await?;
         let elapsed = started.elapsed();
         update_http_live_ts_state(&mut state, size, elapsed, limit);
+        if !live && let Some(rate) = request.options.max_speed.filter(|v| *v > 0) {
+            let sent = state.recording_size_bytes.saturating_sub(staging.offset);
+            let budget = Duration::try_from_secs_f64(sent as f64 / rate as f64)
+                .map_err(|_| Error::config("invalid speed limit"))?;
+            if budget > elapsed {
+                tokio::time::sleep(budget - elapsed).await;
+            }
+        }
         emit_direct_progress(
             stream,
             events,
@@ -6044,6 +6066,7 @@ fn realtime_decrypt_hooks(
     DownloadHooks {
         segment_completed: Some(segment_completed),
         stream_completed: Some(stream_completed),
+        recovery: None,
     }
 }
 

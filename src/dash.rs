@@ -1,6 +1,7 @@
 //! DASH MPD parsing.
 
 mod index;
+mod tracks;
 
 use crate::datetime::{parse_manifest_timestamp, parse_manifest_timestamp_millis};
 use crate::error::{Error, Result};
@@ -203,18 +204,29 @@ impl DashParser {
                             .or_else(|| first_child(adaptation, "SegmentTemplate"))
                             .or_else(|| first_child(representation, "SegmentList"))
                             .or_else(|| first_child(adaptation, "SegmentList"));
-                        let scale = template
-                            .and_then(|t| attr(t, "timescale"))
+                        let inherited = first_child(adaptation, "SegmentTemplate").filter(|_| {
+                            template.is_some_and(|t| t.tag_name().name() == "SegmentTemplate")
+                        });
+                        let field = |key| {
+                            template
+                                .and_then(|t| attr(t, key))
+                                .or_else(|| inherited.and_then(|t| attr(t, key)))
+                        };
+                        let scale = field("timescale")
                             .and_then(|s| s.parse::<f64>().ok())
                             .filter(|v| *v > 0.0)
                             .unwrap_or(1.0);
-                        let offset = template
-                            .and_then(|t| attr(t, "presentationTimeOffset"))
+                        let offset = field("presentationTimeOffset")
                             .and_then(|s| s.parse::<f64>().ok())
                             .unwrap_or_default()
                             / scale;
                         let base = segment_base_for(adaptation, representation);
                         let period = crate::manifest::DashPeriod {
+                            minimum_update_period,
+                            time_shift_buffer_depth: attr(mpd, "timeShiftBufferDepth")
+                                .map(|_| time_shift),
+                            volume_adjust: volume_adjust(representation, adaptation)
+                                .map(str::to_owned),
                             index_range: base
                                 .and_then(|b| attr(b, "indexRange"))
                                 .and_then(index::range),
@@ -239,10 +251,11 @@ impl DashParser {
                             },
                         );
                     }
-                    merge_or_push_stream(&mut streams, stream, is_dynamic);
+                    streams.push(stream);
                 }
             }
         }
+        let mut streams = tracks::plan(streams, is_dynamic);
         apply_dash_default_external_tracks(&mut streams);
         normalize_dash_extensions(&mut streams);
         Ok(DashManifest {
@@ -263,29 +276,18 @@ impl DashParser {
     ) -> Result<()> {
         let refreshed = self.parse(raw_text, url, config)?;
         for stream in streams.iter_mut() {
-            if let Some(new_stream) = refreshed
-                .streams
-                .iter()
-                .find(|candidate| stream_identity(candidate) == stream_identity(stream))
-                .or_else(|| {
-                    refreshed.streams.iter().find(|candidate| {
-                        candidate
-                            .playlist
-                            .as_ref()
-                            .and_then(|playlist| playlist.media_init.as_ref())
-                            .map(|segment| segment.url.as_str())
-                            == stream
-                                .playlist
-                                .as_ref()
-                                .and_then(|playlist| playlist.media_init.as_ref())
-                                .map(|segment| segment.url.as_str())
-                    })
-                })
-                && let (Some(existing), Some(updated)) =
+            if let Some(new_stream) = tracks::refreshed(stream, &refreshed.streams) {
+                if stream.playlist.as_ref().is_some_and(|p| p.is_live) {
+                    *stream = new_stream.clone();
+                } else if let (Some(existing), Some(updated)) =
                     (stream.playlist.as_mut(), new_stream.playlist.as_ref())
-            {
-                existing.sections = updated.sections.clone();
-                existing.media_parts = updated.media_parts.clone();
+                {
+                    existing.sections = updated.sections.clone();
+                    existing.media_parts = updated.media_parts.clone();
+                }
+            } else if let Some(p) = stream.playlist.as_mut().filter(|p| p.is_live) {
+                p.media_parts.clear();
+                p.is_live = refreshed.is_dynamic;
             }
         }
         self.process_stream_urls(streams, config)?;
@@ -357,20 +359,10 @@ impl DashParser {
         let codecs = attr(representation, "codecs")
             .or_else(|| attr(adaptation, "codecs"))
             .map(str::to_string);
-        let parsed_role = role_type(representation).or_else(|| role_type(adaptation));
-        let role = parsed_role.map(|role| role.value);
-        let mut roles = Vec::new();
-        for r in children(representation, "Role").chain(children(adaptation, "Role")) {
-            if let Some(value) = attr(r, "value").and_then(parse_role_value)
-                && !roles.contains(&value.value)
-            {
-                roles.push(value.value);
-            }
-        }
-        let forces_subtitle_role = parsed_role
-            .map(|role| role.forces_subtitle_media_type)
-            .unwrap_or(false);
         let mut media_type = media_type(carried_media_type, codecs.as_deref());
+        let (role, roles) = track_roles(representation, adaptation, media_type);
+        let forces_subtitle_role =
+            matches!(role, Some(RoleType::Subtitle | RoleType::ForcedSubtitle));
         if forces_subtitle_role {
             media_type = Some(MediaType::Subtitles);
         }
@@ -392,9 +384,10 @@ impl DashParser {
             &mut playlist,
         )?;
         let waiting_for_live_template = clock.dynamic
-            && period_duration.is_none()
-            && (first_child(representation, "SegmentTemplate").is_some()
-                || first_child(adaptation, "SegmentTemplate").is_some());
+            && [representation, adaptation].iter().any(|node| {
+                first_child(*node, "SegmentTemplate").is_some()
+                    || first_child(*node, "SegmentList").is_some()
+            });
         if !waiting_for_live_template && playlist.media_parts[0].media_segments.is_empty() {
             playlist.media_parts[0].media_segments.push(MediaSegment {
                 index: 0,
@@ -403,7 +396,8 @@ impl DashParser {
                 ..MediaSegment::default()
             });
         }
-        let group_id = dash_group_id(representation);
+        tracks::normalize(&mut playlist, clock);
+        let group_id = dash_group_id(representation, adaptation);
         Ok(Stream {
             id: group_id.clone().unwrap_or_else(|| base_url.to_string()),
             media_type,
@@ -417,7 +411,7 @@ impl DashParser {
             language: filter_language(
                 attr(representation, "lang").or_else(|| attr(adaptation, "lang")),
             ),
-            name: child_text(adaptation, "Label"),
+            name: child_text(representation, "Label").or_else(|| child_text(adaptation, "Label")),
             frame_rate: source_frame_rate(adaptation, representation)?,
             resolution: resolution(representation),
             channels: audio_channels(adaptation).or_else(|| audio_channels(representation)),
@@ -590,12 +584,32 @@ impl DashParser {
                 url: self.resolve_url(&init, base_url),
                 ..MediaSegment::default()
             });
+        } else if let Some(init) = first_child(segment_template, "Initialization")
+            .or_else(|| first_child(outer, "Initialization"))
+        {
+            let resource = attr(init, "sourceURL")
+                .map(|source| {
+                    self.resolve_url(
+                        &replace_template(source, representation_id, bandwidth, None, None),
+                        base_url,
+                    )
+                })
+                .unwrap_or_else(|| base_url.to_owned());
+            playlist.media_init = Some(init_segment(resource, attr(init, "range"))?);
         }
         let Some(media_template) = attr(segment_template, "media").or_else(|| attr(outer, "media"))
         else {
             return Err(Error::protocol("SegmentTemplate media is invalid"));
         };
-        if let Some(timeline) = first_child(segment_template, "SegmentTimeline") {
+        if let Some(timeline) = first_child(segment_template, "SegmentTimeline").or_else(|| {
+            // A new local media template with duration addressing supersedes
+            // the parent's timeline. Initialization-only overrides inherit it.
+            first_child(outer, "SegmentTimeline").filter(|_| {
+                attr(segment_template, "duration").is_none()
+                    && (attr(segment_template, "media").is_none()
+                        || attr(outer, "duration").is_none())
+            })
+        }) {
             self.expand_timeline(
                 clock,
                 timeline,
@@ -799,88 +813,6 @@ fn dash_timestamp(anchor: Option<f64>, offset: f64) -> Option<String> {
         .map(crate::datetime::iso_timestamp)
 }
 
-fn merge_or_push_stream(streams: &mut Vec<Stream>, stream: Stream, is_dynamic: bool) {
-    if is_dynamic {
-        streams.push(stream);
-        return;
-    }
-    if let Some(existing) = streams.iter_mut().find(|existing| {
-        existing
-            .playlist
-            .as_ref()
-            .and_then(|p| p.sections.values().next_back())
-            .map(|s| s.id)
-            != stream
-                .playlist
-                .as_ref()
-                .and_then(|p| p.sections.values().next())
-                .map(|s| s.id)
-            && existing.language == stream.language
-            && existing.codecs == stream.codecs
-            && existing.group_id == stream.group_id
-            && existing.resolution == stream.resolution
-            && existing.media_type == stream.media_type
-    }) {
-        if let (Some(existing_playlist), Some(mut playlist)) =
-            (existing.playlist.as_mut(), stream.playlist)
-        {
-            let existing_last = existing_playlist
-                .media_parts
-                .last_mut()
-                .and_then(|part| part.media_segments.last_mut());
-            let new_last_url = playlist
-                .media_parts
-                .first()
-                .and_then(|part| part.media_segments.last())
-                .map(|segment| segment.url.clone());
-            if let (Some(existing_last), Some(new_last_url)) = (existing_last, new_last_url)
-                && existing_last.url == new_last_url
-            {
-                let added_duration = playlist
-                    .media_parts
-                    .first()
-                    .map(|part| {
-                        part.media_segments
-                            .iter()
-                            .map(|segment| segment.duration)
-                            .sum()
-                    })
-                    .unwrap_or(0.0);
-                existing_last.duration += added_duration;
-                return;
-            }
-            let start_index = existing_playlist
-                .media_parts
-                .last()
-                .and_then(|part| part.media_segments.last())
-                .map(|segment| segment.index + 1)
-                .unwrap_or(0);
-            for part in &mut playlist.media_parts {
-                for segment in &mut part.media_segments {
-                    segment.index += start_index;
-                }
-            }
-            for (index, section) in playlist.sections {
-                existing_playlist
-                    .sections
-                    .insert(start_index.saturating_add(index), section);
-            }
-            existing_playlist
-                .media_parts
-                .append(&mut playlist.media_parts);
-        }
-    } else {
-        streams.push(stream);
-    }
-}
-
-fn stream_identity(stream: &Stream) -> String {
-    format!(
-        "{:?}|{:?}|{:?}",
-        stream.group_id, stream.resolution, stream.media_type
-    )
-}
-
 fn has_addressing(node: roxmltree::Node<'_, '_>) -> bool {
     ["SegmentList", "SegmentBase", "SegmentTemplate"]
         .iter()
@@ -896,9 +828,23 @@ fn segment_base_for<'a>(
     })
 }
 
-fn dash_group_id(representation: roxmltree::Node<'_, '_>) -> Option<String> {
+fn volume_adjust<'a>(
+    rep: roxmltree::Node<'a, 'a>,
+    adaptation: roxmltree::Node<'a, 'a>,
+) -> Option<&'a str> {
+    [rep, adaptation]
+        .into_iter()
+        .filter_map(|n| attr(n, "volumeAdjust"))
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
+fn dash_group_id(
+    representation: roxmltree::Node<'_, '_>,
+    adaptation: roxmltree::Node<'_, '_>,
+) -> Option<String> {
     let mut id = attr(representation, "id").map(str::to_string)?;
-    if let Some(volume_adjust) = attr(representation, "volumeAdjust") {
+    if let Some(volume_adjust) = volume_adjust(representation, adaptation) {
         id.push('-');
         id.push_str(volume_adjust);
     }
@@ -1148,33 +1094,49 @@ fn extension_from_mime(mime_type: Option<&str>, forces_subtitle_role: bool) -> O
     mime_type.and_then(|value| value.split('/').nth(1).map(str::to_string))
 }
 
-#[derive(Clone, Copy)]
-struct ParsedRole {
-    value: RoleType,
-    forces_subtitle_media_type: bool,
-}
-
-fn role_type(node: roxmltree::Node<'_, '_>) -> Option<ParsedRole> {
-    let role = first_child(node, "Role")?;
-    let value = attr(role, "value")?;
-    parse_role_value(value)
-}
-
-fn parse_role_value(value: &str) -> Option<ParsedRole> {
-    if let Some(role) = RoleType::parse_enum_token(value) {
-        return Some(ParsedRole {
-            value: role,
-            forces_subtitle_media_type: role == RoleType::Subtitle,
-        });
+fn track_roles(
+    rep: roxmltree::Node<'_, '_>,
+    adaptation: roxmltree::Node<'_, '_>,
+    media: Option<MediaType>,
+) -> (Option<RoleType>, Vec<RoleType>) {
+    const SCHEME: &str = "urn:mpeg:dash:role:2011";
+    let mut roles = Vec::new();
+    for n in [rep, adaptation] {
+        for tag in children(n, "Role") {
+            if attr(tag, "schemeIdUri").is_some_and(|v| !v.is_empty() && v != SCHEME) {
+                continue;
+            }
+            if let Some(value) = attr(tag, "value").map(str::trim)
+                && value.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+                && let Some(role) = RoleType::parse_enum_token(&value.replace('-', ""))
+                && !roles.contains(&role)
+            {
+                roles.push(role);
+            }
+        }
+        if media == Some(MediaType::Audio)
+            && !roles.contains(&RoleType::Description)
+            && children(n, "Accessibility").any(|a| {
+                matches!(
+                    (attr(a, "schemeIdUri"), attr(a, "value").map(str::trim)),
+                    (Some("urn:tva:metadata:cs:AudioPurposeCS:2007"), Some("1"))
+                        | (Some(SCHEME), Some("description"))
+                )
+            })
+        {
+            roles.push(RoleType::Description);
+        }
     }
-    if value.contains('-') {
-        let role = RoleType::parse_enum_token(&value.replace('-', ""))?;
-        return Some(ParsedRole {
-            value: role,
-            forces_subtitle_media_type: role == RoleType::ForcedSubtitle,
-        });
-    }
-    None
+    let primary = [
+        RoleType::ForcedSubtitle,
+        RoleType::Subtitle,
+        RoleType::Description,
+    ]
+    .into_iter()
+    .find(|r| roles.contains(r))
+    .or_else(|| roles.iter().copied().find(|r| *r != RoleType::Main))
+    .or_else(|| roles.first().copied());
+    (primary, roles)
 }
 
 fn resolution(representation: roxmltree::Node<'_, '_>) -> Option<String> {
@@ -1234,8 +1196,8 @@ fn replace_template(
         .replace("$Bandwidth$", bandwidth);
     if let Some(number) = number {
         value = value.replace("$Number$", &number.to_string());
-        while let Some(replaced) = replace_formatted_number_token_once(&value, number) {
-            value = replaced;
+        if value.contains("$Number%") {
+            value = format_numbers(&value, number);
         }
     }
     if let Some(time) = time {
@@ -1244,21 +1206,41 @@ fn replace_template(
     value
 }
 
-fn replace_formatted_number_token_once(input: &str, value: i64) -> Option<String> {
-    let needle = "$Number%";
-    let start = input.find(needle)?;
-    let width_start = start + needle.len();
-    let rest = input.get(width_start..)?;
-    let width_end_rel = rest.find("d$")?;
-    let width_text = rest.get(..width_end_rel).unwrap_or_default();
-    let width = width_text
-        .trim_start_matches('0')
-        .parse::<usize>()
-        .unwrap_or(0);
-    let token_end = width_start + width_end_rel + 2;
-    let before = input.get(..start).unwrap_or_default();
-    let after = input.get(token_end..).unwrap_or_default();
-    Some(format!("{before}{value:0width$}{after}"))
+fn format_numbers(mut input: &str, number: i64) -> String {
+    let mut out = String::with_capacity(input.len());
+    while let Some((before, rest)) = input.split_once("$Number%") {
+        out.push_str(before);
+        let Some((spec, after)) = rest.split_once('$') else {
+            out.push_str("$Number%");
+            out.push_str(rest);
+            return out;
+        };
+        let Some((code, width)) = spec
+            .as_bytes()
+            .split_last()
+            .and_then(|(code, width)| {
+                Some((
+                    *code,
+                    std::str::from_utf8(width).ok()?.parse::<usize>().ok()?,
+                ))
+            })
+            .filter(|(c, w)| *w <= 64 && matches!(c, b'd' | b'x' | b'X'))
+        else {
+            out.push_str("$Number%");
+            out.push_str(spec);
+            out.push('$');
+            input = after;
+            continue;
+        };
+        out.push_str(&match code {
+            b'x' => format!("{number:0width$x}"),
+            b'X' => format!("{number:0width$X}"),
+            _ => format!("{number:0width$}"),
+        });
+        input = after;
+    }
+    out.push_str(input);
+    out
 }
 
 fn extend_base_url(node: roxmltree::Node<'_, '_>, base_url: &str) -> String {

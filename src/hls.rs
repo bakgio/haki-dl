@@ -385,7 +385,7 @@ impl HlsParser {
                 continue;
             }
             if let Some(value) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
-                playlist.target_duration = Some(parse_manifest_f64(value, "HLS target duration")?);
+                playlist.target_duration = segment_duration(value).filter(|v| *v > 0.0);
             } else if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
                 segment_index = parse_i64(value.trim(), "HLS media sequence")?;
             } else if let Some(value) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
@@ -419,13 +419,14 @@ impl HlsParser {
                 }
                 last_key_line = line.to_string();
             } else if let Some(value) = line.strip_prefix("#EXTINF:") {
-                let (duration, title) = parse_extinf(value)?;
-                pending_segment.duration = duration;
-                pending_segment.title = title;
+                pending_segment.duration =
+                    segment_duration(value.split(',').next().unwrap_or_default()).unwrap_or(-1.0);
                 pending_segment.index = segment_index;
                 apply_encryption(&mut pending_segment, &current_encryption, segment_index);
                 expect_segment = true;
-                segment_index += 1;
+                segment_index = segment_index
+                    .checked_add(1)
+                    .ok_or_else(|| Error::protocol("HLS sequence overflow"))?;
             } else if line.starts_with("#EXT-X-ENDLIST") {
                 if !current_segments.is_empty() {
                     parts.push(MediaPart {
@@ -488,6 +489,26 @@ impl HlsParser {
             parts.push(MediaPart {
                 media_segments: current_segments,
             });
+        }
+        let segments = || parts.iter().flat_map(|p| &p.media_segments);
+        if segments().any(|s| s.duration < 0.0) {
+            let estimate = playlist
+                .target_duration
+                .or_else(|| segments().map(|s| s.duration).find(|d| *d > 0.0))
+                .ok_or_else(|| {
+                    Error::protocol("invalid HLS segment duration and no valid fallback")
+                })?;
+            for s in parts
+                .iter_mut()
+                .flat_map(|p| &mut p.media_segments)
+                .filter(|s| s.duration < 0.0)
+            {
+                s.duration = estimate;
+            }
+            config.push_diagnostic(
+                LogLevel::Warn,
+                "Invalid HLS segment durations were estimated from the playlist. Recording duration may be approximate.",
+            );
         }
         playlist.media_parts = parts;
         playlist.is_live = !is_endlist;
@@ -678,10 +699,10 @@ fn default_iv(segment_index: i64) -> Vec<u8> {
     value.to_be_bytes().to_vec()
 }
 
-fn parse_extinf(value: &str) -> Result<(f64, Option<String>)> {
-    let (duration, _) = value.split_once(',').unwrap_or((value, ""));
-    let duration = parse_manifest_f64(duration, "#EXTINF duration")?;
-    Ok((duration, None))
+fn segment_duration(value: &str) -> Option<f64> {
+    parse_manifest_f64(value, "HLS duration")
+        .ok()
+        .filter(|v| (0.0..=i64::MAX as f64 / 10_000_000.0).contains(v))
 }
 
 fn parse_i64(value: &str, field: &str) -> Result<i64> {

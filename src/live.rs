@@ -106,7 +106,7 @@ impl SourceIdentity {
                 .as_deref()
                 .and_then(crate::datetime::parse_manifest_timestamp)
                 .map(|t| t.unix_millis);
-            if hls && time.is_some() && self.time.is_some() && self.time != time {
+            if time.is_some() && self.time.is_some() && self.time != time {
                 continue;
             }
             if (hls || self.template.is_none()) && s.index == self.index {
@@ -214,6 +214,16 @@ pub struct LiveOptionEffects {
 
 /// Synchronizes streams by trimming each stream to the live startup window.
 pub fn sync_live_startup_windows(streams: &mut [Stream], take_last_count: i32) {
+    for s in streams.iter_mut() {
+        if let Some(p) = s.playlist.as_mut().filter(|p| p.media_parts.len() > 1) {
+            let media_segments = p
+                .media_parts
+                .drain(..)
+                .flat_map(|p| p.media_segments)
+                .collect();
+            p.media_parts.push(crate::MediaPart { media_segments });
+        }
+    }
     let active_indices = streams
         .iter()
         .enumerate()
@@ -262,94 +272,44 @@ pub fn sync_live_startup_windows(streams: &mut [Stream], take_last_count: i32) {
     }
 
     trim_live_take_window(streams, &active_indices, take_last_count);
+    for stream in streams {
+        if let Some(p) = stream.playlist.as_mut() {
+            p.select_initialization();
+        }
+    }
 }
 
-/// Trim each live rendition to the segment covering the requested start.
-/// Validate every rendition before mutating any of them.
-pub fn apply_catchup(streams: &mut [Stream], start: crate::LiveCatchup) -> Result<()> {
-    let mut offsets = Vec::new();
-    for stream in streams.iter() {
-        let playlist = stream
-            .playlist
-            .as_ref()
-            .filter(|p| p.is_live)
-            .ok_or_else(|| crate::Error::config("catch-up requires a live playlist"))?;
-        let duration = playlist.total_duration();
-        let mut elapsed = 0.0;
-        let mut anchor = None;
-        for segment in playlist.media_parts.iter().flat_map(|p| &p.media_segments) {
-            if let Some(ms) = segment
-                .program_date_time
-                .as_deref()
-                .and_then(crate::datetime::parse_manifest_timestamp_millis)
-            {
-                anchor = Some(ms as f64 / 1000.0 - elapsed);
-                break;
-            }
-            elapsed += segment.duration;
-        }
-        let offset = match start {
-            crate::LiveCatchup::Lookback(d) => duration - d.as_secs_f64(),
-            crate::LiveCatchup::Timestamp(ms) => {
-                ms as f64 / 1000.0
-                    - anchor.ok_or_else(|| {
-                        crate::Error::config("catch-up timestamp requires manifest timing")
-                    })?
-            }
-        };
-        if !duration.is_finite() || offset < -0.000_1 || offset >= duration {
-            return Err(crate::Error::config(
-                "catch-up start outside the available live window",
-            ));
-        }
-        offsets.push(offset);
-    }
-    for (stream, offset) in streams.iter_mut().zip(offsets) {
-        if let Some(p) = stream.playlist.as_mut() {
-            let mut end = 0.0;
-            let mut skipped = 0.0;
-            for part in &mut p.media_parts {
-                part.media_segments.retain(|segment| {
-                    end += segment.duration;
-                    if end <= offset + 0.000_001 {
-                        skipped = end;
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-            p.media_parts.retain(|part| !part.media_segments.is_empty());
-            p.select_initialization();
-            stream.skipped_duration = Some(skipped);
-        }
-    }
-    Ok(())
-}
+pub(crate) mod catchup;
+pub(crate) mod recovery;
+pub use catchup::apply_catchup;
 
 /// Computes the live playlist refresh wait in seconds.
 pub fn compute_live_wait_seconds(streams: &[Stream], override_wait: Option<i32>) -> u32 {
     if let Some(value) = override_wait {
         return u32::try_from(value.max(1)).unwrap_or(1);
     }
-    let min_duration = streams
-        .iter()
-        .filter_map(|stream| stream.playlist.as_ref())
-        .filter_map(|playlist| playlist.media_parts.first())
-        .map(|part| {
-            part.media_segments
-                .iter()
-                .map(|segment| segment.duration)
-                .sum::<f64>()
+    let playlists = streams.iter().filter_map(|s| s.playlist.as_ref());
+    if let Some(period) = playlists
+        .clone()
+        .filter_map(|p| {
+            p.sections
+                .values()
+                .next_back()?
+                .period
+                .as_ref()?
+                .minimum_update_period
         })
-        .filter(|value| *value > 0.0)
-        .fold(None, |acc: Option<f64>, value| match acc {
-            Some(current) => Some(current.min(value)),
-            None => Some(value),
-        })
-        .unwrap_or(6.0);
-    let wait = (min_duration / 2.0).floor() as i64 - 2;
-    wait.max(1) as u32
+        .filter(|v| v.is_finite() && *v > 0.)
+        .reduce(f64::min)
+    {
+        return period.ceil().clamp(1., 15.) as u32;
+    }
+    playlists
+        .filter(|p| !p.media_parts.is_empty())
+        .map(|p| p.total_duration())
+        .filter(|d| d.is_finite())
+        .reduce(f64::min)
+        .map_or(5, |d| ((d / 2.).floor() - 2.).clamp(1., 15.) as u32)
 }
 
 /// Applies live-mode option side effects.
@@ -454,7 +414,10 @@ pub fn filter_new_live_segments(
             .and_then(parse_manifest_timestamp_seconds)
             .unwrap_or_default();
     }
+    let mut boundaries = std::collections::BTreeMap::new();
+    let mut previous_boundary = None;
     for (i, segment) in new_segments.iter_mut().enumerate() {
+        let section = playlist.sections.range(..=segment.index).next_back();
         if (state.refreshed_segments != 0 || i != 0) && segment.index <= state.max_index {
             segment.index = state
                 .max_index
@@ -462,6 +425,12 @@ pub fn filter_new_live_segments(
                 .ok_or_else(|| Error::live("live recording index overflow"))?;
         }
         state.max_index = segment.index;
+        if let Some((&key, section)) = section
+            && previous_boundary != Some(key)
+        {
+            boundaries.insert(segment.index, section.clone());
+            previous_boundary = Some(key);
+        }
     }
     state.tracking.refreshed = state
         .refreshed_duration()
@@ -477,6 +446,10 @@ pub fn filter_new_live_segments(
     }
     part.media_segments = new_segments.clone();
     playlist.media_parts.truncate(1);
+    if !boundaries.is_empty() {
+        playlist.sections = boundaries;
+        playlist.select_initialization();
+    }
     events.push(ProgressEvent::LiveRefresh {
         stream_id: None,
         label: None,

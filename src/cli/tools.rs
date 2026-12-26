@@ -1,16 +1,17 @@
 //! Local file utilities. Work on a private staging file and install only on success.
-use crate::session::{find_runtime_tool, write_ffmpeg_concat_list};
+mod doctor;
+mod inputs;
+use crate::session::write_ffmpeg_concat_list;
 use crate::{Error, FfmpegConcatMode, Result};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use std::process::{ExitCode, Stdio};
 use tokio::process::Command;
 
 pub(super) fn is_command(name: &str) -> bool {
     matches!(name, "doctor" | "concat" | "merge" | "mux")
 }
 
-pub(super) async fn dispatch(tokens: &[String]) -> Option<Result<()>> {
+pub(super) async fn dispatch(tokens: &[String]) -> Option<Result<ExitCode>> {
     let (name, args) = tokens.split_first()?;
     if !is_command(name) {
         return None;
@@ -25,8 +26,16 @@ pub(super) async fn dispatch(tokens: &[String]) -> Option<Result<()>> {
             );
         } else {
             println!(
-                "haki-dl {name} -i FILE [-i FILE ...] -o OUTPUT [--input-dir DIR --pattern GLOB] [--dry-run] [--overwrite]"
+                "haki-dl {name} -i FILE_OR_DIR [-i FILE_OR_DIR ...] -o OUTPUT [--pattern GLOB] [--dry-run] [--overwrite]"
             );
+            println!(
+                "Use --input and --output for -i and -o, or --input-dir DIR for one directory."
+            );
+            if name != "concat" {
+                println!(
+                    "Choose MP4, M4A, MKV or TS output. Override FFmpeg with --ffmpeg-binary-path PATH."
+                );
+            }
             if name == "merge" {
                 println!("Choose --ffmpeg-concat-mode LOCAL_HTTP, PROTOCOL or DEMUXER");
             }
@@ -35,21 +44,24 @@ pub(super) async fn dispatch(tokens: &[String]) -> Option<Result<()>> {
                     "Add a track with -i path=FILE:lang=CODE:name=TITLE. Use --auto-subtitle-fix false to disable MP4 subtitle conversion."
                 );
                 println!(
-                    "Choose --muxer ffmpeg or mkvmerge and optionally --title TITLE and --mux-import OPTIONS"
+                    "Choose --muxer ffmpeg or mkvmerge and optionally --mkvmerge-binary-path PATH, --title TITLE and --mux-import OPTIONS"
                 );
             }
         }
         println!("Use --config FILE or --no-config to control saved defaults.");
-        return Some(Ok(()));
+        println!(
+            "Display options include --help, --ui-language LANG, --force-ansi-console and --no-ansi-color."
+        );
+        return Some(Ok(ExitCode::SUCCESS));
     }
     let args = match common_options(args) {
         Ok(a) => a,
         Err(e) => return Some(Err(e)),
     };
     Some(if name == "doctor" {
-        doctor(&args).await
+        doctor::run(&args).await
     } else {
-        process(name, &args).await
+        process(name, &args).await.map(|()| ExitCode::SUCCESS)
     })
 }
 
@@ -91,155 +103,70 @@ fn next(args: &mut std::slice::Iter<'_, String>) -> Result<String> {
         .ok_or_else(|| Error::config("missing tool option value"))
 }
 
-async fn doctor(args: &[String]) -> Result<()> {
-    let mut args = args.iter();
-    let mut json = false;
-    let mut timeout = 5u64;
-    let mut engine = crate::DecryptionEngine::Mp4decrypt;
-    let mut decrypt_binary = None;
-    let mut binaries = [
-        ("ffmpeg", None),
-        ("mkvmerge", None),
-        ("mp4decrypt", None),
-        ("shaka-packager", None),
-    ];
-    while let Some(opt) = args.next() {
-        match opt.as_str() {
-            "--json" => json = true,
-            "--decryption-engine" => engine = super::parse_decryption_engine(&next(&mut args)?)?,
-            "--decryption-binary-path" => decrypt_binary = Some(PathBuf::from(next(&mut args)?)),
-            "--tool-timeout" => {
-                timeout = next(&mut args)?
-                    .parse()
-                    .ok()
-                    .filter(|v| *v > 0)
-                    .ok_or_else(|| Error::config("expected positive seconds"))?
-            }
-            "--ffmpeg-binary-path" => binaries[0].1 = Some(PathBuf::from(next(&mut args)?)),
-            "--mkvmerge-binary-path" => binaries[1].1 = Some(PathBuf::from(next(&mut args)?)),
-            _ => return Err(Error::config("unknown doctor option")),
+// FFmpeg numbers output streams, so a single input can shift every subsequent index.
+async fn map_tracks(
+    cmd: &mut Command,
+    program: &Path,
+    paths: &[PathBuf],
+    imports: &[crate::mux::MuxImport],
+    audio_only: bool,
+) -> Result<()> {
+    let mut index = 0;
+    for (i, path) in paths
+        .iter()
+        .chain(imports.iter().map(|v| &v.path))
+        .enumerate()
+    {
+        let import = i.checked_sub(paths.len()).and_then(|n| imports.get(n));
+        if imports.is_empty() {
+            cmd.arg("-map").arg(if audio_only {
+                format!("{i}:a?")
+            } else {
+                i.to_string()
+            });
+            continue;
         }
-    }
-    if let Some(path) = decrypt_binary {
-        let index = match engine {
-            crate::DecryptionEngine::Ffmpeg => 0,
-            crate::DecryptionEngine::Mp4decrypt => 2,
-            crate::DecryptionEngine::ShakaPackager => 3,
-            crate::DecryptionEngine::Mp4forge => {
-                return Err(Error::config("mp4forge does not use a binary path"));
+        let infos = crate::media_info::probe_ffmpeg_media_infos(
+            program,
+            &tokio::fs::canonicalize(path).await?,
+        )
+        .await?;
+        let mut mapped = 0;
+        for (kind, spec) in [("Video", "v"), ("Audio", "a"), ("Subtitle", "s")] {
+            if audio_only && spec != "a" {
+                continue;
             }
-        };
-        binaries[index].1 = Some(path);
-    }
-    let mut results = vec![("mp4forge", cfg!(feature = "mp4forge"))];
-    for (name, path) in binaries {
-        let aliases = if name == "shaka-packager" {
-            vec![name, "shaka_packager", "packager"]
-        } else {
-            vec![name]
-        };
-        let path = match path {
-            Some(p) => Some(p),
-            None => find_runtime_tool(&aliases).await,
-        };
-        let available = if let Some(path) = path {
-            let mut probe = Command::new(path);
-            probe
-                .kill_on_drop(true)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .arg(match name {
-                    "ffmpeg" => "-version",
-                    "mp4decrypt" => "--help",
-                    _ => "--version",
-                });
-            matches!(tokio::time::timeout(Duration::from_secs(timeout),probe.status()).await,Ok(Ok(status)) if status.success() || (name=="mp4decrypt" && status.code()==Some(1)))
-        } else {
-            false
-        };
-        results.push((name, available));
-    }
-    if json {
-        let fields = results
-            .iter()
-            .map(|(name, ok)| format!("\"{name}\":{ok}"))
-            .collect::<Vec<_>>();
-        println!("{{{}}}", fields.join(","));
-    } else {
-        for (name, ok) in results {
-            println!("{name}  {}", if ok { "available" } else { "unavailable" });
+            let count = infos
+                .iter()
+                .filter(|v| v.media_type.as_deref() == Some(kind))
+                .count();
+            if count == 0 {
+                continue;
+            }
+            cmd.arg("-map").arg(format!("{i}:{spec}"));
+            for _ in 0..count {
+                let key = format!("-metadata:s:{index}");
+                if let Some(lang) = import.and_then(|v| v.language.as_ref()) {
+                    cmd.arg(&key).arg(format!(
+                        "language={}",
+                        crate::mux::convert_language_code(lang)
+                    ));
+                }
+                if let Some(label) = import.and_then(|v| v.name.as_ref()) {
+                    cmd.arg(&key)
+                        .arg(format!("title={label}"))
+                        .arg(&key)
+                        .arg(format!("handler_name={label}"));
+                }
+                index += 1;
+                mapped += 1;
+            }
+        }
+        if mapped == 0 && (!audio_only || import.is_some()) {
+            return Err(Error::mux("input has no compatible media streams"));
         }
     }
     Ok(())
-}
-
-async fn directory(dir: &Path, pattern: Option<&str>) -> Result<Vec<PathBuf>> {
-    let regex = pattern
-        .map(|s| {
-            regex::Regex::new(&format!(
-                "^{}$",
-                regex::escape(s).replace("\\*", ".*").replace("\\?", ".")
-            ))
-        })
-        .transpose()
-        .map_err(|_| Error::config("invalid input pattern"))?;
-    let mut inputs = Vec::new();
-    let mut entries = tokio::fs::read_dir(dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if !entry.file_type().await?.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let name = entry.file_name();
-        let extension = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if regex.as_ref().map_or(
-            {
-                matches!(
-                    extension.as_str(),
-                    "ts" | "m4s" | "mp4" | "m4a" | "mov" | "mkv" | "srt" | "vtt" | "aac" | "webm"
-                )
-            },
-            |r| r.is_match(&name.to_string_lossy()),
-        ) {
-            inputs.push(path);
-        }
-    }
-    inputs.sort_by_cached_key(|p| {
-        let name = p
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        let init =
-            name.starts_with("init.") || name.contains("_init.") || name.starts_with("init-");
-        let mut parts = Vec::new();
-        let mut remaining = name.as_str();
-        while let Some(c) = remaining.as_bytes().first() {
-            let numeric = c.is_ascii_digit();
-            let end = remaining
-                .bytes()
-                .position(|v| v.is_ascii_digit() != numeric)
-                .unwrap_or(remaining.len());
-            let (piece, tail) = remaining.split_at(end);
-            let value = if numeric {
-                piece.trim_start_matches('0')
-            } else {
-                piece
-            };
-            parts.push((usize::from(numeric) * value.len(), value.to_string()));
-            remaining = tail;
-        }
-        (!init, parts, name, p.clone())
-    });
-    if inputs.is_empty() {
-        return Err(Error::config("no matching files in input directory"));
-    }
-    Ok(inputs)
 }
 
 async fn process(name: &str, args: &[String]) -> Result<()> {
@@ -301,9 +228,10 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         if !files.is_empty() {
             return Err(Error::config("choose -i or --input-dir"));
         }
-        files = directory(&dir, pattern.as_deref()).await?;
-    } else if pattern.is_some() {
-        return Err(Error::config("--pattern needs --input-dir"));
+        if !tokio::fs::metadata(&dir).await?.is_dir() {
+            return Err(Error::config("expected an input directory"));
+        }
+        files.push(dir);
     }
     if files.is_empty() && imports.is_empty() {
         return Err(Error::config("at least one input is required"));
@@ -327,15 +255,12 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
     } else {
         None
     };
-    let mut paths = Vec::new();
-    for file in files {
-        if file.is_dir() {
-            paths.extend(directory(&file, None).await?);
-        } else {
-            paths.push(file);
-        }
+    let ext = inputs::extension(&out);
+    if name != "concat" && !matches!(ext.as_str(), "mp4" | "m4a" | "mkv" | "ts") {
+        return Err(Error::config("expected MP4, M4A, MKV or TS output"));
     }
-    for p in paths.iter().chain(imports.iter().map(|i| &i.path)) {
+    let plan = inputs::Plan::resolve(files, name, pattern.as_deref()).await?;
+    for p in plan.sources.iter().chain(imports.iter().map(|i| &i.path)) {
         if !tokio::fs::metadata(p).await?.is_file() {
             return Err(Error::config("expected a regular file"));
         }
@@ -346,7 +271,7 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
     if dry {
         println!(
             "{name} {} inputs -> {}",
-            paths.len() + imports.len(),
+            plan.groups.len() + imports.len(),
             out.display()
         );
         return Ok(());
@@ -357,6 +282,8 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     tokio::fs::create_dir_all(parent).await?;
     let temp = tempfile::tempdir_in(parent)?;
+    let demux = plan.demux;
+    let paths = plan.materialize(temp.path(), name == "mux").await?;
     let target = temp.path().join(
         out.file_name()
             .ok_or_else(|| Error::config("output file name required"))?,
@@ -366,7 +293,7 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
     } else {
         let mkv = muxer == "mkvmerge";
         let program = if mkv { mkvmerge } else { ffmpeg }.unwrap_or_else(|| PathBuf::from(&muxer));
-        let mut cmd = Command::new(program);
+        let mut cmd = Command::new(&program);
         cmd.kill_on_drop(true).stdin(Stdio::null());
         let mut server = None;
         if mkv {
@@ -375,18 +302,10 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
             cmd.args(["-nostdin", "-loglevel", "error"]);
         }
         if name == "merge" {
-            let strategy = mode.unwrap_or_else(|| {
-                if paths.len() > 1
-                    && paths.iter().all(|p| {
-                        p.extension().is_some_and(|e| {
-                            e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mkv")
-                        })
-                    })
-                {
-                    FfmpegConcatMode::Demuxer
-                } else {
-                    FfmpegConcatMode::LocalHttp
-                }
+            let strategy = mode.unwrap_or(if demux {
+                FfmpegConcatMode::Demuxer
+            } else {
+                FfmpegConcatMode::LocalHttp
             });
             match strategy {
                 FfmpegConcatMode::LocalHttp => {
@@ -410,7 +329,7 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
                     cmd.arg("-i").arg(format!("concat:{}", names.join("|")));
                 }
             }
-            cmd.args(["-map", "0"]);
+            cmd.args(["-map", if ext == "m4a" { "0:a" } else { "0" }]);
         } else {
             for path in &paths {
                 if !mkv {
@@ -432,19 +351,7 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
                 cmd.arg(tokio::fs::canonicalize(&import.path).await?);
             }
             if !mkv {
-                for i in 0..paths.len() + imports.len() {
-                    cmd.arg("-map").arg(i.to_string());
-                }
-                for (i, import) in imports.iter().enumerate() {
-                    if let Some(lang) = &import.language {
-                        cmd.arg(format!("-metadata:s:{}", paths.len() + i))
-                            .arg(format!("language={lang}"));
-                    }
-                    if let Some(label) = &import.name {
-                        cmd.arg(format!("-metadata:s:{}", paths.len() + i))
-                            .arg(format!("title={label}"));
-                    }
-                }
+                map_tracks(&mut cmd, &program, &paths, &imports, ext == "m4a").await?;
             }
             if let Some(t) = title {
                 if mkv {
@@ -471,6 +378,9 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         if !status.success() {
             return Err(Error::mux("local media process failed"));
         }
+    }
+    if tokio::fs::metadata(&target).await?.len() == 0 {
+        return Err(Error::mux("local media output is empty"));
     }
     if overwrite {
         tokio::fs::rename(&target, &out).await?;

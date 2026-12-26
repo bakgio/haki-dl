@@ -26,7 +26,9 @@
 //!
 //! Inspect a recording with `--vod-list-parts`, then use `--vod-drop-parts 0,2-4`
 //! to exclude sections across tracks. For live streams, `--live-catchup 00:02:00`
-//! starts two minutes back within the available window.
+//! starts two minutes back within the available window. Catch-up requires
+//! reliable timestamps. With a recording limit the end stays fixed across
+//! refreshes. Whole segments that overlap the requested interval are kept.
 //!
 //! # Local files
 //!
@@ -34,6 +36,13 @@
 //! `merge` to combine ordered segments with FFmpeg, or `mux` to package tracks.
 //! Preview file operations with `--dry-run`. Existing files are protected unless
 //! you pass `--overwrite`. Each command supports `--help`.
+//!
+//! Directory inputs use natural file order. Use `-i DIR --pattern "*.ts"`
+//! to choose files explicitly. Automatic discovery includes subtitles for
+//! muxing and recognizes numbered track folders with one recording part.
+//! Multi-part recordings need manifest timing information. Use the original
+//! manifest or select one part. A failed required or explicitly configured
+//! tool probe makes `doctor` exit unsuccessfully, including in JSON mode.
 
 mod defaults;
 mod tools;
@@ -1017,7 +1026,7 @@ where
     };
     if let Some(result) = tools::dispatch(&tokens).await {
         return match result {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(code) => code,
             Err(error) => {
                 render_standalone_cli_error(&error, detected_language);
                 ExitCode::from(2)

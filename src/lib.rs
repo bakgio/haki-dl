@@ -18,7 +18,15 @@
 //!
 //! Finite HTTP downloads with a strong entity tag and known size can keep a
 //! hidden partial file on interruption. A retry appends only after the server
-//! confirms the same entity and exact remaining byte range.
+//! confirms the same entity and exact remaining byte range. Large transfers
+//! may read ranges concurrently and commit them in order. A server that
+//! ignores the range probe can continue on the original connection.
+//!
+//! Live sessions poll the playlist while downloading. A temporarily missing
+//! segment near the live edge gets a short publication window. If media
+//! expires, the session keeps the available media and reports an
+//! [incomplete recording](Error::Live). When recording multiple IPTV channels,
+//! one failed channel does not cancel the remaining selections.
 //!
 //! # Updating existing integrations
 //!

@@ -1,4 +1,5 @@
 //! Staging and resumption of finite HTTP transfers with strong entity tags.
+pub(crate) mod blocks;
 use crate::error::{Error, Result};
 use crate::http::apply_request_headers;
 use md5::{Digest, Md5};
@@ -13,8 +14,17 @@ pub(crate) struct Transfer {
     pub total: Option<u64>,
 }
 
+// reqwest's size hint shrinks when the probe consumes a prefix. A retained
+// identity Content-Length still describes the complete response body.
+pub(crate) fn length(response: &Response) -> Option<u64> {
+    response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse().ok())
+}
+
 fn extent(response: &Response) -> Option<(u64, u64, u64)> {
-    let len = response.content_length()?.checked_sub(1)?;
+    let len = length(response)?.checked_sub(1)?;
     if response.status() == 200 {
         return Some((0, len, len + 1));
     }
@@ -110,7 +120,7 @@ impl Transfer {
             file: Some(file),
             checkpoint: None,
             offset: 0,
-            total: response.content_length(),
+            total: length(&response),
         };
         if resumable
             && let Some(tag) = strong_tag(&response)

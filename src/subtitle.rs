@@ -432,9 +432,14 @@ pub async fn extract_ttml_from_files(
     let mut documents = Vec::with_capacity(paths.len());
     for (index, path) in paths.iter().enumerate() {
         let text = tokio::fs::read_to_string(path).await?;
-        documents.push(shift_ttml_document(&text, segment_time_ms, index)?);
+        documents.push((text, segment_time_ms.saturating_mul(index as i64)));
     }
-    extract_ttml_documents(&documents, base_timestamp_ms)
+    timed_documents(
+        documents
+            .iter()
+            .map(|(doc, offset)| (doc.as_str(), *offset)),
+        base_timestamp_ms,
+    )
 }
 
 /// Extracts STPP/TTML documents from MP4 media segment bytes.
@@ -453,11 +458,16 @@ pub fn extract_stpp_from_segments(
         for payload in mdats {
             let text = String::from_utf8_lossy(&payload);
             for doc in split_ttml_documents(&text)? {
-                documents.push(shift_ttml_document(&doc, segment_time_ms, index)?);
+                documents.push((doc, segment_time_ms.saturating_mul(index as i64)));
             }
         }
     }
-    extract_ttml_documents(&documents, base_timestamp_ms)
+    timed_documents(
+        documents
+            .iter()
+            .map(|(doc, offset)| (doc.as_str(), *offset)),
+        base_timestamp_ms,
+    )
 }
 
 /// Extracts STPP/TTML documents from MP4 media segment files.
@@ -478,14 +488,25 @@ pub fn extract_ttml_documents(
     documents: &[String],
     base_timestamp_ms: i64,
 ) -> Result<WebVttSubtitle> {
+    timed_documents(
+        documents.iter().map(|doc| (doc.as_str(), 0)),
+        base_timestamp_ms,
+    )
+}
+
+fn timed_documents<'a>(
+    documents: impl Iterator<Item = (&'a str, i64)>,
+    base_timestamp_ms: i64,
+) -> Result<WebVttSubtitle> {
     let mut final_subs: Vec<TtmlSub> = Vec::new();
-    for document in documents {
+    for (document, offset) in documents {
         if !document.contains("<tt") {
             continue;
         }
         let document_text = repaired_ttml_document(document);
         let parsed = roxmltree::Document::parse(document_text.as_ref())
             .map_err(|error| Error::subtitle(format!("invalid TTML XML: {error}")))?;
+        let clock = TtmlClock::read(parsed.root_element())?;
         let image_map = collect_ttml_images(&parsed);
         let paragraph_nodes = collect_ttml_paragraphs(&parsed);
         for node in paragraph_nodes {
@@ -500,8 +521,14 @@ pub fn extract_ttml_documents(
                 continue;
             }
             let sub = TtmlSub {
-                begin,
-                end,
+                begin: clock
+                    .parse(&begin)?
+                    .checked_add(offset)
+                    .ok_or_else(invalid_time)?,
+                end: clock
+                    .parse(&end)?
+                    .checked_add(offset)
+                    .ok_or_else(invalid_time)?,
                 region,
                 contents,
             };
@@ -519,7 +546,7 @@ pub fn extract_ttml_documents(
         }
     }
 
-    let mut grouped: Vec<((String, String), Vec<String>)> = Vec::new();
+    let mut grouped: Vec<((i64, i64), Vec<String>)> = Vec::new();
     for sub in final_subs {
         let key = (sub.begin, sub.end);
         if let Some((_, contents)) = grouped
@@ -535,8 +562,8 @@ pub fn extract_ttml_documents(
     let mut cues = Vec::new();
     for ((begin, end), payloads) in grouped {
         cues.push(SubtitleCue {
-            start_ms: parse_timestamp_ms(&begin)?,
-            end_ms: parse_timestamp_ms(&end)?,
+            start_ms: begin,
+            end_ms: end,
             payload: payloads.join(NEWLINE),
             settings: String::new(),
         });
@@ -632,20 +659,18 @@ fn remove_vtt_class_tags(text: &str) -> Result<String> {
 fn parse_timestamp_ms(value: &str) -> Result<i64> {
     let value = value.trim().replace(',', ".");
     if let Some(seconds) = value.strip_suffix('s') {
-        let seconds = seconds
-            .parse::<f64>()
-            .map_err(|_| Error::subtitle("invalid subtitle seconds timestamp"))?;
-        return Ok((seconds * 1000.0).round() as i64);
+        return seconds_ms(seconds.parse().map_err(|_| invalid_time())?);
     }
     let (time_part, millis) = match value.split_once('.') {
         Some((left, right)) => {
-            let mut fraction = right.to_string();
-            while fraction.len() < 3 {
-                fraction.push('0');
+            if right.is_empty() || !right.bytes().all(|v| v.is_ascii_digit()) {
+                return Err(invalid_time());
             }
-            let millis = fraction
-                .parse::<i64>()
-                .map_err(|_| Error::subtitle("invalid subtitle millisecond timestamp"))?;
+            let millis = right
+                .bytes()
+                .chain(std::iter::repeat(b'0'))
+                .take(3)
+                .fold(0_i64, |n, b| n * 10 + i64::from(b - b'0'));
             (left, millis)
         }
         None => (value.as_str(), 0),
@@ -1017,8 +1042,8 @@ fn add_signed_u64(value: u64, offset: i64) -> Result<u64> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TtmlSub {
-    begin: String,
-    end: String,
+    begin: i64,
+    end: i64,
     region: String,
     contents: Vec<String>,
 }
@@ -1032,36 +1057,90 @@ fn split_ttml_documents(text: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-fn shift_ttml_document(text: &str, segment_time_ms: i64, index: usize) -> Result<String> {
-    if segment_time_ms == 0 {
-        return Ok(text.to_string());
+fn invalid_time() -> Error {
+    Error::subtitle("invalid subtitle time or rate")
+}
+
+fn seconds_ms(value: f64) -> Result<i64> {
+    let ms = value * 1000.0;
+    if !ms.is_finite() || ms.abs() >= i64::MAX as f64 {
+        return Err(invalid_time());
     }
-    let offset = segment_time_ms.saturating_mul(index as i64);
-    let regex = Regex::new(r#"(begin|end)="(\d{2}:\d{2}:\d{2}\.\d{3})""#)
-        .map_err(|error| Error::subtitle(error.to_string()))?;
-    let mut output = String::with_capacity(text.len());
-    let mut last = 0_usize;
-    for capture in regex.captures_iter(text) {
-        let Some(full) = capture.get(0) else {
-            continue;
-        };
-        let Some(name) = capture.get(1) else {
-            continue;
-        };
-        let Some(value) = capture.get(2) else {
-            continue;
-        };
-        output.push_str(&text[last..full.start()]);
-        output.push_str(name.as_str());
-        output.push_str("=\"");
-        output.push_str(&format_vtt_time(
-            parse_timestamp_ms(value.as_str())? + offset,
-        ));
-        output.push('"');
-        last = full.end();
+    Ok(ms.round() as i64)
+}
+
+struct TtmlClock {
+    frames: f64,
+    ticks: f64,
+    subframes: f64,
+}
+
+impl TtmlClock {
+    fn read(root: roxmltree::Node<'_, '_>) -> Result<Self> {
+        fn rate(s: &str) -> Result<f64> {
+            s.trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(f64::from)
+                .ok_or_else(invalid_time)
+        }
+        let nominal = attr_local(root, "frameRate");
+        let mut frames = nominal.as_deref().map(rate).transpose()?.unwrap_or(30.);
+        if let Some(mult) = attr_local(root, "frameRateMultiplier") {
+            let mut fields = mult.split_whitespace();
+            frames *= rate(fields.next().ok_or_else(invalid_time)?)?
+                / rate(fields.next().ok_or_else(invalid_time)?)?;
+            if fields.next().is_some() {
+                return Err(invalid_time());
+            }
+        }
+        let subframes = attr_local(root, "subFrameRate")
+            .as_deref()
+            .map(rate)
+            .transpose()?
+            .unwrap_or(1.);
+        let ticks = attr_local(root, "tickRate")
+            .as_deref()
+            .map(rate)
+            .transpose()?
+            .unwrap_or(if nominal.is_some() {
+                frames * subframes
+            } else {
+                1.
+            });
+        Ok(Self {
+            frames,
+            ticks,
+            subframes,
+        })
     }
-    output.push_str(&text[last..]);
-    Ok(output)
+
+    fn parse(&self, value: &str) -> Result<i64> {
+        let value = value.trim();
+        if value.matches(':').count() == 3 {
+            let (time, frame) = value.rsplit_once(':').ok_or_else(invalid_time)?;
+            let (f, sub) = frame.split_once('.').unwrap_or((frame, "0"));
+            let count = |v: &str| v.parse::<u32>().map(f64::from).map_err(|_| invalid_time());
+            let frames = count(f)? + count(sub)? / self.subframes;
+            return parse_timestamp_ms(time)?
+                .checked_add(seconds_ms(frames / self.frames)?)
+                .ok_or_else(invalid_time);
+        }
+        for (unit, scale) in [
+            ("ms", 0.001),
+            ("s", 1.),
+            ("h", 3600.),
+            ("m", 60.),
+            ("f", 1. / self.frames),
+            ("t", 1. / self.ticks),
+        ] {
+            if let Some(n) = value.strip_suffix(unit) {
+                return seconds_ms(n.parse::<f64>().map_err(|_| invalid_time())? * scale);
+            }
+        }
+        parse_timestamp_ms(value)
+    }
 }
 
 fn collect_ttml_images(document: &roxmltree::Document<'_>) -> BTreeMap<String, String> {

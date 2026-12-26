@@ -59,6 +59,14 @@ pub struct HttpResponse {
     pub debug_logs: Vec<String>,
 }
 
+/// The portion read during probing belongs to the response and is consumed once.
+/// Keep only the request headers still applicable at the final redirect.
+pub(crate) struct DirectResponse {
+    pub response: AsyncResponse,
+    pub prefix: Vec<u8>,
+    pub headers: BTreeMap<String, String>,
+}
+
 /// Default async HTTP transport used by manifest and segment loaders.
 #[derive(Clone, Debug)]
 pub struct DefaultHttpClient {
@@ -209,6 +217,13 @@ impl DefaultHttpClient {
 
     /// Sends one source-probe GET without draining MPEG-TS live streams.
     pub async fn send_source(&self, request: HttpRequest) -> Result<HttpResponse> {
+        self.probe_source(request).await.map(|(probe, _)| probe)
+    }
+
+    pub(crate) async fn probe_source(
+        &self,
+        request: HttpRequest,
+    ) -> Result<(HttpResponse, DirectResponse)> {
         let client = self.async_client().await?;
         let mut headers = request.headers;
         let mut redirects = 0;
@@ -240,16 +255,26 @@ impl DefaultHttpClient {
                     "HTTP status {status} for {current_url}"
                 )));
             }
-            let headers = response_headers(response.headers());
-            let body = read_source_probe_body(response, self).await?;
-            let body = decode_content_body(body, &headers)?;
-            return Ok(HttpResponse {
-                status,
-                final_url: current_url,
+            let mut response = response;
+            let response_headers = response_headers(response.headers());
+            let body = read_source_probe_body(&mut response, self).await?;
+            let direct = DirectResponse {
+                response,
                 headers,
-                body,
-                debug_logs,
-            });
+                prefix: Vec::new(),
+            };
+            let headers = response_headers;
+            let body = decode_content_body(body, &headers)?;
+            return Ok((
+                HttpResponse {
+                    status,
+                    final_url: current_url,
+                    headers,
+                    body,
+                    debug_logs,
+                },
+                direct,
+            ));
         }
     }
 
@@ -578,7 +603,7 @@ fn decode_with(mut reader: impl Read) -> Result<Vec<u8>> {
 }
 
 async fn read_source_probe_body(
-    mut response: AsyncResponse,
+    response: &mut AsyncResponse,
     transport: &DefaultHttpClient,
 ) -> Result<Vec<u8>> {
     const PROBE_SIZE: usize = 188 * 5;
@@ -591,16 +616,25 @@ async fn read_source_probe_body(
         else {
             return Ok(body);
         };
-        let remaining = PROBE_SIZE.saturating_sub(body.len());
-        let take = remaining.min(chunk.len());
-        body.extend_from_slice(&chunk[..take]);
-        if source_probe_is_mpeg2_ts(&body) || source_probe_looks_binary(&body) {
+        // A network read may end in the middle of the first TS packet. A
+        // binary signature is conclusive only once TS framing is ruled out.
+        body.extend_from_slice(&chunk);
+        let sample = &body[..body.len().min(PROBE_SIZE)];
+        if source_probe_is_mpeg2_ts(sample)
+            || (sample.len() >= 188 * 3 || sample.first() != Some(&0x47))
+                && source_probe_looks_binary(sample)
+        {
             return Ok(body);
         }
-        if take < chunk.len() {
-            body.extend_from_slice(&chunk[take..]);
-            break;
-        }
+    }
+    if binary_mime(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        &body,
+    ) {
+        return Ok(body);
     }
     while let Some(chunk) = response
         .chunk()
@@ -610,6 +644,25 @@ async fn read_source_probe_body(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+pub(crate) fn binary_mime(content_type: Option<&str>, body: &[u8]) -> bool {
+    let mime = content_type
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let prefix = String::from_utf8_lossy(&body[..body.len().min(256)]);
+    let text = prefix.trim_start_matches('\u{feff}').trim_start();
+    !text.starts_with("#EXTM3U")
+        && !text.starts_with('<')
+        && !body.starts_with(&[0xff, 0xfe])
+        && !body.starts_with(&[0xfe, 0xff])
+        && (mime == "application/octet-stream"
+            || mime.starts_with("video/")
+            || mime.starts_with("audio/") && !mime.contains("mpegurl"))
 }
 
 fn source_probe_is_mpeg2_ts(buffer: &[u8]) -> bool {

@@ -241,3 +241,22 @@ fn full_box(name: &[u8; 4], version: u8, flags: u32, payload: Vec<u8>) -> Vec<u8
 fn nl() -> &'static str {
     if cfg!(windows) { "\r\n" } else { "\n" }
 }
+
+#[test]
+fn subtitle_clocks_use_milliseconds_and_declared_rates() -> Result<(), Box<dyn Error>> {
+    let sub = parse_webvtt("WEBVTT\n\n00:00:01.1234000 --> 00:00:02.500000\nfine\n", 0)?;
+    assert_eq!((sub.cues[0].start_ms, sub.cues[0].end_ms), (1123, 2500));
+    let xml = r#"<tt xmlns:ttp="http://www.w3.org/ns/ttml#parameter" ttp:frameRate="30" ttp:frameRateMultiplier="1000 1001" ttp:tickRate="100">
+    <body><div><p begin="30f" end="150t">first</p>
+    <p begin="00:00:02:15" end="3000ms">second</p>
+    <p begin="1.5m" end="0.05h">last</p></div></body></tt>"#;
+    let sub = extract_ttml_documents(&[xml.to_string()], 0)?;
+    assert_eq!(
+        sub.cues
+            .iter()
+            .map(|c| (c.start_ms, c.end_ms))
+            .collect::<Vec<_>>(),
+        [(1001, 1500), (2501, 3000), (90000, 180000)]
+    );
+    Ok(())
+}
