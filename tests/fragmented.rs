@@ -5,6 +5,33 @@ mod file_path;
 #[path = "../src/fragment.rs"]
 mod fragment;
 
+fn binary_plan(files: &[PathBuf], gaps: &[Option<u64>]) -> io::Result<Option<Vec<fragment::Edit>>> {
+    match fragment::plan(files, gaps, false)? {
+        fragment::Plan::Binary(edits) => Ok(edits),
+        fragment::Plan::AvcPeriods(parts) => panic!("unexpected DASH parts: {parts:?}"),
+        fragment::Plan::Incompatible => panic!("unexpected DASH compatibility check"),
+    }
+}
+
+#[test]
+fn dash_cannot_binary_join_different_initializations() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let files = write_inputs(
+        &dir,
+        &[
+            init(0, 1, 1000),
+            media(1, 0, true),
+            init(0, 1, 90000),
+            media(1, 0, true),
+        ],
+    )?;
+    assert!(matches!(
+        fragment::plan(&files, &[None, None, None, Some(0)], true)?,
+        fragment::Plan::Incompatible
+    ));
+    Ok(())
+}
+
 fn atom(name: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
     let len = (8 + bytes.len()) as u32;
     [&len.to_be_bytes()[..], name, bytes].concat()
@@ -68,7 +95,7 @@ async fn repeated_maps_are_removed_without_losing_changed_tracks() -> io::Result
         frame,
     ];
     let files = write_inputs(&dir, &inputs)?;
-    let edits = fragment::plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
+    let edits = binary_plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
     let out = dir.path().join("joined.mp4");
     fragment::combine(&files, &out, &edits).await?;
     let expected = inputs
@@ -106,7 +133,7 @@ async fn repeated_maps_advance_decode_time_by_sample_durations() -> io::Result<(
         &dir,
         &[header.clone(), first.clone(), header.clone(), first.clone()],
     )?;
-    let edits = fragment::plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
+    let edits = binary_plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
     let output = dir.path().join("joined.m4a");
     fragment::combine(&files, &output, &edits).await?;
     assert_eq!(
@@ -123,7 +150,7 @@ async fn self_contained_fragments_ignore_creation_dates_and_continue_sequence_nu
     let first = [init(1, 1, 1000), media(1, 0, true)].concat();
     let second = [init(2, 1, 1000), media(1, 1000, true)].concat();
     let files = write_inputs(&dir, &[first.clone(), second.clone()])?;
-    let edits = fragment::plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
+    let edits = binary_plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
     let out = dir.path().join("out");
     fragment::combine(&files, &out, &edits).await?;
     assert_eq!(fs::read(out)?, [first, media(2, 1000, true)].concat());
@@ -145,7 +172,7 @@ async fn multi_fragment_segments_keep_the_first_decode_time_and_repair_each_sequ
     .concat();
     let files = write_inputs(&dir, &[header.clone(), first.clone(), next])?;
     assert_eq!(fragment::decode_anchor(&files[0], &files[1]), Some(10_000));
-    let edits = fragment::plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
+    let edits = binary_plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
     let out = dir.path().join("joined.mp4");
     fragment::combine(&files, &out, &edits).await?;
     assert_eq!(
@@ -175,7 +202,7 @@ fn unsupported_offsets_malformed_boxes_and_changed_timescales_are_opaque() -> io
             &dir,
             &[init(1, 1, 1000), media(1, 0, true), init(1, 1, 1000), last],
         )?;
-        assert!(fragment::plan(&files, &[])?.is_none());
+        assert!(binary_plan(&files, &[])?.is_none());
     }
     let files = write_inputs(
         &dir,
@@ -186,7 +213,7 @@ fn unsupported_offsets_malformed_boxes_and_changed_timescales_are_opaque() -> io
             media(2, 90000, true),
         ],
     )?;
-    assert!(fragment::plan(&files, &[])?.is_none());
+    assert!(binary_plan(&files, &[])?.is_none());
     let zero = write_inputs(&dir, &[init(1, 1, 0), media(1, 0, true)])?;
     assert_eq!(fragment::decode_anchor(&zero[0], &zero[1]), None);
     Ok(())
@@ -212,9 +239,8 @@ async fn cuts_compact_decode_gaps_only_when_other_tracks_do_not_span_them() -> i
         .concat()
     };
     let files = write_inputs(&dir, &[header.clone(), make(1, 0), make(3, 192000)])?;
-    assert!(fragment::plan(&files, &[None, None, Some(2000)])?.is_none());
-    let edits =
-        fragment::plan(&files, &[None, None, Some(0)])?.ok_or(io::ErrorKind::InvalidData)?;
+    assert!(binary_plan(&files, &[None, None, Some(2000)])?.is_none());
+    let edits = binary_plan(&files, &[None, None, Some(0)])?.ok_or(io::ErrorKind::InvalidData)?;
     let out = dir.path().join("joined");
     fragment::combine(&files, &out, &edits).await?;
     assert_eq!(

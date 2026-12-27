@@ -260,8 +260,81 @@ impl Edit {
     }
 }
 
+pub(crate) enum Plan {
+    Binary(Option<Vec<Edit>>),
+    AvcPeriods(Vec<usize>),
+    Incompatible,
+}
+
+// Only clear, single-description AVC with the same dimensions, profile,
+// level and media clock can use the lossless concat path. The parameter
+// sets themselves can differ and must reach the decoder at each boundary.
+fn avc_layout(init: &[u8]) -> Option<(u32, u32, [u8; 3])> {
+    let track = one(one(init, b"moov")?, b"trak")?;
+    let minf = one(one(track, b"mdia")?, b"minf")?;
+    let stsd = one(one(minf, b"stbl")?, b"stsd")?;
+    if u32_at(stsd, 4)? != 1 {
+        return None;
+    }
+    let entry = one(stsd.get(8..)?, b"avc1")?;
+    let config = one(entry.get(78..)?, b"avcC")?;
+    let dimensions = u32_at(entry, 24)?;
+    if dimensions >> 16 == 0 || dimensions as u16 == 0 || config.first()? != &1 {
+        return None;
+    }
+    Some((
+        timescale(init)?,
+        dimensions,
+        config.get(1..4)?.try_into().ok()?,
+    ))
+}
+
+// Reinspect only on a real map change. Each independently initialized
+// input must start at zero and the presentation must have no retained gaps.
+fn avc_periods(files: &[PathBuf], gaps: &[Option<u64>]) -> io::Result<Plan> {
+    if gaps.len() != files.len() || gaps.iter().flatten().any(|gap| *gap != 0) {
+        return Ok(Plan::Incompatible);
+    }
+    let mut starts = Vec::new();
+    let mut layout = None;
+    let mut end = None;
+    for (index, file) in files.iter().enumerate() {
+        let Some(header) = inspect(file)? else {
+            return Ok(Plan::Incompatible);
+        };
+        if let Some(init) = header.init {
+            let Some(current) = avc_layout(&init) else {
+                return Ok(Plan::Incompatible);
+            };
+            if layout.is_some_and(|old| old != current) || (index > 0 && end.is_none()) {
+                return Ok(Plan::Incompatible);
+            }
+            layout = Some(current);
+            starts.push(index);
+            end = None;
+        }
+        for time in header.times {
+            let Some(time) = time else {
+                return Ok(Plan::Incompatible);
+            };
+            if layout.is_none() || time.start != end.unwrap_or(0) {
+                return Ok(Plan::Incompatible);
+            }
+            end = time.duration.and_then(|d| time.start.checked_add(d));
+            if end.is_none() {
+                return Ok(Plan::Incompatible);
+            }
+        }
+    }
+    if end.is_none() || starts.len() < 2 {
+        return Ok(Plan::Incompatible);
+    }
+    starts.push(files.len());
+    Ok(Plan::AvcPeriods(starts))
+}
+
 /// Plan edits before opening the destination. Never discard a differing map.
-pub(crate) fn plan(files: &[PathBuf], gaps_ms: &[Option<u64>]) -> io::Result<Option<Vec<Edit>>> {
+pub(crate) fn plan(files: &[PathBuf], gaps_ms: &[Option<u64>], dash: bool) -> io::Result<Plan> {
     let mut edits = Vec::with_capacity(files.len());
     let mut previous = None;
     let mut sequence = None;
@@ -270,17 +343,19 @@ pub(crate) fn plan(files: &[PathBuf], gaps_ms: &[Option<u64>]) -> io::Result<Opt
     let mut previous_end: Option<u64> = None;
     for (number, file) in files.iter().enumerate() {
         let Some(header) = inspect(file)? else {
-            return Ok(None);
+            return Ok(Plan::Binary(None));
         };
         let mut edit = Edit::default();
         if let Some(mut init) = header.init {
             let Some(()) = mask_dates(&mut init, b"root") else {
-                return Ok(None);
+                return Ok(Plan::Binary(None));
             };
             if previous.as_ref() == Some(&init) {
                 edit.skip = header.media_start;
                 changed = true;
                 renumber = true;
+            } else if dash && previous.is_some() {
+                return avc_periods(files, gaps_ms);
             } else {
                 previous = Some(init);
                 sequence = None;
@@ -294,7 +369,7 @@ pub(crate) fn plan(files: &[PathBuf], gaps_ms: &[Option<u64>]) -> io::Result<Opt
                 && renumber
             {
                 let Some(next) = u32::checked_add(last, 1) else {
-                    return Ok(None);
+                    return Ok(Plan::Binary(None));
                 };
                 value = next;
                 edit.sequences.push((at, next));
@@ -342,7 +417,7 @@ pub(crate) fn plan(files: &[PathBuf], gaps_ms: &[Option<u64>]) -> io::Result<Opt
         edit.sequences.sort_unstable_by_key(|(at, _)| *at);
         edits.push(edit);
     }
-    Ok(changed.then_some(edits))
+    Ok(Plan::Binary(changed.then_some(edits)))
 }
 
 /// Apply only header changes, copying media data in bounded chunks.

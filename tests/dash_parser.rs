@@ -3,6 +3,162 @@ use std::error::Error;
 use haki_dl::{DashParser, EncryptionMethod, MediaType, ParserConfig, RoleType};
 
 #[test]
+fn dash_uses_specific_channel_descriptors_and_decodes_layouts() -> Result<(), Box<dyn Error>> {
+    let descriptor = |scheme, value| {
+        format!(r#"<AudioChannelConfiguration schemeIdUri="{scheme}" value="{value}"/>"#)
+    };
+    let count = "urn:mpeg:dash:23003:3:audio_channel_configuration:2011";
+    let dolby = "tag:dolby.com,2014:dash:audio_channel_configuration:2011";
+    for (own, expected) in [
+        (descriptor(count, "6"), "6"),
+        (descriptor(dolby, "f801"), "6"),
+        (descriptor(dolby, "4000"), "1"),
+        (
+            descriptor("urn:mpeg:mpegB:cicp:ChannelConfiguration", "7"),
+            "8",
+        ),
+        (descriptor(count, "0") + &descriptor(count, " 4 "), "4"),
+        (descriptor("unsupported", "1000"), "2"),
+        (descriptor(dolby, "xyz"), "2"),
+        (String::new(), "2"),
+    ] {
+        let mpd = format!(
+            r#"<MPD><Period duration="PT2S"><AdaptationSet mimeType="audio/mp4">
+            {}<Representation id="a">{own}<BaseURL>a.m4a</BaseURL></Representation>
+            </AdaptationSet></Period></MPD>"#,
+            descriptor(count, "2")
+        );
+        let parsed = DashParser::new().parse(
+            &mpd,
+            "https://example.invalid/a.mpd",
+            &ParserConfig::default(),
+        )?;
+        assert_eq!(
+            parsed.streams[0].channels.as_deref(),
+            Some(expected),
+            "{own}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn dash_periods_retain_known_metadata_and_reject_later_conflicts() -> Result<(), Box<dyn Error>> {
+    let parse = |kind, declarations: &[&str]| {
+        let periods = declarations
+            .iter()
+            .enumerate()
+            .map(|(i, attrs)| {
+                format!(
+                    r#"<Period duration="PT2S"><AdaptationSet mimeType="{kind}/mp4">
+            <Representation id="r" bandwidth="300000" {attrs}>
+            <BaseURL>{i}.mp4</BaseURL></Representation></AdaptationSet></Period>"#
+                )
+            })
+            .collect::<String>();
+        DashParser::new().parse(
+            &format!("<MPD>{periods}</MPD>"),
+            "https://example.invalid/m.mpd",
+            &ParserConfig::default(),
+        )
+    };
+    let known = r#"codecs="avc1.64001f" width="640" height="360" videoRange="SDR""#;
+    let joined = parse("video", &["", known, "", known])?;
+    assert_eq!(joined.streams.len(), 1);
+    let stream = &joined.streams[0];
+    assert_eq!(stream.segments_count(), 4);
+    assert_eq!(stream.codecs.as_deref(), Some("avc1.64001f"));
+    assert_eq!(stream.resolution.as_deref(), Some("640x360"));
+    assert_eq!(stream.video_range.as_deref(), Some("SDR"));
+    for conflict in [
+        r#"codecs="hvc1""#,
+        r#"codecs="avc1.640028""#,
+        r#"width="1280" height="720""#,
+        r#"videoRange="PQ""#,
+    ] {
+        assert_eq!(
+            parse("video", &[known, "", conflict])?.streams.len(),
+            2,
+            "{conflict}"
+        );
+    }
+    let audio = |value| {
+        format!(
+            r#"<Period duration="PT2S"><AdaptationSet mimeType="audio/mp4"><Representation id="a" codecs="mp4a.40.2">{value}<BaseURL>a.mp4</BaseURL></Representation></AdaptationSet></Period>"#
+        )
+    };
+    let mpd = format!(
+        "<MPD>{}{}{}</MPD>",
+        audio(r#"<AudioChannelConfiguration value="2"/>"#),
+        audio(""),
+        audio(r#"<AudioChannelConfiguration value="6"/>"#)
+    );
+    let parsed = DashParser::new().parse(
+        &mpd,
+        "https://example.invalid/a.mpd",
+        &ParserConfig::default(),
+    )?;
+    assert_eq!(parsed.streams.len(), 2);
+    assert_eq!(
+        parsed
+            .streams
+            .iter()
+            .find(|s| s.segments_count() == 2)
+            .and_then(|s| s.channels.as_deref()),
+        Some("2")
+    );
+    Ok(())
+}
+
+#[test]
+fn dash_chapter_labels_do_not_collapse_parallel_subtitles_or_audio_languages()
+-> Result<(), Box<dyn Error>> {
+    let sub = |name, id| {
+        format!(
+            r#"<AdaptationSet mimeType="text/vtt" lang="nl"><Label>{name}</Label><Role value="subtitle"/><Representation id="{id}"><BaseURL>{id}.vtt</BaseURL></Representation></AdaptationSet>"#
+        )
+    };
+    let audio = |lang, role| {
+        format!(
+            r#"<AdaptationSet mimeType="audio/mp4" lang="{lang}"><Role value="{role}"/><Representation id="{lang}-{role}" codecs="mp4a.40.2"><BaseURL>{lang}-{role}.mp4</BaseURL></Representation></AdaptationSet>"#
+        )
+    };
+    let parse = |first, second| {
+        DashParser::new().parse(
+        &format!(r#"<MPD><Period duration="PT2S">{first}</Period><Period duration="PT2S">{second}</Period></MPD>"#),
+        "https://example.invalid/s.mpd", &ParserConfig::default()
+    )
+    };
+    let french = audio("fr", "main");
+    let parsed = parse(
+        sub("Chapter 1", "s1") + &audio("en", "main") + &french + &audio("fr", "commentary"),
+        sub("Chapter 2", "s2") + &french,
+    )?;
+    assert_eq!(
+        parsed
+            .streams
+            .iter()
+            .find(|s| s.media_type == Some(MediaType::Subtitles))
+            .map(|s| s.segments_count()),
+        Some(2)
+    );
+    let parts = haki_dl::vod::list_parts(&parsed.streams)?;
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].formats.len(), 4);
+    assert!(parts[0].to_string().contains(" en"));
+    assert!(parts[0].to_string().contains("fr Commentary"));
+    assert_eq!(parts[1].formats.len(), 2);
+    assert!(parts[1].to_string().contains(" fr"));
+    assert!(!parts[1].to_string().contains(" en"));
+    let parallel = parse(
+        sub("Primary", "p") + &sub("Alternate", "a"),
+        sub("Changed", "p"),
+    )?;
+    assert_eq!(parallel.streams.len(), 3);
+    Ok(())
+}
+
+#[test]
 fn dash_resolves_each_initialization_url_once_per_playlist() -> Result<(), Box<dyn Error>> {
     let mpd = r#"<MPD type="static" mediaPresentationDuration="PT1S">
   <Period id="p0">

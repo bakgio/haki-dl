@@ -1310,6 +1310,116 @@ async fn dash_audio_coverage_respects_identity_before_and_after_selection() -> R
 }
 
 #[tokio::test]
+async fn hls_listing_fetches_only_the_filtered_renditions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let master = root.join("master.m3u8");
+    std::fs::write(
+        &master,
+        r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",LANGUAGE="en",URI="audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO="a"
+absent.m3u8"#,
+    )?;
+    std::fs::write(
+        root.join("audio.m3u8"),
+        "#EXTM3U\n#EXTINF:4,\nunrequested.aac\n#EXT-X-ENDLIST",
+    )?;
+    let options = DownloadOptions {
+        auto_select: false,
+        select_audio: vec![haki_dl::StreamFilter::all()],
+        vod_list_parts: true,
+        ..local_options(root)?
+    };
+    let request = DownloadRequest::new(master.to_string_lossy()).with_options(options);
+    let events = complete(request.clone()).await?;
+    let parts = events
+        .iter()
+        .filter_map(|e| match e {
+            ProgressEvent::Log { message, .. } if message.starts_with("Part ") => Some(message),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(parts.len(), 1);
+    assert!(parts[0].contains("audio") && parts[0].contains("en") && !parts[0].contains("video"));
+    assert!(artifact_paths(&events).next().is_none());
+    let absent =
+        request.with_stream_selector(haki_dl::StreamSelector::ExplicitIds(vec!["unknown".into()]));
+    assert!(matches!(
+        complete(absent).await,
+        Err(Error::Compatibility { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_chapter_labels_keep_original_video_positions_and_range_constraints() -> Result<()> {
+    use haki_dl::{CustomRange, StreamFilter};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("chapters.mpd");
+    let period = |i, attrs| {
+        format!(
+            r#"<Period duration="PT4S"><AdaptationSet mimeType="video/mp4">
+        <Label>Chapter {i}</Label><Representation id="v{i}" bandwidth="250000" {attrs}>
+        <SegmentTemplate duration="2" media="{i}-$Number$.m4s"/></Representation></AdaptationSet></Period>"#
+        )
+    };
+    let video = r#"codecs="avc1.64001f" width="640" height="360" videoRange="SDR""#;
+    let manifest = |a, b| {
+        format!(
+            "<MPD mediaPresentationDuration=\"PT8S\">{}{}</MPD>",
+            period(0, a),
+            period(1, b)
+        )
+    };
+    for id in ["0-1", "0-2", "1-1", "1-2"] {
+        std::fs::write(root.join(format!("{id}.m4s")), id)?;
+    }
+    std::fs::write(&list, manifest(video, video))?;
+    let run = async |name: &str, range| {
+        let options = DownloadOptions {
+            auto_select: false,
+            select_video: vec![StreamFilter::all()],
+            custom_range: range,
+            binary_merge: true,
+            save_name: Some(name.into()),
+            ..local_options(root)?
+        };
+        let events =
+            complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await?;
+        let files = artifact_paths(&events)
+            .map(std::fs::read_to_string)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok::<_, Error>(files)
+    };
+    assert_eq!(run("whole", None).await?, ["0-10-21-11-2"]);
+    let indices = CustomRange::Segment {
+        input: "2-3".into(),
+        start_index: 2,
+        end_index: 3,
+    };
+    let time = CustomRange::Time {
+        input: "00:00:04-00:00:07".into(),
+        start_seconds: 4.,
+        end_seconds: 7.,
+    };
+    assert_eq!(run("indices", Some(indices)).await?, ["1-11-2"]);
+    assert_eq!(run("time", Some(time)).await?, ["1-11-2"]);
+    std::fs::write(&list, manifest(video, r#"codecs="avc1.64001f""#))?;
+    assert_eq!(run("missing", None).await?, ["0-10-21-11-2"]);
+    std::fs::write(
+        &list,
+        manifest(video, r#"codecs="avc1.64001f" videoRange="PQ""#),
+    )?;
+    assert!(matches!(
+        run("conflict", None).await,
+        Err(Error::Compatibility { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn dash_segment_ranges_count_only_periods_with_the_requested_track() -> Result<()> {
     use haki_dl::{CustomRange, StreamFilter};
     let dir = tempfile::tempdir()?;

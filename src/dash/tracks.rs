@@ -1,7 +1,7 @@
 //! Resolve track continuity before ranking qualities or trimming a live window.
 use super::{PeriodClock, dash_timestamp};
 use crate::manifest::{DashPeriod, MediaSegment, MediaType, Playlist, RoleType, Stream};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 fn resource(s: &MediaSegment) -> (&str, Option<i64>, Option<i64>, Option<&[u8]>) {
     (
@@ -87,18 +87,20 @@ fn same_label(a: &Stream, b: &Stream) -> bool {
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
-struct AudioGroup {
+struct TrackFamily {
+    kind: Option<MediaType>,
     language: String,
     roles: Vec<RoleType>,
     volume: String,
 }
 
-impl From<&Stream> for AudioGroup {
+impl From<&Stream> for TrackFamily {
     fn from(s: &Stream) -> Self {
         let mut roles = s.roles.clone();
         roles.retain(|r| *r != RoleType::Main);
         roles.sort_unstable();
         Self {
+            kind: s.media_type,
             language: language(s).to_ascii_lowercase(),
             roles,
             volume: volume(s).to_ascii_lowercase(),
@@ -106,57 +108,79 @@ impl From<&Stream> for AudioGroup {
     }
 }
 
-// Keep only the groups where dropping a rendition could make a missing
-// label appear unambiguous. Never retain entire playlists for this check.
+// Record alternatives before filters remove them. Only repeated families
+// need an entry. The value indicates whether their labels also differ.
 #[derive(Default)]
-pub(crate) struct AudioLabels {
-    ambiguous: BTreeMap<usize, BTreeSet<AudioGroup>>,
+pub(crate) struct TrackContext {
+    parallel: BTreeMap<usize, BTreeMap<TrackFamily, bool>>,
 }
 
-impl AudioLabels {
+impl TrackContext {
     pub(crate) fn new(streams: &[Stream]) -> Self {
-        let mut labels = Self::default();
+        let mut context = Self::default();
         for period in streams.chunk_by(|a, b| ordinal(a) == ordinal(b)) {
             let Some(id) = period.first().and_then(ordinal) else {
                 continue;
             };
             let mut first = BTreeMap::new();
-            for s in period
-                .iter()
-                .filter(|s| s.media_type == Some(MediaType::Audio))
-            {
-                let group = AudioGroup::from(s);
-                if !same_label(first.entry(group).or_insert(s), s) {
-                    labels
-                        .ambiguous
+            for s in period {
+                let family = TrackFamily::from(s);
+                if let Some(&other) = first.get(&family) {
+                    *context
+                        .parallel
                         .entry(id)
                         .or_default()
-                        .insert(AudioGroup::from(s));
+                        .entry(family)
+                        .or_default() |= !same_label(other, s);
+                } else {
+                    first.insert(family, s);
                 }
             }
         }
-        labels
+        context
     }
 
-    fn ambiguous(&self, s: &Stream) -> bool {
-        if self.ambiguous.is_empty() {
+    fn has_alternatives(&self, s: &Stream, distinct_labels: bool) -> bool {
+        if self.parallel.is_empty() {
             return false;
         }
+        let family = TrackFamily::from(s);
         s.playlist.as_ref().is_some_and(|p| {
             p.sections.values().any(|sec| {
-                self.ambiguous
+                self.parallel
                     .get(&sec.id)
-                    .is_some_and(|groups| groups.contains(&AudioGroup::from(s)))
+                    .and_then(|groups| groups.get(&family))
+                    .is_some_and(|different| !distinct_labels || *different)
             })
         })
     }
 
+    fn unique_vod_pair(&self, a: &Stream, b: &Stream) -> bool {
+        [a, b].into_iter().all(|s| {
+            s.playlist.as_ref().is_some_and(|p| !p.is_live) && !self.has_alternatives(s, false)
+        })
+    }
+
     pub(crate) fn same_track(&self, a: &Stream, b: &Stream) -> bool {
-        same_family(a, b)
-            && (same_label(a, b)
-                || ((a.name.is_none() || b.name.is_none())
-                    && (a.media_type != Some(MediaType::Audio)
-                        || (!self.ambiguous(a) && !self.ambiguous(b)))))
+        if !same_family(a, b) {
+            return false;
+        }
+        if same_label(a, b) {
+            return true;
+        }
+        if a.media_type == Some(MediaType::Audio) {
+            return (a.name.is_none() || b.name.is_none())
+                && !self.has_alternatives(a, true)
+                && !self.has_alternatives(b, true);
+        }
+        if [a, b]
+            .iter()
+            .any(|s| s.playlist.as_ref().is_some_and(|p| p.is_live))
+        {
+            return a.name.is_none() || b.name.is_none();
+        }
+        // Video and subtitle labels may describe the chapter, not the track.
+        self.unique_vod_pair(a, b)
     }
 }
 
@@ -175,17 +199,38 @@ fn unique_best(mut candidates: impl Iterator<Item = (usize, u8)>) -> Option<usiz
     (!ambiguous).then_some(index)
 }
 
-fn rank(a: &Stream, b: &Stream, labels: &AudioLabels) -> Option<u8> {
-    if a.codecs != b.codecs
-        || a.channels != b.channels
-        || a.resolution != b.resolution
-        || !labels.same_track(a, b)
-    {
+fn rank(a: &Stream, b: &Stream, labels: &TrackContext) -> Option<u8> {
+    if !labels.same_track(a, b) {
         return None;
     }
     let same_id = last(a)
         .and_then(|p| p.representation_id.as_ref())
         .is_some_and(|id| last(b).and_then(|p| p.representation_id.as_ref()) == Some(id));
+    let mut incomplete = a.video_range.is_some() != b.video_range.is_some();
+    if let (Some(left), Some(right)) = (&a.video_range, &b.video_range)
+        && !left.eq_ignore_ascii_case(right)
+    {
+        return None;
+    }
+    let mut corroborated = same_id;
+    for (left, right) in [
+        (&a.codecs, &b.codecs),
+        (&a.channels, &b.channels),
+        (&a.resolution, &b.resolution),
+    ] {
+        match (left, right) {
+            (Some(x), Some(y)) if !x.eq_ignore_ascii_case(y) => return None,
+            (Some(_), Some(_)) => corroborated = true,
+            (Some(_), None) | (None, Some(_)) => incomplete = true,
+            _ => {}
+        }
+    }
+    // A missing declaration cannot override a conflict or select a quality
+    // from a ladder. Require independent evidence of the rendition as well.
+    if incomplete && (!corroborated || a.extension != b.extension || !labels.unique_vod_pair(a, b))
+    {
+        return None;
+    }
     let same_rate = a.bandwidth == b.bandwidth;
     // A changed ID and bitrate are acceptable only for a unique match in
     // both directions. A positive score distinguishes this from a tie.
@@ -195,7 +240,7 @@ fn rank(a: &Stream, b: &Stream, labels: &AudioLabels) -> Option<u8> {
 pub(super) fn refreshed<'a>(
     old: &Stream,
     streams: &'a [Stream],
-    labels: &AudioLabels,
+    labels: &TrackContext,
 ) -> Option<&'a Stream> {
     let i = unique_best(streams.iter().enumerate().filter_map(|(i, s)| {
         let score = rank(old, s, labels)?;
@@ -223,7 +268,7 @@ pub(super) fn refreshed<'a>(
 // Source indexes belong to a representation chain. Parallel tracks can have
 // different segment durations, even within the same media type. A removed
 // period still consumes its original positions, including incompatible ads.
-pub(crate) fn index_periods(streams: &mut [Stream], labels: &AudioLabels) {
+pub(crate) fn index_periods(streams: &mut [Stream], labels: &TrackContext) {
     let mut offsets = vec![0i64; streams.len()];
     for kind in [
         crate::MediaType::Video,
@@ -287,7 +332,7 @@ pub(super) fn plan(
     mut streams: Vec<Stream>,
     live: bool,
     choice: &str,
-    labels: &AudioLabels,
+    labels: &TrackContext,
 ) -> Vec<Stream> {
     let latest = streams
         .iter()
@@ -319,9 +364,12 @@ pub(super) fn plan(
                 if let (Some(p), Some(next)) = (track.playlist.as_mut(), s.playlist.take()) {
                     append(p, next, live);
                 }
-                if track.name.is_none() {
-                    track.name = s.name;
-                }
+                // Retain every known constraint across gaps in the MPD.
+                track.name = track.name.take().or(s.name);
+                track.codecs = track.codecs.take().or(s.codecs);
+                track.resolution = track.resolution.take().or(s.resolution);
+                track.channels = track.channels.take().or(s.channels);
+                track.video_range = track.video_range.take().or(s.video_range);
                 if live {
                     track.period_id = s.period_id;
                     track.group_id = s.group_id;
@@ -345,7 +393,7 @@ fn ranked_matches(
     tracks: &[Stream],
     group: &mut [Stream],
     worst: bool,
-    labels: &AudioLabels,
+    labels: &TrackContext,
 ) -> Vec<Option<usize>> {
     let key = |s: &Stream| {
         if worst {
@@ -377,7 +425,7 @@ fn ranked_matches(
 fn unambiguous_matches(
     tracks: &[Stream],
     group: &[Stream],
-    labels: &AudioLabels,
+    labels: &TrackContext,
 ) -> Vec<Option<usize>> {
     let choices = group
         .iter()

@@ -2,7 +2,7 @@
 
 mod index;
 mod tracks;
-pub(crate) use tracks::{AudioLabels, index_periods};
+pub(crate) use tracks::{TrackContext, index_periods};
 
 use crate::datetime::{parse_manifest_timestamp, parse_manifest_timestamp_millis};
 use crate::error::{Error, Result};
@@ -303,7 +303,7 @@ impl DashParser {
         config: &ParserConfig,
     ) -> Result<()> {
         let refreshed = self.parse(raw_text, url, config)?;
-        let labels = AudioLabels::new(&refreshed.streams);
+        let labels = TrackContext::new(&refreshed.streams);
         for stream in streams.iter_mut() {
             if let Some(new_stream) = tracks::refreshed(stream, &refreshed.streams, &labels) {
                 if stream.playlist.as_ref().is_some_and(|p| p.is_live) {
@@ -449,7 +449,7 @@ impl DashParser {
             name: child_text(representation, "Label").or_else(|| child_text(adaptation, "Label")),
             frame_rate: source_frame_rate(adaptation, representation)?,
             resolution: resolution(representation),
-            channels: audio_channels(adaptation).or_else(|| audio_channels(representation)),
+            channels: audio_channels(representation).or_else(|| audio_channels(adaptation)),
             extension,
             role,
             roles,
@@ -951,7 +951,7 @@ fn filter_language(value: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn plan_tracks(streams: Vec<Stream>, live: bool) -> Vec<Stream> {
-    let labels = AudioLabels::new(&streams);
+    let labels = TrackContext::new(&streams);
     let mut tracks = tracks::plan(streams, live, "", &labels);
     apply_dash_default_external_tracks(&mut tracks);
     normalize_dash_extensions(&mut tracks);
@@ -961,7 +961,7 @@ pub(crate) fn plan_tracks(streams: Vec<Stream>, live: bool) -> Vec<Stream> {
 pub(crate) fn ranked_tracks(
     streams: Vec<Stream>,
     choice: &str,
-    labels: &AudioLabels,
+    labels: &TrackContext,
 ) -> Vec<Stream> {
     let mut tracks = tracks::plan(streams, false, choice, labels);
     normalize_dash_extensions(&mut tracks);
@@ -1263,8 +1263,39 @@ fn resolution(representation: roxmltree::Node<'_, '_>) -> Option<String> {
 }
 
 fn audio_channels(node: roxmltree::Node<'_, '_>) -> Option<String> {
-    first_child(node, "AudioChannelConfiguration")
-        .and_then(|node| attr(node, "value").map(str::to_string))
+    children(node, "AudioChannelConfiguration").find_map(|descriptor| {
+        let value = attr(descriptor, "value")?.trim();
+        let scheme = attr(descriptor, "schemeIdUri").unwrap_or_default().trim();
+        let count = match scheme {
+            ""
+            | "urn:mpeg:dash:23003:3:audio_channel_configuration:2011"
+            | "urn:dts:dash:audio_channel_configuration:2012"
+            | "tag:dts.com,2014:dash:audio_channel_configuration:2012" => {
+                value.parse::<u8>().ok()?
+            }
+            // ISO 23091-3 channel configuration indices are not counts.
+            "urn:mpeg:mpegB:cicp:ChannelConfiguration" => {
+                const CHANNELS: [u8; 21] = [
+                    0, 1, 2, 3, 4, 5, 6, 8, 2, 3, 4, 7, 8, 24, 8, 12, 10, 12, 14, 12, 14,
+                ];
+                *CHANNELS.get(value.parse::<usize>().ok()?)?
+            }
+            // ETSI TS 102 366, table E.5. Some bits represent pairs.
+            "urn:dolby:dash:audio_channel_configuration:2011"
+            | "tag:dolby.com,2014:dash:audio_channel_configuration:2011" => {
+                match u16::from_str_radix(value, 16).ok()? {
+                    0x4000 => 1,
+                    0xa000 => 2,
+                    0xf800 => 5,
+                    0xf801 => 6,
+                    0xfa01 => 8,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        (count > 0).then(|| count.to_string())
+    })
 }
 
 fn source_frame_rate(

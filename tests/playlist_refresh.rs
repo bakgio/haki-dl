@@ -137,6 +137,71 @@ async fn master_rotation_reloads_siblings_and_their_imports_in_both_orders()
 }
 
 #[tokio::test]
+async fn master_rotation_allows_only_unique_small_bitrate_drift() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let master = dir
+        .path()
+        .join("master.m3u8")
+        .to_string_lossy()
+        .into_owned();
+    let variant = |rate, name| {
+        format!(
+            "#EXT-X-STREAM-INF:BANDWIDTH={rate},CODECS=\"avc1.4d001f\",RESOLUTION=1280x720\n{name}.m3u8\n"
+        )
+    };
+    std::fs::write(
+        dir.path().join("new.m3u8"),
+        "#EXTM3U\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST",
+    )?;
+    let parser = HlsParser::new();
+    for (old, variants, success) in [
+        (2_000_000, variant(2_000_200, "new"), true),
+        (
+            2_000_000,
+            variant(2_000_200, "other") + &variant(2_000_000, "new"),
+            true,
+        ),
+        (
+            2_000_000,
+            variant(2_000_200, "new") + &variant(2_000_300, "other"),
+            false,
+        ),
+        (2_000_000, variant(2_050_000, "new"), false),
+        (64_000, variant(64_900, "new"), false),
+        (
+            2_000_000,
+            variant(2_000_200, "new").replace("720", "360"),
+            false,
+        ),
+    ] {
+        std::fs::write(&master, format!("#EXTM3U\n{variants}"))?;
+        let mut config = ParserConfig {
+            url: master.clone(),
+            ..Default::default()
+        };
+        let mut streams = parser
+            .parse(
+                &format!("#EXTM3U\n{}", variant(old, "old")),
+                &master,
+                &config,
+            )
+            .await?
+            .streams;
+        let original = streams.clone();
+        let result = parser.fetch_playlists(&mut streams, &mut config).await;
+        if success {
+            result?;
+            assert_eq!(streams[0].id, original[0].id);
+            assert!(streams[0].url.ends_with("new.m3u8"));
+        } else {
+            assert!(result.is_err(), "{variants}");
+            assert_eq!(streams, original);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn hls_imports_survive_refresh_but_child_variables_expire() -> Result<(), Box<dyn Error>> {
     let temp = tempfile::tempdir()?;
     let child = temp.path().join("child.m3u8");

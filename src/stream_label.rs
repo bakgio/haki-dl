@@ -227,7 +227,7 @@ fn channel_label(value: Option<&str>) -> Option<String> {
         })
 }
 
-fn role_label(stream: &Stream) -> Option<String> {
+pub(crate) fn role_label(stream: &Stream) -> Option<String> {
     let mut roles = stream.roles.clone();
     roles.extend(stream.role);
     roles.sort_unstable();

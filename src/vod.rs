@@ -13,7 +13,7 @@ pub struct VodPart {
     pub id: usize,
     /// Duration in seconds.
     pub seconds: f64,
-    /// Available media types and codecs.
+    /// Media configurations, including track languages and roles when known.
     pub formats: Vec<String>,
 }
 
@@ -91,7 +91,7 @@ fn describe_parts(
                 Some(MediaType::Subtitles) => "subtitle",
                 _ => "video",
             };
-            let label = section
+            let mut label = section
                 .and_then(|sec| sec.init.as_ref())
                 .and_then(|init| probes.get(&preview::Resource::from(init)))
                 .cloned()
@@ -110,6 +110,26 @@ fn describe_parts(
                     .collect::<Vec<_>>()
                     .join(" ")
                 });
+            // A probe identifies the media format, not the rendition's purpose.
+            let roles = crate::stream_label::role_label(s);
+            let name = s
+                .name
+                .as_deref()
+                .filter(|_| s.media_type == Some(MediaType::Audio));
+            for detail in [
+                s.video_range.as_deref(),
+                s.language
+                    .as_deref()
+                    .filter(|lang| !lang.eq_ignore_ascii_case("und")),
+                roles.as_deref(),
+                name,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                label.push(' ');
+                label.push_str(detail);
+            }
             if !item.formats.contains(&label) {
                 item.formats.push(label);
             }
@@ -142,7 +162,10 @@ fn periods_for_kind(streams: &[Stream], kind: MediaType) -> BTreeSet<usize> {
 // Prefer a continuous quality over a short-lived high bitrate rendition.
 // Keep the candidates if none is complete so coverage validation can
 // explain the missing period rather than silently dropping a media type.
-pub(crate) fn prefer_complete_tracks(streams: &mut Vec<Stream>, labels: &crate::dash::AudioLabels) {
+pub(crate) fn prefer_complete_tracks(
+    streams: &mut Vec<Stream>,
+    labels: &crate::dash::TrackContext,
+) {
     let video = periods_for_kind(streams, MediaType::Video);
     if video.len() <= 1 && periods_for_kind(streams, MediaType::Audio).len() <= 1 {
         return;
@@ -179,7 +202,7 @@ pub(crate) fn prefer_complete_tracks(streams: &mut Vec<Stream>, labels: &crate::
 pub(crate) fn check_dash_coverage(
     available: &[Stream],
     selected: &[Stream],
-    labels: &crate::dash::AudioLabels,
+    labels: &crate::dash::TrackContext,
 ) -> Result<()> {
     // The caller has already applied the period constraints. Presence of
     // a filter alone says nothing about which periods were excluded.

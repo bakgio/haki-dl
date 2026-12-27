@@ -651,15 +651,7 @@ impl HlsParser {
         let mut replacements = Vec::with_capacity(streams.len());
         let mut used = std::collections::BTreeSet::new();
         for stream in streams.iter() {
-            let mut candidates = refreshed
-                .iter()
-                .filter(|candidate| stream_refresh_identity_matches(stream, candidate));
-            // Equal descriptions are only safe when an exact URL remains.
-            let exact = candidates.clone().find(|c| c.url == stream.url);
-            let Some(replacement) = exact.or_else(|| {
-                let first = candidates.next()?;
-                candidates.next().is_none().then_some(first)
-            }) else {
+            let Some(replacement) = refreshed_rendition(stream, &refreshed) else {
                 return Ok(false);
             };
             if !used.insert(&replacement.url) {
@@ -704,6 +696,35 @@ fn should_refresh_from_master(master_url: &str, stream: &Stream) -> bool {
     !master_url.is_empty() && master_url != stream.url
 }
 
+fn refreshed_rendition<'a>(stream: &Stream, refreshed: &'a [Stream]) -> Option<&'a Stream> {
+    let candidates = refreshed
+        .iter()
+        .filter(|c| stream_refresh_identity_matches(stream, c));
+    let mut exact = candidates
+        .clone()
+        .filter(|c| c.bandwidth == stream.bandwidth);
+    if let Some(first) = exact.next() {
+        // Only a stable URL can resolve an ambiguous exact match.
+        return if first.url == stream.url || exact.clone().next().is_none() {
+            Some(first)
+        } else {
+            exact.find(|c| c.url == stream.url)
+        };
+    }
+
+    // Same displayed kbps, with at most 0.1% drift even for audio.
+    let old = stream.bandwidth.filter(|n| *n > 0)?;
+    let mut close = candidates.filter(|c| {
+        c.bandwidth.is_some_and(|new| {
+            new > 0
+                && old / 1000 == new / 1000
+                && old.abs_diff(new) <= old.min(new).unsigned_abs() / 1000
+        })
+    });
+    let first = close.next()?;
+    close.next().is_none().then_some(first)
+}
+
 fn stream_refresh_identity_matches(left: &Stream, right: &Stream) -> bool {
     left.media_type == right.media_type
         && left.group_id == right.group_id
@@ -718,7 +739,6 @@ fn stream_refresh_identity_matches(left: &Stream, right: &Stream) -> bool {
         && left.frame_rate == right.frame_rate
         && left.channels == right.channels
         && left.video_range == right.video_range
-        && left.bandwidth == right.bandwidth
 }
 
 fn is_master_playlist(text: &str) -> bool {

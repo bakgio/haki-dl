@@ -476,12 +476,12 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     let dash_range = dash_vod
         && request.options.custom_range.is_some()
         && crate::vod::list_parts(&manifest.streams)?.len() > 1;
-    let mut labels = crate::dash::AudioLabels::default();
+    let mut labels = crate::dash::TrackContext::default();
     let explicit_filters = request.stream_selector == StreamSelector::Interactive
         && has_keep_filters(&request.options);
     if dash_vod {
         // A removed alternative still makes an unlabelled continuation ambiguous.
-        labels = crate::dash::AudioLabels::new(&manifest.streams);
+        labels = crate::dash::TrackContext::new(&manifest.streams);
         if dash_range || !request.options.ad_keywords.is_empty() {
             crate::dash::index_periods(&mut manifest.streams, &labels);
         }
@@ -510,11 +510,19 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             crate::vod::prefer_complete_tracks(&mut manifest.streams, &labels);
         }
     }
-    let mut selected = if request.options.vod_list_parts {
+    // Static DASH lists the whole presentation. HLS must resolve selection
+    // first so an excluded rendition never triggers a playlist request.
+    let mut selected = if request.options.vod_list_parts
+        && loaded.kind == LoadedSourceKind::Dash
+        && !manifest.is_live
+    {
         manifest.streams.clone()
     } else {
         select_streams(&manifest, &request)?
     };
+    if request.options.vod_list_parts && selected.is_empty() {
+        return Err(Error::compatibility("no streams were selected"));
+    }
     if selected_requires_playlist_fetch(loaded.kind, &selected) {
         push_session_log(
             &mut events,
@@ -3883,7 +3891,7 @@ fn selected_requires_playlist_fetch(kind: LoadedSourceKind, selected: &[Stream])
 fn plan_dash_vod(
     mut streams: Vec<Stream>,
     request: &DownloadRequest,
-    labels: &crate::dash::AudioLabels,
+    labels: &crate::dash::TrackContext,
 ) -> Result<Vec<Stream>> {
     let o = &request.options;
     if !o.drop_video.is_empty() || !o.drop_audio.is_empty() || !o.drop_subtitle.is_empty() {
@@ -4348,10 +4356,7 @@ async fn merge_stream_files(
 ) -> Result<PathBuf> {
     let is_live_session = timing.is_live_session;
     if should_binary_merge_stream(stream, result, options, is_live_session) {
-        events.push(ProgressEvent::MergeProgress {
-            stream_id: Some(result.stream_id.clone()),
-            message: "Binary merging...".to_string(),
-        });
+        use crate::fragment::Plan;
         let files = merge_input_files(stream, result, options);
         // Only normalize fragmented VOD media. Raw file tools and live streams
         // retain their byte-for-byte concatenation semantics.
@@ -4364,21 +4369,52 @@ async fn merge_stream_files(
                         || p.sections.len() > 1
                         || options.mp4_real_time_decryption)
             });
-        let edits = if fragmented {
+        let plan = if fragmented {
             let paths = files.clone();
+            let dash = timing.dash.is_some();
             let gaps = timing
                 .dash
                 .zip(stream.and_then(|s| s.playlist.as_ref()))
                 .map(|(timeline, p)| timeline.gaps(p))
                 .filter(|g| g.len() == paths.len())
                 .unwrap_or_default();
-            tokio::task::spawn_blocking(move || crate::fragment::plan(&paths, &gaps))
+            tokio::task::spawn_blocking(move || crate::fragment::plan(&paths, &gaps, dash))
                 .await
                 .map_err(|_| Error::mux("fragment inspection interrupted"))??
         } else {
-            None
+            Plan::Binary(None)
         };
         cancellation_token.check()?;
+        let edits = match plan {
+            Plan::Binary(edits) => edits,
+            Plan::AvcPeriods(boundaries)
+                if !options.binary_merge
+                    && stream.is_some_and(|s| {
+                        !stream_encryption_segments(s)
+                            .iter()
+                            .any(|segment| segment.is_encrypted())
+                    }) =>
+            {
+                return merge_avc_periods(
+                    &files,
+                    &boundaries,
+                    result,
+                    options,
+                    events,
+                    cancellation_token,
+                )
+                .await;
+            }
+            Plan::AvcPeriods(_) | Plan::Incompatible => {
+                return Err(Error::compatibility(
+                    "DASH initialization changed and cannot be joined in binary mode. Use --skip-merge to retain the separate parts",
+                ));
+            }
+        };
+        events.push(ProgressEvent::MergeProgress {
+            stream_id: Some(result.stream_id.clone()),
+            message: "Binary merging...".to_string(),
+        });
         if let Some(edits) = edits {
             tokio::select! {
                 _ = cancellation_token.cancelled() => return Err(Error::UserCancelled),
@@ -4482,6 +4518,63 @@ async fn merge_stream_files(
         cancellation_token,
     )
     .await
+}
+
+// Keep each AVC initialization with its own samples. The concat demuxer
+// transfers parameter sets at the boundary without re-encoding the video.
+async fn merge_avc_periods(
+    files: &[PathBuf],
+    boundaries: &[usize],
+    result: &StreamDownloadResult,
+    options: &DownloadOptions,
+    events: &mut Vec<ProgressEvent>,
+    token: &CancellationToken,
+) -> Result<PathBuf> {
+    let binary = options
+        .ffmpeg_binary_path
+        .as_deref()
+        .ok_or_else(|| Error::config("ffmpeg runtime tool was not found"))?;
+    let parent = result
+        .output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    tokio::fs::create_dir_all(parent).await?;
+    let stage = tempfile::tempdir_in(parent)?;
+    events.push(ProgressEvent::MergeProgress {
+        stream_id: Some(result.stream_id.clone()),
+        message: "ffmpeg merging DASH periods...".to_string(),
+    });
+    let mut parts = Vec::new();
+    for pair in boundaries.windows(2) {
+        let path = stage.path().join(format!("period-{}.mp4", parts.len()));
+        token
+            .until_cancelled(combine_files(&files[pair[0]..pair[1]], &path))
+            .await??;
+        parts.push(path);
+    }
+    let list = stage.path().join("periods.txt");
+    write_ffmpeg_concat_list(&parts, &list).await?;
+    let mut plan = crate::mux::plan_merge_input(
+        FfmpegMergeRequest {
+            binary,
+            files: &parts,
+            output_base_path: &stage.path().join("joined"),
+            format: MergeOutputFormat::Mp4,
+            use_aac_filter: false,
+            fast_start: false,
+            write_date: !options.no_date_info,
+            use_concat_demuxer: true,
+            concat_list_path: Some(&list),
+            metadata: &FfmpegMergeMetadata::default(),
+        },
+        None,
+        &result.media_infos,
+    )?;
+    plan.arguments.insert_str(0, "-xerror ");
+    run_mux_command_plan(&plan, token, events).await?;
+    token.check()?;
+    finalize_mux_output_path(plan.output_path, &result.output_path, &[], events).await
 }
 
 fn merge_input_files(
