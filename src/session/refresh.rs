@@ -33,6 +33,8 @@ fn prepare(
             clear_stream_media_segments(stream);
             continue;
         }
+        // Use the entire window before reducing this track to its new suffix.
+        let timeout = crate::live::live_timeouts(stream, &request.options).1;
         let source_indices = stream
             .playlist
             .iter()
@@ -68,6 +70,7 @@ fn prepare(
         annotate_live_refresh_events(&mut refresh_events, stream, stream_index, false, None);
         batches.push(LiveQueuedSegments {
             stream_index,
+            timeout,
             stream: stream.clone(),
             events: refresh_events,
         });
@@ -132,22 +135,24 @@ impl Feed {
                     wait_for_live_refresh(wait, &request.cancellation_token).await?;
                     let mut events = Vec::new();
                     let mut attempt = 0;
-                    let limit = crate::live::live_timeouts(&streams, &request.options).0;
+                    let limit = streams
+                        .iter()
+                        .filter(|s| stream_is_live(s))
+                        .map(|s| crate::live::live_timeouts(s, &request.options).0)
+                        .min()
+                        .unwrap_or(request.options.http_request_timeout);
                     let mut next = loop {
                         let mut next = streams.clone();
                         attempt += 1;
-                        let result = tokio::time::timeout(
+                        let result = refresh_live_streams(
+                            &mut next,
+                            source,
+                            &request,
+                            &mut config,
+                            &transport,
                             limit,
-                            refresh_live_streams(
-                                &mut next,
-                                source,
-                                &request,
-                                &mut config,
-                                &transport,
-                            ),
                         )
-                        .await
-                        .unwrap_or_else(|_| Err(Error::http("live refresh timed out")));
+                        .await;
                         match result {
                             Ok(()) => break next,
                             Err(e)
@@ -171,7 +176,6 @@ impl Feed {
                     };
                     events.extend(parser_diagnostic_events(&config));
                     wait = compute_live_wait_seconds(&next, request.options.live_wait_time);
-                    let timeouts = crate::live::live_timeouts(&next, &request.options);
                     windows.update(&next, wait, source == LoadedSourceKind::Hls);
                     streams = next.clone();
                     let ended = match catchup {
@@ -206,7 +210,6 @@ impl Feed {
                                 &headers,
                                 &client,
                                 &mut progress,
-                                timeouts,
                                 &windows,
                             )
                             .await?;

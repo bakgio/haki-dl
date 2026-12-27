@@ -172,6 +172,8 @@ impl DashParser {
                 });
             next_start = period_start + period_duration.unwrap_or_default();
             let period_base = extend_base_url(period, &base_url);
+            let before_period = streams.len();
+            let mut missing_media = false;
             let clock = PeriodClock {
                 dynamic: is_dynamic,
                 start: availability
@@ -213,6 +215,17 @@ impl DashParser {
                         apply_content_protection(&mut stream, adaptation, representation);
                     }
                     if let Some(playlist) = stream.playlist.as_mut() {
+                        // Relative addressing starts at the MPD. That default
+                        // and directory bases are never single-file media.
+                        if playlist
+                            .media_init
+                            .iter()
+                            .chain(playlist.media_parts.iter().flat_map(|p| &p.media_segments))
+                            .any(|s| !media_address(&s.url, url))
+                        {
+                            missing_media = true;
+                            continue;
+                        }
                         let bases = segment_bases(adaptation, representation);
                         let base_field =
                             |key| bases.iter().flatten().find_map(|&node| attr(node, key));
@@ -268,6 +281,9 @@ impl DashParser {
                     }
                     streams.push(stream);
                 }
+            }
+            if missing_media && streams.len() == before_period {
+                return Err(Error::protocol("DASH period has no usable media address"));
             }
         }
         Ok(DashManifest {
@@ -475,11 +491,13 @@ impl DashParser {
             let mut inherited = playlist.clone();
             self.parse_segment_list(list, base_url, &mut inherited)?;
             let part = &inherited.media_parts[0];
-            // Do not replace a complete representation with an incomplete fallback list.
+            // A shorter inherited list may be the only actual media. Prefer
+            // a complete standalone file when there is one.
             if !part.media_segments.is_empty()
-                && period_duration.is_none_or(|d| {
-                    part.total_duration() == 0.0 || part.total_duration() + 0.001 >= d
-                })
+                && (!media_address(base_url, &playlist.url)
+                    || period_duration.is_none_or(|d| {
+                        part.total_duration() == 0.0 || part.total_duration() + 0.001 >= d
+                    }))
             {
                 *playlist = inherited;
             }
@@ -1341,6 +1359,17 @@ fn format_variable(value: String, prefix: &str, number: i64) -> String {
     }
     out.push_str(input);
     out
+}
+
+fn media_address(resource: &str, manifest: &str) -> bool {
+    let resource = resource
+        .split_once('#')
+        .map_or(resource, |(url, _)| url)
+        .trim();
+    let path = resource.split_once('?').map_or(resource, |(path, _)| path);
+    !path.is_empty()
+        && !path.ends_with(['/', '\\'])
+        && resource != manifest.split_once('#').map_or(manifest, |(url, _)| url)
 }
 
 fn extend_base_url(node: roxmltree::Node<'_, '_>, base_url: &str) -> String {

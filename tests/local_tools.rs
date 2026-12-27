@@ -3,6 +3,83 @@
 use std::process::Command;
 
 #[test]
+fn redirected_selection_uses_surviving_hls_groups_without_a_prompt() -> std::io::Result<()> {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    std::fs::write(
+        root.join("master.m3u8"),
+        r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="normal",LANGUAGE="en",NAME="English",URI="removed-audio.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",LANGUAGE="fr",NAME="French",URI="audio.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="cc",LANGUAGE="en",NAME="Caption",URI="removed-sub.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="other-cc",LANGUAGE="de",NAME="German",URI="captions.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="normal",SUBTITLES="cc",RESOLUTION=1280x720
+video.m3u8
+"#,
+    )?;
+    for name in ["video", "audio", "captions"] {
+        std::fs::write(
+            root.join(format!("{name}.m3u8")),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n",
+        )?;
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_haki-dl"))
+        .current_dir(root)
+        .args([
+            "master.m3u8",
+            "--no-config",
+            "--no-log",
+            "--write-meta-json",
+            "false",
+            "--disable-update-check",
+            "--skip-download",
+            "--no-ansi-color",
+            "--drop-audio",
+            "lang=en:for=all",
+            "--drop-subtitle",
+            "lang=en:for=all",
+            "--ffmpeg-binary-path",
+        ])
+        .arg(std::env::current_exe()?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let start = Instant::now();
+    while child.try_wait()?.is_none() {
+        if start.elapsed() > Duration::from_secs(5) {
+            child.kill()?;
+            child.wait()?;
+            return Err(std::io::Error::other(
+                "redirected selection waited for input",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let result = child.wait_with_output()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.status.success(), "{text}");
+    let selected = text
+        .rsplit_once("Selected streams:")
+        .ok_or_else(|| std::io::Error::other(text.clone()))?
+        .1;
+    assert!(
+        selected.contains("French") && selected.contains("German") && selected.contains("1280x720"),
+        "{selected}"
+    );
+    assert!(!selected.contains("English") && !selected.contains("Caption"));
+    Ok(())
+}
+
+#[test]
 fn structured_inputs_expand_in_order_and_imports_stay_files() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

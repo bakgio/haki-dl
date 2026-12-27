@@ -29,13 +29,14 @@ use crate::selection::{format_save_pattern, handle_file_collision, valid_file_na
 use crate::stream_label::{stream_download_label, stream_short_label};
 
 const EXPIRED_MEDIA: &str = "expired live segment, continuing with available media";
+const LIVE_HEADER_TIMEOUT: &str = "live segment request timed out";
 const BUFFER_SIZE: usize = 16 * 1024;
 const LARGE_SPLIT_SIZE: i64 = 10 * 1024 * 1024;
 const SEGMENT_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DownloadEventEmitter {
-    live_timeouts: Option<(Duration, Duration)>,
+    live_timeout: Option<Duration>,
     recovery: Option<crate::live::recovery::RetryPolicy>,
     callback: Option<ProgressCallback>,
     shared_events: Option<Arc<Mutex<Vec<ProgressEvent>>>>,
@@ -45,21 +46,21 @@ impl DownloadEventEmitter {
     pub(crate) fn new(callback: Option<&ProgressCallback>) -> Self {
         Self {
             callback: callback.cloned(),
-            live_timeouts: None,
+            live_timeout: None,
             recovery: None,
             shared_events: None,
         }
     }
 
-    pub(crate) fn with_live_timeouts(mut self, timeouts: (Duration, Duration)) -> Self {
-        self.live_timeouts = Some(timeouts);
+    pub(crate) fn with_live_timeout(mut self, timeout: Duration) -> Self {
+        self.live_timeout = Some(timeout);
         self
     }
 
     fn with_shared_events(&self, shared_events: Arc<Mutex<Vec<ProgressEvent>>>) -> Self {
         Self {
             callback: self.callback.clone(),
-            live_timeouts: self.live_timeouts,
+            live_timeout: self.live_timeout,
             recovery: self.recovery.clone(),
             shared_events: Some(shared_events),
         }
@@ -383,6 +384,7 @@ impl SegmentDownloader {
         let policy = emitter.recovery.as_ref().filter(|_| segment.index >= 0);
         let mut failure = None;
         let mut deadline = None;
+        let mut retry_header_limit = None;
         loop {
             let mut delayed_404 = false;
             let attempt = async {
@@ -399,6 +401,7 @@ impl SegmentDownloader {
                     events,
                     http_client,
                     emitter,
+                    retry_header_limit,
                 )
                 .await
             };
@@ -410,6 +413,12 @@ impl SegmentDownloader {
                 attempt.await
             };
             if let (Err(Error::Http { message }), Some(p)) = (&result, policy) {
+                // A short fragment may consistently take longer to publish
+                // than to play. On a bounded recovery attempt, allow headers
+                // the track timeout while keeping the shorter idle read limit.
+                if message == LIVE_HEADER_TIMEOUT {
+                    retry_header_limit = emitter.live_timeout;
+                }
                 let not_found = message.starts_with("HTTP status 404 ");
                 let (start, (publication, budget)) = *failure
                     .get_or_insert_with(|| (tokio::time::Instant::now(), p.budgets(segment)));
@@ -507,6 +516,7 @@ impl SegmentDownloader {
         events: &mut Vec<ProgressEvent>,
         http_client: &ReqwestClient,
         emitter: &DownloadEventEmitter,
+        retry_header_limit: Option<Duration>,
     ) -> Result<SegmentDownloadResult> {
         if let Some(parent) = save_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -567,6 +577,7 @@ impl SegmentDownloader {
             events,
             http_client,
             emitter,
+            retry_header_limit,
         )
         .await
     }
@@ -674,14 +685,7 @@ impl DownloadScheduler {
         progress_callback: Option<&ProgressCallback>,
         hooks: &DownloadHooks,
     ) -> (Result<Vec<StreamDownloadResult>>, Vec<ProgressEvent>) {
-        let mut emitter = DownloadEventEmitter::new(progress_callback);
-        if !options.live_perform_as_vod
-            && streams
-                .iter()
-                .any(|s| s.playlist.as_ref().is_some_and(|p| p.is_live))
-        {
-            emitter = emitter.with_live_timeouts(crate::live::live_timeouts(streams, options));
-        }
+        let emitter = DownloadEventEmitter::new(progress_callback);
         if options.concurrent_download {
             return self
                 .download_streams_concurrent_capture_with_hooks(
@@ -805,6 +809,18 @@ impl DownloadScheduler {
         emitter: &DownloadEventEmitter,
         hooks: &DownloadHooks,
     ) -> Result<StreamDownloadResult> {
+        let live_emitter;
+        let emitter = if emitter.live_timeout.is_none()
+            && !options.live_perform_as_vod
+            && stream.playlist.as_ref().is_some_and(|p| p.is_live)
+        {
+            live_emitter = emitter
+                .clone()
+                .with_live_timeout(crate::live::live_timeouts(stream, options).1);
+            &live_emitter
+        } else {
+            emitter
+        };
         let groups = if hooks.recovery.is_some() {
             live_init_groups(stream)
         } else {
@@ -2117,21 +2133,25 @@ async fn download_http(
     events: &mut Vec<ProgressEvent>,
     client: &ReqwestClient,
     emitter: &DownloadEventEmitter,
+    retry_header_limit: Option<Duration>,
 ) -> Result<SegmentDownloadResult> {
     let mut current_url = segment.url.clone();
     let mut redirected_headers = headers.clone();
     let mut redirects = 0;
     let headers = &mut redirected_headers;
+    let read_limit = emitter
+        .live_timeout
+        .map(|limit| crate::live::segment_timeout(segment.duration, limit));
     loop {
         let mut request = client.get(&current_url);
         request = apply_request_headers(request, headers);
         if let Some(range) = range_header(segment)? {
             request = request.header("Range", &range);
         }
-        let response = if let Some((limit, _)) = emitter.live_timeouts {
+        let response = if let Some(limit) = retry_header_limit.or(read_limit) {
             tokio::time::timeout(limit, request.send())
                 .await
-                .map_err(|_| Error::http("live segment request timed out"))?
+                .map_err(|_| Error::http(LIVE_HEADER_TIMEOUT))?
         } else {
             request.send().await
         }
@@ -2180,7 +2200,7 @@ async fn download_http(
             headers,
             response,
             save_path,
-            emitter.live_timeouts.is_none(),
+            emitter.live_timeout.is_none(),
         )
         .await?;
         let response_content_length = staging.total;
@@ -2196,12 +2216,6 @@ async fn download_http(
             guard.total_downloaded = guard.total_downloaded.saturating_add(staging.offset);
             attempt.credited = staging.offset;
         }
-        let read_limit = emitter.live_timeouts.map(|(_, limit)| {
-            Duration::try_from_secs_f64(segment.duration * 2.0)
-                .ok()
-                .filter(|d| !d.is_zero())
-                .map_or(limit, |d| limit.min(d))
-        });
         let mut read_started = Instant::now();
         loop {
             let poll = read_limit.map_or(SEGMENT_READ_TIMEOUT, |d| {

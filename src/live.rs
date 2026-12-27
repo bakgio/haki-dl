@@ -120,30 +120,22 @@ fn batch_duration(segments: &[MediaSegment]) -> Duration {
     })
 }
 
-pub(crate) fn live_timeouts(streams: &[Stream], options: &DownloadOptions) -> (Duration, Duration) {
-    let manual = options.http_request_timeout;
-    if options.http_request_timeout_explicit || manual != Duration::from_secs(100) {
-        return (manual, manual);
+// Each playlist fetch gets its own deadline. Keep expiry separate from a
+// loader failure so it cannot trigger a master or original-URL fallback.
+pub(crate) async fn refresh_request<T>(
+    limit: Option<Duration>,
+    fetch: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, fetch)
+            .await
+            .map_err(|_| Error::http("live refresh timed out")),
+        None => Ok(fetch.await),
     }
-    let mut durations: Vec<_> = streams
-        .iter()
-        .filter_map(|s| s.playlist.as_ref())
-        .flat_map(|p| &p.media_parts)
-        .flat_map(|p| &p.media_segments)
-        .map(|s| s.duration)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .collect();
-    let middle = durations.len() / 2;
-    let typical = if durations.is_empty() {
-        5.0
-    } else {
-        *durations.select_nth_unstable_by(middle, f64::total_cmp).1
-    };
-    (
-        Duration::from_secs_f64(typical.clamp(3.0, 10.0)),
-        Duration::from_secs_f64(typical.clamp(5.0, 15.0)),
-    )
 }
+
+mod timeout;
+pub(crate) use timeout::{live_timeouts, segment_timeout};
 
 /// Live refresh filtering result.
 #[derive(Clone, Debug, PartialEq)]

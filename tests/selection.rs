@@ -167,6 +167,66 @@ fn role_and_video_range_filters_are_applied() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn linked_hls_defaults_choose_one_survivor_per_group() {
+    let video = Stream {
+        media_type: Some(MediaType::Video),
+        audio_id: Some("linked".into()),
+        subtitle_id: Some("missing".into()),
+        ..Stream::default()
+    };
+    let track = |kind, id: &str| Stream {
+        media_type: Some(kind),
+        group_id: Some(id.into()),
+        ..Stream::default()
+    };
+    let other = track(MediaType::Audio, "other");
+    let linked = track(MediaType::Audio, "linked");
+    let captions = track(MediaType::Subtitles, "cc");
+    let mut streams = vec![
+        video.clone(),
+        other.clone(),
+        linked.clone(),
+        captions.clone(),
+    ];
+    assert_eq!(
+        haki_dl::interactive_default_streams(&streams),
+        [video.clone(), linked, captions.clone()]
+    );
+    streams.remove(2);
+    assert_eq!(
+        haki_dl::interactive_default_streams(&streams),
+        [video, other, captions]
+    );
+}
+
+#[test]
+fn distinct_subtitle_urls_and_roles_survive_overlapping_filters() -> Result<(), Box<dyn Error>> {
+    let first = Stream {
+        id: "s".into(),
+        media_type: Some(MediaType::Subtitles),
+        role: Some(RoleType::Subtitle),
+        roles: vec![RoleType::Subtitle],
+        url: "a.m3u8".into(),
+        ..Stream::default()
+    };
+    let mut second = first.clone();
+    second.url = "b.m3u8".into();
+    let mut third = first.clone();
+    third.roles.push(RoleType::Commentary);
+    let streams = vec![first, second, third];
+    assert_eq!(
+        auto_select_for_extractor(&streams, Some(ExtractorType::Hls)),
+        streams
+    );
+    let filters = [StreamFilter::all(), StreamFilter::all()];
+    assert_eq!(
+        apply_stream_filters(&streams, &[], &[], &filters, &[], &[], &[])?,
+        streams
+    );
+    Ok(())
+}
+
+#[test]
 fn drop_filter_distinguishes_streams_by_display_metadata() -> Result<(), Box<dyn Error>> {
     let streams = vec![
         Stream {

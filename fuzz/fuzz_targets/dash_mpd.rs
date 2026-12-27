@@ -14,6 +14,11 @@ fuzz_target!(|data: &[u8]| {
     let parser = DashParser::new();
     let config = ParserConfig::default();
     if let Ok(mut parsed) = parser.parse(&raw, "https://example.invalid/fuzz/stream.mpd", &config) {
+        let _ = haki_dl::auto_select_for_extractor(
+            &parsed.streams,
+            Some(haki_dl::ExtractorType::MpegDash),
+        );
+        let _ = haki_dl::interactive_default_streams(&parsed.streams);
         if parsed.is_dynamic {
             haki_dl::sync_live_startup_windows(
                 &mut parsed.streams,

@@ -76,7 +76,7 @@ use crate::observability::{
 use crate::processor::ParserConfig;
 use crate::progress::AggregateProgress;
 use crate::selection::{
-    apply_custom_range, auto_select_for_extractor, clean_ad_segments, filter_drop, filter_keep,
+    apply_custom_range, auto_select_for_extractor, clean_ad_segments, filter_drop,
     format_save_pattern, handle_file_collision, handle_file_collision_with_reserved,
     interactive_default_streams, order_streams, save_name_from_input, subtitle_only_streams,
     valid_file_name,
@@ -480,8 +480,10 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     let explicit_filters = request.stream_selector == StreamSelector::Interactive
         && has_keep_filters(&request.options);
     if dash_vod {
+        // A removed alternative still makes an unlabelled continuation ambiguous.
+        labels = crate::dash::AudioLabels::new(&manifest.streams);
         if dash_range || !request.options.ad_keywords.is_empty() {
-            crate::dash::index_periods(&mut manifest.streams);
+            crate::dash::index_periods(&mut manifest.streams, &labels);
         }
         crate::vod::drop_parts(&mut manifest.streams, &request.options.vod_drop_parts)?;
         if dash_range && let Some(range) = &request.options.custom_range {
@@ -499,7 +501,6 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             .await?;
             manifest.streams.retain(|s| s.segments_count() > 0);
         }
-        labels = crate::dash::AudioLabels::new(&manifest.streams);
         manifest.streams = plan_dash_vod(manifest.streams, &request, &labels)?;
         if request.stream_selector == StreamSelector::Auto
             || (request.stream_selector == StreamSelector::Interactive
@@ -2711,6 +2712,7 @@ async fn download_live_refreshes(
 
 struct LiveQueuedSegments {
     stream_index: usize,
+    timeout: Duration,
     stream: Stream,
     events: Vec<ProgressEvent>,
 }
@@ -2730,12 +2732,10 @@ async fn download_live_batches(
     headers: &BTreeMap<String, String>,
     http_client: &reqwest::Client,
     events: &mut Vec<ProgressEvent>,
-    timeouts: (Duration, Duration),
     recovery: &crate::live::recovery::Recovery,
 ) -> Result<Vec<LiveDownloadedBatch>> {
     clean_ad_segments_in_batches(batches, &request.options.ad_keywords)?;
     let shared_events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let emitter = DownloadEventEmitter::default().with_live_timeouts(timeouts);
     let mut realtime_hooks = realtime_decrypt_hooks(&request.options, &request.cancellation_token);
     realtime_hooks.recovery = Some(recovery.clone());
     let mut handles = tokio::task::JoinSet::new();
@@ -2748,7 +2748,7 @@ async fn download_live_batches(
         let headers = headers.clone();
         let http_client = http_client.clone();
         let events = Arc::clone(&shared_events);
-        let emitter = emitter.clone();
+        let emitter = DownloadEventEmitter::default().with_live_timeout(batch.timeout);
         let hooks = realtime_hooks.clone();
         handles.spawn(async move {
             let mut local_events = Vec::new();
@@ -2844,18 +2844,21 @@ async fn refresh_live_streams(
     request: &DownloadRequest,
     config: &mut ParserConfig,
     transport: &DefaultHttpClient,
+    limit: Duration,
 ) -> Result<()> {
     match source_kind {
         LoadedSourceKind::Hls => hls_parser_for_transport(transport)
-            .refresh_playlists(streams, config)
+            .refresh_live_playlists(streams, config, limit)
             .await
             .map(|_| ()),
         LoadedSourceKind::Dash => {
-            let loaded = reload_live_manifest(source_kind, request, config, transport).await?;
+            let loaded =
+                reload_live_manifest(source_kind, request, config, transport, limit).await?;
             DashParser::new().refresh_streams(streams, &loaded.text, &loaded.final_url, config)
         }
         LoadedSourceKind::Mss => {
-            let loaded = reload_live_manifest(source_kind, request, config, transport).await?;
+            let loaded =
+                reload_live_manifest(source_kind, request, config, transport, limit).await?;
             MssParser::new().refresh_streams(streams, &loaded.text, &loaded.final_url, config)
         }
         LoadedSourceKind::Iptv | LoadedSourceKind::HttpLiveTs => Ok(()),
@@ -2868,6 +2871,7 @@ async fn reload_live_manifest(
     request: &DownloadRequest,
     config: &mut ParserConfig,
     transport: &DefaultHttpClient,
+    limit: Duration,
 ) -> Result<crate::source::LoadedSource> {
     let original_url = config.original_url.clone();
     let current_url = if config.url.is_empty() {
@@ -2876,7 +2880,9 @@ async fn reload_live_manifest(
         config.url.clone()
     };
     let loader = source_loader_for_transport(transport);
-    match loader.load_source(&current_url, config).await {
+    match crate::live::refresh_request(Some(limit), loader.load_source(&current_url, config))
+        .await?
+    {
         Ok(loaded) => {
             if !original_url.is_empty() {
                 config.original_url = original_url;
@@ -2884,10 +2890,12 @@ async fn reload_live_manifest(
             ensure_loaded_kind(expected_kind, loaded)
         }
         Err(first_error) if !original_url.is_empty() && original_url != current_url => {
-            let loaded = loader
-                .load_source(&original_url, config)
-                .await
-                .map_err(|_| first_error)?;
+            let loaded = crate::live::refresh_request(
+                Some(limit),
+                loader.load_source(&original_url, config),
+            )
+            .await?
+            .map_err(|_| first_error)?;
             config.original_url = original_url;
             ensure_loaded_kind(expected_kind, loaded)
         }
@@ -3040,7 +3048,7 @@ async fn execute_iptv(
         StreamSelector::Auto => available.into_iter().take(1).collect(),
         _ if opts.auto_select => available.into_iter().take(1).collect(),
         _ if !opts.select_video.is_empty() => {
-            apply_keep_filter_list(&available, &opts.select_video)?
+            crate::selection::apply_keep_filters_to_group(&available, &opts.select_video)?
         }
         _ => select_streams_interactively(&available, opts)?,
     };
@@ -3956,7 +3964,7 @@ fn filter_candidates(streams: &[Stream], request: &DownloadRequest) -> Result<Ve
     ] {
         let group = apply_drop_filter_list(group, drop)?;
         if request.stream_selector == StreamSelector::Interactive && has_keep_filters(o) {
-            filtered.extend(apply_keep_filter_list(&group, keep)?);
+            filtered.extend(crate::selection::apply_keep_filters_to_group(&group, keep)?);
         } else {
             filtered.extend(group);
         }
@@ -4020,17 +4028,6 @@ fn apply_drop_filter_list(
     Ok(streams)
 }
 
-fn apply_keep_filter_list(
-    streams: &[Stream],
-    filters: &[crate::config::StreamFilter],
-) -> Result<Vec<Stream>> {
-    let mut selected = Vec::new();
-    for filter in filters {
-        selected.extend(filter_keep(streams, Some(filter))?);
-    }
-    Ok(selected)
-}
-
 fn select_streams_interactively(
     streams: &[Stream],
     options: &DownloadOptions,
@@ -4045,12 +4042,7 @@ fn select_streams_interactively(
     let default_indexes = streams
         .iter()
         .enumerate()
-        .filter_map(|(index, stream)| {
-            defaults
-                .iter()
-                .any(|default| stream_identity(default) == stream_identity(stream))
-                .then_some(index)
-        })
+        .filter_map(|(index, stream)| defaults.contains(stream).then_some(index))
         .collect::<Vec<_>>();
 
     #[cfg(feature = "cli")]

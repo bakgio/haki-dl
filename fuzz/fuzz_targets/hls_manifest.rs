@@ -34,6 +34,7 @@ fuzz_target!(|data: &[u8]| {
             .await
             && master.is_master
         {
+            let _ = haki_dl::interactive_default_streams(&master.streams);
             let _ = haki_dl::auto_select_for_extractor(
                 &master.streams,
                 Some(haki_dl::ExtractorType::Hls),

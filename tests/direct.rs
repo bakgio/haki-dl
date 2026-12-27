@@ -654,6 +654,186 @@ async fn cancellation_interrupts_a_stalled_segment_request() -> Result<()> {
 }
 
 #[tokio::test]
+async fn live_segment_deadline_covers_headers_and_stalled_body_reads() -> Result<()> {
+    use haki_dl::{DownloadScheduler, MediaPart, MediaSegment, Playlist, Stream};
+    for (send_headers, message) in [
+        (false, "live segment request timed out"),
+        (true, "live segment read stalled"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/seg.ts", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = accept(&listener).await?;
+            if send_headers {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabc",
+                    )
+                    .await?;
+            }
+            let mut buf = [0; 1];
+            let _ = socket.read(&mut buf).await;
+            Ok::<_, std::io::Error>(())
+        });
+        let stream = Stream {
+            playlist: Some(Playlist {
+                is_live: true,
+                media_parts: vec![MediaPart {
+                    media_segments: vec![MediaSegment {
+                        url,
+                        duration: 0.15,
+                        ..Default::default()
+                    }],
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = dir.path();
+        let mut options = local_options(root)?;
+        options.http_request_timeout = Duration::from_secs(10);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            DownloadScheduler::new().download_stream(
+                &stream,
+                0,
+                &root.join("tmp"),
+                &root.join("out"),
+                &options,
+                &Default::default(),
+                false,
+                &mut Vec::new(),
+            ),
+        )
+        .await
+        .map_err(|_| Error::http("live deadline was not applied"))?;
+        assert!(
+            matches!(result,Err(ref err) if err.to_string().contains(message)),
+            "{result:?}"
+        );
+        server.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_recovery_allows_late_headers_without_losing_fresh_media() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let list = dir.path().join("late.m3u8");
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    std::fs::write(
+        &list,
+        format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.25,\nhttp://{addr}/a.ts\n#EXTINF:0.75,\nhttp://{addr}/b.ts\n"
+        ),
+    )?;
+    let server =
+        tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, req) = accept(&listener).await?;
+                let slow = req.starts_with("get /a.ts ");
+                requests.push(slow);
+                if slow {
+                    // The first attempt times out after 0.5 s. A retry in the
+                    // recovery lane must be able to receive the same response.
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                }
+                let data = if slow { "AAAA" } else { "BBBB" };
+                let _ = socket.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{data}"
+            ).as_bytes()).await;
+            }
+            Ok::<_, std::io::Error>(requests)
+        });
+    let mut options = local_options(dir.path())?;
+    options.live_record_limit = Some(Duration::from_secs(1));
+    options.live_real_time_merge = true;
+    options.binary_merge = true;
+    options.download_retry_count = 1;
+    options.thread_count = 1;
+    options.save_name = Some("late".into());
+    let events =
+        complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await?;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, ProgressEvent::SegmentRetry { .. }))
+            .count(),
+        1
+    );
+    let requests = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .map_err(|_| Error::http("missing retry"))?
+        .map_err(|_| Error::http("live server failed"))??;
+    assert_eq!(requests, [true, false, true]);
+    assert_eq!(std::fs::read(dir.path().join("out/late.ts"))?, b"AAAABBBB");
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_sibling_playlists_get_independent_refresh_deadlines() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/master.m3u8", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let mut loaded = std::collections::BTreeSet::new();
+        // Master, two initial playlists, two refreshes and four media segments.
+        for _ in 0..9 {
+            let (mut socket, req) = accept(&listener).await?;
+            let path = req.split_whitespace().nth(1).unwrap_or_default();
+            let body = match path {
+                "/master.m3u8" => "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",URI=\"a.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=200000,AUDIO=\"a\"\nv.m3u8\n".into(),
+                "/v.m3u8" | "/a.m3u8" => {
+                    let mut text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{path}-1.ts\n");
+                    if !loaded.insert(path.to_owned()) {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        text.push_str(&format!("#EXTINF:1,\n{path}-2.ts\n#EXT-X-ENDLIST\n"));
+                    }
+                    text
+                }
+                _ => path.to_owned()
+            };
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    let mut options = local_options(dir.path())?;
+    options.http_request_timeout = Duration::from_millis(800);
+    options.live_real_time_merge = true;
+    options.live_keep_segments = false;
+    options.live_wait_time = Some(1);
+    options.binary_merge = true;
+    let result = complete(
+        DownloadRequest::new(url)
+            .with_options(options)
+            .with_stream_selector(haki_dl::StreamSelector::Auto),
+    )
+    .await;
+    server.abort();
+    result?;
+    let mut saved = std::fs::read_dir(dir.path().join("out"))?
+        .map(|entry| std::fs::read_to_string(entry?.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    saved.sort();
+    assert_eq!(
+        saved,
+        ["/a.m3u8-1.ts/a.m3u8-2.ts", "/v.m3u8-1.ts/v.m3u8-2.ts"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn newer_live_batch_downloads_while_the_first_retries() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1050,11 +1230,12 @@ async fn dash_audio_coverage_respects_identity_before_and_after_selection() -> R
     for id in ["a0", "a1", "fr", "desc"] {
         std::fs::write(root.join(format!("{id}.m4s")), id)?;
     }
-    let run = async |name: &str, filter: StreamFilter, drop: Vec<StreamFilter>| {
+    let run = async |name: &str, filter: StreamFilter, drop: Vec<StreamFilter>, ad: Vec<String>| {
         let options = DownloadOptions {
             auto_select: false,
             select_audio: vec![filter],
             drop_audio: drop,
+            ad_keywords: ad,
             binary_merge: true,
             save_name: Some(name.into()),
             ..local_options(root)?
@@ -1077,7 +1258,7 @@ async fn dash_audio_coverage_respects_identity_before_and_after_selection() -> R
     );
     std::fs::write(&list, source(&format!("{first}{french}{desc}"), &later))?;
     assert_eq!(
-        run("partial", StreamFilter::all(), vec![]).await?,
+        run("partial", StreamFilter::all(), vec![], vec![]).await?,
         ["a0a1", "desc", "fr"]
     );
     std::fs::write(
@@ -1085,7 +1266,7 @@ async fn dash_audio_coverage_respects_identity_before_and_after_selection() -> R
         source(&first, &later.replace("mp4a.40.2", "mp4a.40.5")),
     )?;
     assert!(matches!(
-        run("codec", StreamFilter::all(), vec![]).await,
+        run("codec", StreamFilter::all(), vec![], vec![]).await,
         Err(Error::Compatibility { .. })
     ));
     let boost = |id| audio(id, "en-US", "<Label>Boost High</Label>");
@@ -1105,13 +1286,147 @@ async fn dash_audio_coverage_respects_identity_before_and_after_selection() -> R
         name: Some("Boost".into()),
         ..StreamFilter::all()
     };
-    assert_eq!(run("keep", normal.clone(), vec![]).await?, ["a0", "a1"]);
     assert_eq!(
-        run("drop", StreamFilter::all(), vec![exclude]).await?,
+        run("keep", normal.clone(), vec![], vec![]).await?,
+        ["a0", "a1"]
+    );
+    assert_eq!(
+        run(
+            "ad",
+            StreamFilter::all(),
+            vec![],
+            vec![r"b[01]\.m4s".into()]
+        )
+        .await?,
+        ["a0", "a1"]
+    );
+    assert_eq!(
+        run("drop", StreamFilter::all(), vec![exclude], vec![]).await?,
         ["a0", "a1"]
     );
     std::fs::write(&list, source(&first, &missing))?;
-    assert_eq!(run("unique", normal, vec![]).await?, ["a0a1"]);
+    assert_eq!(run("unique", normal, vec![], vec![]).await?, ["a0a1"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_segment_ranges_count_only_periods_with_the_requested_track() -> Result<()> {
+    use haki_dl::{CustomRange, StreamFilter};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("tracks.mpd");
+    let audio = |id: &str, lang: &str, duration: u8, role: &str| {
+        format!(
+            r#"<AdaptationSet mimeType="audio/mp4" lang="{lang}">{role}<Representation id="{id}" bandwidth="128000"><SegmentTemplate duration="{duration}" media="{id}-$Number$.m4s"/></Representation></AdaptationSet>"#
+        )
+    };
+    for (name, earlier, lang, role, start) in [
+        ("late", false, "fr", "", 0),
+        ("gap", true, "fr", "", 2),
+        (
+            "description",
+            false,
+            "en",
+            r#"<Role value="description"/>"#,
+            0,
+        ),
+    ] {
+        let mut mpd = String::from(r#"<MPD mediaPresentationDuration="PT12S">"#);
+        for i in 0..3 {
+            mpd.push_str(r#"<Period duration="PT4S">"#);
+            mpd.push_str(&audio(&format!("en{i}"), "en", 1, ""));
+            if i == 2 || (i == 0 && earlier) {
+                mpd.push_str(&audio(&format!("alt{i}"), lang, 2, role));
+            }
+            mpd.push_str("</Period>");
+        }
+        std::fs::write(&list, mpd + "</MPD>")?;
+        for idx in 1..=2 {
+            std::fs::write(root.join(format!("alt2-{idx}.m4s")), format!("{name}{idx}"))?;
+        }
+        let options = DownloadOptions {
+            auto_select: false,
+            select_audio: vec![StreamFilter {
+                id: Some("^alt".into()),
+                ..StreamFilter::all()
+            }],
+            custom_range: Some(CustomRange::Segment {
+                input: format!("{start}-{}", start + 1),
+                start_index: start,
+                end_index: start + 1,
+            }),
+            binary_merge: true,
+            save_name: Some(name.into()),
+            ..local_options(root)?
+        };
+        let events =
+            complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await?;
+        let files = artifact_paths(&events).collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(files[0])?,
+            format!("{name}1{name}2")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_auto_select_downloads_the_playable_alternative_instead_of_the_mpd() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("video.mpd");
+    std::fs::write(root.join("clip"), b"media")?;
+    std::fs::write(
+        &list,
+        r#"<MPD><Period duration="PT2S"><AdaptationSet mimeType="video/mp4">
+        <Representation id="empty" bandwidth="2000000"/>
+        <Representation id="valid" bandwidth="1000000"><BaseURL>clip</BaseURL></Representation>
+    </AdaptationSet></Period></MPD>"#,
+    )?;
+    let options = DownloadOptions {
+        binary_merge: true,
+        ..local_options(root)?
+    };
+    let events = complete(
+        DownloadRequest::new(list.to_string_lossy())
+            .with_options(options)
+            .with_stream_selector(haki_dl::StreamSelector::Auto),
+    )
+    .await?;
+    let paths = artifact_paths(&events).collect::<Vec<_>>();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(std::fs::read(paths[0])?, b"media");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_auto_select_saves_both_subtitle_resources_with_matching_labels() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("subtitles.mpd");
+    let mut mpd = String::from(r#"<MPD><Period duration="PT2S">"#);
+    for label in ["first", "second"] {
+        std::fs::write(
+            root.join(format!("{label}.vtt")),
+            format!("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n{label}\n\n"),
+        )?;
+        mpd.push_str(&format!(r#"<AdaptationSet mimeType="text/vtt" lang="nl"><Role value="subtitle"/><Representation id="s"><BaseURL>{label}.vtt</BaseURL></Representation></AdaptationSet>"#));
+    }
+    std::fs::write(&list, mpd + "</Period></MPD>")?;
+    let events = complete(
+        DownloadRequest::new(list.to_string_lossy())
+            .with_options(local_options(root)?)
+            .with_stream_selector(haki_dl::StreamSelector::Auto),
+    )
+    .await?;
+    let files = artifact_paths(&events)
+        .map(std::fs::read_to_string)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files.len(), 2);
+    for label in ["first", "second"] {
+        assert_eq!(files.iter().filter(|s| s.contains(label)).count(), 1);
+    }
     Ok(())
 }
 

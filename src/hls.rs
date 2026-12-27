@@ -7,6 +7,7 @@ use crate::config::LogLevel;
 use crate::datetime::parse_manifest_timestamp;
 use crate::error::{Error, Result};
 use crate::http::DefaultHttpClient;
+use crate::live::refresh_request;
 use crate::manifest::{
     EncryptionInfo, EncryptionMethod, ExtractorType, KeySource, MediaPart, MediaSegment, MediaType,
     Playlist, Stream,
@@ -17,6 +18,7 @@ use crate::processor::{
     KeyProcessor, ParserConfig, UrlProcessor, resolve_media_url,
 };
 use crate::source::SourceLoader;
+use std::time::Duration;
 
 const ALLOW_HLS_MULTI_EXT_MAP_WARNING: &str = "Multiple #EXT-X-MAP tags are now allowed for detection. However, this software may not handle them correctly. Please manually verify the content's integrity";
 
@@ -130,7 +132,8 @@ impl HlsParser {
         streams: &mut [Stream],
         config: &mut ParserConfig,
     ) -> Result<bool> {
-        self.fetch_playlists_inner(streams, config, false).await
+        self.fetch_playlists_inner(streams, config, false, None)
+            .await
     }
 
     async fn fetch_playlists_inner(
@@ -138,6 +141,7 @@ impl HlsParser {
         streams: &mut [Stream],
         config: &mut ParserConfig,
         force_refresh: bool,
+        limit: Option<Duration>,
     ) -> Result<bool> {
         let mut requires_binary_merge = false;
         let mut refreshed = false;
@@ -150,10 +154,11 @@ impl HlsParser {
             }
             let master_url = config.url.clone();
             let mut child = config.clone();
-            let loaded = match self
-                .source_loader
-                .load_source(&stream.url, &mut child)
-                .await
+            let loaded = match refresh_request(
+                limit,
+                self.source_loader.load_source(&stream.url, &mut child),
+            )
+            .await?
             {
                 Ok(loaded) => loaded,
                 Err(error) if !refreshed && should_refresh_from_master(&master_url, stream) => {
@@ -162,7 +167,7 @@ impl HlsParser {
                         "Can not load m3u8. Try refreshing url from master url...",
                     );
                     if !self
-                        .refresh_urls_from_master(streams, &master_url, config)
+                        .refresh_urls_from_master(streams, &master_url, config, limit)
                         .await?
                     {
                         return Err(error);
@@ -244,7 +249,18 @@ impl HlsParser {
         streams: &mut [Stream],
         config: &mut ParserConfig,
     ) -> Result<bool> {
-        self.fetch_playlists_inner(streams, config, true).await
+        self.fetch_playlists_inner(streams, config, true, None)
+            .await
+    }
+
+    pub(crate) async fn refresh_live_playlists(
+        &self,
+        streams: &mut [Stream],
+        config: &mut ParserConfig,
+        limit: Duration,
+    ) -> Result<bool> {
+        self.fetch_playlists_inner(streams, config, true, Some(limit))
+            .await
     }
 
     fn parse_master(&self, text: &str, url: &str, config: &ParserConfig) -> Result<Vec<Stream>> {
@@ -605,21 +621,27 @@ impl HlsParser {
         streams: &mut [Stream],
         master_url: &str,
         config: &mut ParserConfig,
+        limit: Option<Duration>,
     ) -> Result<bool> {
         if master_url.is_empty() {
             return Ok(false);
         }
         let mut master_config = config.clone();
-        let loaded = match self
-            .source_loader
-            .load_source(master_url, &mut master_config)
-            .await
+        let loaded = match refresh_request(
+            limit,
+            self.source_loader
+                .load_source(master_url, &mut master_config),
+        )
+        .await?
         {
             Err(first) if !config.original_url.is_empty() && master_url != config.original_url => {
-                self.source_loader
-                    .load_source(&config.original_url, &mut master_config)
-                    .await
-                    .map_err(|_| first)?
+                refresh_request(
+                    limit,
+                    self.source_loader
+                        .load_source(&config.original_url, &mut master_config),
+                )
+                .await?
+                .map_err(|_| first)?
             }
             other => other?,
         };

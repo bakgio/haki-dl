@@ -1042,7 +1042,7 @@ where
             apply_terminal_defaults(&mut request.options, stdout_redirected, stderr_redirected);
             let renderer = Arc::new(Mutex::new(ConsoleRenderer::new(&request.options)));
             install_console_cancel_handler(&request.cancellation_token, Arc::clone(&renderer));
-            if stdout_redirected || stderr_redirected {
+            if (stdout_redirected || stderr_redirected) && request.options.no_ansi_color {
                 render_cli_notice(
                     &renderer,
                     LogLevel::Info,
@@ -1313,11 +1313,7 @@ fn apply_terminal_defaults(
     stdout_redirected: bool,
     stderr_redirected: bool,
 ) {
-    if stdout_redirected || stderr_redirected {
-        if options.force_ansi_console && !options.no_ansi_color {
-            return;
-        }
-        options.force_ansi_console = true;
+    if (stdout_redirected || stderr_redirected) && !options.force_ansi_console {
         options.no_ansi_color = true;
     }
 }

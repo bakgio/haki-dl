@@ -223,8 +223,7 @@ pub(super) fn refreshed<'a>(
 // Source indexes belong to a representation chain. Parallel tracks can have
 // different segment durations, even within the same media type. A removed
 // period still consumes its original positions, including incompatible ads.
-pub(crate) fn index_periods(streams: &mut [Stream]) {
-    let labels = AudioLabels::new(streams);
+pub(crate) fn index_periods(streams: &mut [Stream], labels: &AudioLabels) {
     let mut offsets = vec![0i64; streams.len()];
     for kind in [
         crate::MediaType::Video,
@@ -241,10 +240,10 @@ pub(crate) fn index_periods(streams: &mut [Stream]) {
                 }
                 let offset = previous
                     .iter()
+                    .filter(|(old, _)| labels.same_track(old, s))
                     .max_by_key(|(old, _)| {
                         (
-                            rank(old, s, &labels),
-                            language(old).eq_ignore_ascii_case(language(s)),
+                            rank(old, s, labels),
                             old.resolution == s.resolution,
                             std::cmp::Reverse(
                                 old.bandwidth
@@ -259,7 +258,9 @@ pub(crate) fn index_periods(streams: &mut [Stream]) {
             }
             pos += period.len();
             if !next.is_empty() {
-                previous = next;
+                // A missing language or role leaves its own counter untouched.
+                previous.retain(|(old, _)| !next.iter().any(|(s, _)| labels.same_track(old, s)));
+                previous.extend(next);
             }
         }
     }

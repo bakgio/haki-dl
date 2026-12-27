@@ -23,7 +23,7 @@ pub(crate) fn stream_short_label(stream: &Stream) -> String {
                 stream.name.clone(),
                 stream.language.clone(),
                 channel_label(stream.channels.as_deref()),
-                role_label(stream.role),
+                role_label(stream),
             ],
         ),
         Some(MediaType::Subtitles) | Some(MediaType::ClosedCaptions) => compact_label(
@@ -32,7 +32,7 @@ pub(crate) fn stream_short_label(stream: &Stream) -> String {
                 stream.language.clone(),
                 stream.name.clone(),
                 stream.codecs.clone(),
-                role_label(stream.role),
+                role_label(stream),
                 None,
             ],
         ),
@@ -43,7 +43,7 @@ pub(crate) fn stream_short_label(stream: &Stream) -> String {
                 video_bitrate_kbps(stream.bandwidth),
                 frame_rate_label(stream.frame_rate),
                 stream.video_range.clone(),
-                role_label(stream.role),
+                role_label(stream),
             ],
         ),
     }
@@ -72,7 +72,7 @@ pub(crate) fn stream_full_label(stream: &Stream) -> String {
                 stream.language.clone(),
                 channel_label(stream.channels.as_deref()),
                 segment_count_label(stream.segments_count()),
-                role_label(stream.role),
+                role_label(stream),
                 duration_label(stream.total_duration()),
             ],
         ),
@@ -87,7 +87,7 @@ pub(crate) fn stream_full_label(stream: &Stream) -> String {
                     stream.codecs.clone(),
                     stream.characteristics.clone(),
                     segment_count_label(stream.segments_count()),
-                    role_label(stream.role),
+                    role_label(stream),
                     duration_label(stream.total_duration()),
                 ],
             )
@@ -103,7 +103,7 @@ pub(crate) fn stream_full_label(stream: &Stream) -> String {
                 stream.codecs.clone(),
                 stream.video_range.clone(),
                 segment_count_label(stream.segments_count()),
-                role_label(stream.role),
+                role_label(stream),
                 duration_label(stream.total_duration()),
             ],
         ),
@@ -131,7 +131,7 @@ pub(crate) fn stream_download_label(stream: &Stream) -> String {
                 stream.codecs.clone(),
                 stream.language.clone(),
                 channel_label(stream.channels.as_deref()),
-                role_label(stream.role),
+                role_label(stream),
             ],
         ),
         Some(MediaType::Subtitles) | Some(MediaType::ClosedCaptions) => compact_label(
@@ -141,7 +141,7 @@ pub(crate) fn stream_download_label(stream: &Stream) -> String {
                 stream.language.clone(),
                 stream.name.clone(),
                 stream.codecs.clone(),
-                role_label(stream.role),
+                role_label(stream),
                 None,
                 None,
             ],
@@ -155,7 +155,7 @@ pub(crate) fn stream_download_label(stream: &Stream) -> String {
                 frame_rate_label(stream.frame_rate),
                 stream.codecs.clone(),
                 stream.video_range.clone(),
-                role_label(stream.role),
+                role_label(stream),
             ],
         ),
     }
@@ -227,20 +227,31 @@ fn channel_label(value: Option<&str>) -> Option<String> {
         })
 }
 
-fn role_label(value: Option<RoleType>) -> Option<String> {
-    value.map(|role| match role {
-        RoleType::Subtitle => "Subtitle".to_string(),
-        RoleType::Main => "Main".to_string(),
-        RoleType::Alternate => "Alternate".to_string(),
-        RoleType::Supplementary => "Supplementary".to_string(),
-        RoleType::Commentary => "Commentary".to_string(),
-        RoleType::Dub => "Dub".to_string(),
-        RoleType::Description => "Description".to_string(),
-        RoleType::Sign => "Sign".to_string(),
-        RoleType::Metadata => "Metadata".to_string(),
-        RoleType::ForcedSubtitle => "ForcedSubtitle".to_string(),
-        RoleType::Numeric(value) => value.to_string(),
-    })
+fn role_label(stream: &Stream) -> Option<String> {
+    let mut roles = stream.roles.clone();
+    roles.extend(stream.role);
+    roles.sort_unstable();
+    roles.dedup();
+    if roles.is_empty() {
+        return None;
+    }
+    let names = roles
+        .into_iter()
+        .map(|role| match role {
+            RoleType::Subtitle => "Subtitle".to_string(),
+            RoleType::Main => "Main".to_string(),
+            RoleType::Alternate => "Alternate".to_string(),
+            RoleType::Supplementary => "Supplementary".to_string(),
+            RoleType::Commentary => "Commentary".to_string(),
+            RoleType::Dub => "Dub".to_string(),
+            RoleType::Description => "Description".to_string(),
+            RoleType::Sign => "Sign".to_string(),
+            RoleType::Metadata => "Metadata".to_string(),
+            RoleType::ForcedSubtitle => "ForcedSubtitle".to_string(),
+            RoleType::Numeric(value) => value.to_string(),
+        })
+        .collect::<Vec<_>>();
+    Some(names.join(", "))
 }
 
 fn encrypted_label(stream: &Stream) -> Option<String> {

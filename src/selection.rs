@@ -103,21 +103,25 @@ pub fn interactive_default_streams(streams: &[Stream]) -> Vec<Stream> {
         return Vec::new();
     };
     let mut selected = vec![first.clone()];
-    if let Some(audio_id) = &first.audio_id
-        && let Some(audio) = streams.iter().find(|stream| {
-            stream.media_type == Some(MediaType::Audio)
-                && stream.group_id.as_deref() == Some(audio_id.as_str())
-        })
-    {
-        selected.push(audio.clone());
+    for (kind, linked) in [
+        (MediaType::Audio, &first.audio_id),
+        (MediaType::Subtitles, &first.subtitle_id),
+    ] {
+        if let Some(group) = linked {
+            let mut candidates = streams.iter().filter(|s| s.media_type == Some(kind));
+            if let Some(track) = candidates
+                .clone()
+                .find(|s| s.group_id.as_ref() == Some(group))
+                .or_else(|| candidates.next())
+            {
+                selected.push(track.clone());
+            }
+        }
     }
-    if let Some(subtitle_id) = &first.subtitle_id
-        && let Some(subtitle) = streams.iter().find(|stream| {
-            stream.media_type == Some(MediaType::Subtitles)
-                && stream.group_id.as_deref() == Some(subtitle_id.as_str())
-        })
-    {
-        selected.push(subtitle.clone());
+    // A linked group already selected the audio default, even if the
+    // matching rendition wasn't first in the surviving list.
+    if first.audio_id.is_some() && media_is_video(first) {
+        return unique_streams(selected);
     }
     if let Some(fallback) = streams
         .iter()
@@ -310,11 +314,11 @@ pub fn apply_stream_filters(
         selected.extend(apply_keep_filters_to_group(&basic, select_video)?);
         selected.extend(apply_keep_filters_to_group(&audios, select_audio)?);
         selected.extend(apply_keep_filters_to_group(&subtitles, select_subtitle)?);
-    } else {
-        selected.extend(basic);
-        selected.extend(audios);
-        selected.extend(subtitles);
+        return Ok(selected);
     }
+    selected.extend(basic);
+    selected.extend(audios);
+    selected.extend(subtitles);
     Ok(unique_streams(selected))
 }
 
@@ -667,7 +671,7 @@ pub fn handle_file_collision_with_reserved(
     }
 }
 
-fn apply_keep_filters_to_group(
+pub(crate) fn apply_keep_filters_to_group(
     streams: &[Stream],
     filters: &[StreamFilter],
 ) -> Result<Vec<Stream>> {
@@ -675,7 +679,7 @@ fn apply_keep_filters_to_group(
     for filter in filters {
         selected.extend(filter_keep(streams, Some(filter))?);
     }
-    Ok(selected)
+    Ok(unique_streams(selected))
 }
 
 fn apply_drop_filters_to_group(
@@ -762,10 +766,10 @@ pub(crate) fn apply_for_choice(streams: Vec<Stream>, choice: &str) -> Vec<Stream
 }
 
 fn unique_streams(streams: Vec<Stream>) -> Vec<Stream> {
-    let mut seen = BTreeSet::new();
     let mut output = Vec::new();
     for stream in streams {
-        if seen.insert(display_identity(&stream)) {
+        // IDs and displayed labels can be shared by different renditions.
+        if !output.contains(&stream) {
             output.push(stream);
         }
     }
@@ -774,26 +778,6 @@ fn unique_streams(streams: Vec<Stream>) -> Vec<Stream> {
 
 fn media_is_video(stream: &Stream) -> bool {
     stream.media_type.is_none() || stream.media_type == Some(MediaType::Video)
-}
-
-fn display_identity(stream: &Stream) -> String {
-    format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}",
-        stream.media_type,
-        stream.group_id,
-        stream.language,
-        stream.name,
-        stream.codecs,
-        stream.bandwidth,
-        stream.resolution,
-        stream.frame_rate,
-        stream.channels,
-        stream.video_range,
-        stream.characteristics,
-        stream.role,
-        stream.segments_count(),
-        stream.total_duration().unwrap_or_default()
-    )
 }
 
 fn collision_attempts(name: &str, stream: &Stream) -> Vec<String> {

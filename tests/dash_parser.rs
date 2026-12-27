@@ -534,12 +534,93 @@ fn dash_refresh_updates_selected_stream_playlist_by_identity() -> Result<(), Box
 }
 
 #[test]
+fn dash_short_inherited_list_is_used_only_without_a_complete_file() -> Result<(), Box<dyn Error>> {
+    let mpd = r#"<MPD type="static"><Period duration="PT2S"><AdaptationSet mimeType="video/mp4">
+        <SegmentList duration="1"><Initialization sourceURL="header.mp4"/><SegmentURL media="piece.m4s"/></SegmentList>
+        <Representation id="inherited"/>
+        <Representation id="file"><BaseURL>whole.mp4</BaseURL></Representation>
+    </AdaptationSet></Period></MPD>"#;
+    let manifest = DashParser::new().parse(
+        mpd,
+        "https://example.test/manifest.mpd",
+        &ParserConfig::default(),
+    )?;
+    assert_eq!(manifest.streams.len(), 2);
+    for stream in manifest.streams {
+        let playlist = stream.playlist.ok_or("missing playlist")?;
+        let media = &playlist.media_parts[0].media_segments;
+        assert_eq!(media.len(), 1);
+        if stream.id == "inherited" {
+            assert_eq!(
+                playlist.media_init.ok_or("missing initialization")?.url,
+                "https://example.test/header.mp4"
+            );
+            assert_eq!(media[0].url, "https://example.test/piece.m4s");
+            assert_eq!(media[0].duration, 1.0);
+        } else {
+            assert_eq!(stream.id, "file");
+            assert!(playlist.media_init.is_none());
+            assert_eq!(media[0].url, "https://example.test/whole.mp4");
+            assert_eq!(media[0].duration, 2.0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dash_skips_missing_media_before_ranking_but_keeps_live_windows_and_file_bases()
+-> Result<(), Box<dyn Error>> {
+    let parse = |kind, body: &str| {
+        DashParser::new().parse(
+        &format!(r#"<MPD type="{kind}"><Period duration="PT2S"><AdaptationSet mimeType="video/mp4">{body}</AdaptationSet></Period></MPD>"#),
+        "https://example.test/manifest.mpd", &ParserConfig::default())
+    };
+    for body in [
+        "",
+        "<BaseURL>directory/</BaseURL>",
+        "<BaseURL>manifest.mpd</BaseURL>",
+        r#"<SegmentList duration="2"/>"#,
+        r#"<SegmentBase><Initialization range="0-9"/></SegmentBase>"#,
+        r#"<SegmentList><SegmentURL mediaRange="2-5"/></SegmentList>"#,
+        r#"<SegmentTemplate media="$Time$.m4s"><SegmentTimeline/></SegmentTemplate>"#,
+    ] {
+        let bad = format!(r#"<Representation id="bad" bandwidth="999">{body}</Representation>"#);
+        assert!(
+            matches!(parse("static", &bad), Err(haki_dl::Error::Protocol { .. })),
+            "{body}"
+        );
+        let mixed = bad
+            + r#"<Representation id="good" bandwidth="10"><BaseURL>file</BaseURL></Representation>"#;
+        let manifest = parse("static", &mixed)?;
+        assert_eq!(manifest.streams.len(), 1);
+        assert_eq!(manifest.streams[0].id, "good");
+    }
+    let inherited = parse(
+        "static",
+        r#"<BaseURL>movie</BaseURL><Representation id="single"><SegmentBase indexRange="1-9"/></Representation>"#,
+    )?;
+    assert_eq!(inherited.streams[0].segments_count(), 1);
+    for body in [
+        r#"<SegmentList duration="1"/>"#,
+        r#"<SegmentTemplate media="$Time$.m4s"><SegmentTimeline/></SegmentTemplate>"#,
+    ] {
+        let live = parse(
+            "dynamic",
+            &format!("<Representation>{body}</Representation>"),
+        )?;
+        assert_eq!(live.streams[0].segments_count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn dash_segment_base_roles_and_subtitle_extension() -> Result<(), Box<dyn Error>> {
     let mpd = r#"<MPD mediaPresentationDuration="PT10S">
   <Period id="p0">
     <AdaptationSet mimeType="application/ttml+xml" lang="en">
       <Role value="forced-subtitle"/>
       <Representation id="s1">
+        <BaseURL>captions.mp4</BaseURL>
         <SegmentBase>
           <Initialization sourceURL="sub.mp4" range="0-10"/>
         </SegmentBase>
@@ -568,6 +649,10 @@ fn dash_segment_base_roles_and_subtitle_extension() -> Result<(), Box<dyn Error>
     );
     assert_eq!(playlist.segments_count(), 1);
     assert_eq!(playlist.media_parts[0].media_segments[0].duration, 10.0);
+    assert_eq!(
+        playlist.media_parts[0].media_segments[0].url,
+        "http://cdn.example/subs/captions.mp4"
+    );
     Ok(())
 }
 
