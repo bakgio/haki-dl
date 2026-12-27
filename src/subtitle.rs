@@ -1183,43 +1183,139 @@ fn ttml_contents(node: roxmltree::Node<'_, '_>, images: &BTreeMap<String, String
         }
     }
 
-    let mut contents = Vec::new();
-    for child in node.children() {
+    // Text and spans form one inline flow. Only a break creates a new line.
+    // Walk iteratively so deeply nested input does not recurse on the stack.
+    let mut output = InlineText::default();
+    let mut parents = Vec::new();
+    let mut inherited = InlineStyle::default();
+    for ancestor in node
+        .ancestors()
+        .skip(1)
+        .filter(|n| n.is_element())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        inherited.apply(ancestor);
+    }
+    for child in node.descendants() {
+        while parents
+            .last()
+            .is_some_and(|(parent, _)| Some(*parent) != child.parent())
+        {
+            parents.pop();
+        }
+        let mut style = parents.last().map_or(inherited, |(_, style)| *style);
         if child.is_text() {
-            let text = child.text().unwrap_or_default().trim();
-            if !text.is_empty() {
-                contents.push(text.to_string());
-            }
+            output.push(child.text().unwrap_or_default(), style);
+        } else if child.is_element() && child.tag_name().name() == "br" {
+            output.line_break(style);
         } else if child.is_element() {
-            let text = text_from_ttml_element(child);
-            if text.is_empty() {
-                continue;
-            }
-            if matches!(
-                attr_local(child, "fontStyle").as_deref(),
-                Some("italic" | "oblique")
-            ) {
-                contents.push(format!("<i>{text}</i>"));
-            } else {
-                contents.push(text);
-            }
+            style.apply(child);
+            parents.push((child, style));
         }
     }
-    contents
+    output.set_tags(InlineStyle::default(), false);
+    if output.text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![output.text]
+    }
 }
 
-fn text_from_ttml_element(node: roxmltree::Node<'_, '_>) -> String {
-    let mut output = String::new();
-    for child in node.children() {
-        if child.is_text() {
-            output.push_str(child.text().unwrap_or_default().trim());
-        } else if child.is_element() && child.tag_name().name() == "br" {
-            output.push_str(NEWLINE);
-        } else if child.is_element() {
-            output.push_str(&text_from_ttml_element(child));
+#[derive(Clone, Copy, Default)]
+struct InlineStyle {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    preserve: bool,
+}
+
+impl InlineStyle {
+    fn apply(&mut self, node: roxmltree::Node<'_, '_>) {
+        for attr in node.attributes() {
+            match attr.name() {
+                "fontWeight" => self.bold = attr.value() == "bold",
+                "fontStyle" => self.italic = matches!(attr.value(), "italic" | "oblique"),
+                "textDecoration" => {
+                    for value in attr.value().split_whitespace() {
+                        match value {
+                            "underline" => self.underline = true,
+                            "none" | "noUnderline" => self.underline = false,
+                            _ => {}
+                        }
+                    }
+                }
+                "space" if attr.namespace() == Some("http://www.w3.org/XML/1998/namespace") => {
+                    self.preserve = attr.value() == "preserve"
+                }
+                _ => {}
+            }
         }
     }
-    output
+}
+
+#[derive(Default)]
+struct InlineText {
+    text: String,
+    open: Vec<usize>,
+    pending_space: bool,
+    line_has_text: bool,
+}
+
+impl InlineText {
+    fn set_tags(&mut self, style: InlineStyle, space: bool) {
+        const TAGS: [(&str, &str); 3] = [("<b>", "</b>"), ("<i>", "</i>"), ("<u>", "</u>")];
+        let active = [style.bold, style.italic, style.underline];
+        let next = (0..TAGS.len()).filter(|&i| active[i]);
+        let common = self
+            .open
+            .iter()
+            .copied()
+            .zip(next.clone())
+            .take_while(|(a, b)| a == b)
+            .count();
+        for i in self.open.drain(common..).rev() {
+            self.text.push_str(TAGS[i].1);
+        }
+        if space {
+            self.text.push(' ');
+        }
+        for i in next.skip(common) {
+            self.text.push_str(TAGS[i].0);
+            self.open.push(i);
+        }
+    }
+
+    fn line_break(&mut self, style: InlineStyle) {
+        self.set_tags(style, false);
+        self.text.push_str(NEWLINE);
+        self.line_has_text = false;
+        self.pending_space = false;
+    }
+
+    fn push(&mut self, text: &str, style: InlineStyle) {
+        let mut first = true;
+        for c in text.chars() {
+            if !style.preserve && matches!(c, ' ' | '\n' | '\r' | '\t') {
+                self.pending_space = self.line_has_text;
+                continue;
+            }
+            if c == '\n' {
+                self.line_break(style);
+                continue;
+            }
+            if first {
+                self.set_tags(style, self.pending_space);
+                first = false;
+            } else if self.pending_space {
+                self.text.push(' ');
+            }
+            self.pending_space = false;
+            self.line_has_text = true;
+            self.text.push(c);
+        }
+    }
 }
 
 fn attr_local(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {

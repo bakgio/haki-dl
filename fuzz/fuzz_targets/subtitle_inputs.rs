@@ -24,8 +24,25 @@ fuzz_target!(|data: &[u8]| {
         subtitle.left_shift_ms(base_timestamp_ms / 2);
     }
 
-    let documents = vec![text.into_owned()];
-    let _ = extract_ttml_documents(&documents, base_timestamp_ms);
+    let style = match data.first().copied().unwrap_or_default() % 3 {
+        0 => "italic",
+        1 => "normal",
+        _ => "oblique",
+    };
+    let sample = text
+        .chars()
+        .take(128)
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '&'))
+        .collect::<String>();
+    let inline = format!(
+        r#"<tt><body><div><p begin="1s" end="3s">Start <span fontWeight="bold"><span fontStyle="{style}">{sample}</span><br/><span textDecoration="underline">end</span></span>.</p></div></body></tt>"#
+    );
+    for doc in [text.into_owned(), inline] {
+        if let Ok(subtitle) = extract_ttml_documents(&[doc], base_timestamp_ms) {
+            let _ = format_subtitle(&subtitle, SubtitleFormat::Vtt);
+            let _ = format_subtitle(&subtitle, SubtitleFormat::Srt);
+        }
+    }
 
     let timescale = u32::from(data.get(1).copied().unwrap_or(1)).max(1);
     let segments = vec![data.to_vec()];

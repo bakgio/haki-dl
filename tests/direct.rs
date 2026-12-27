@@ -1159,6 +1159,91 @@ fn artifact_paths(events: &[ProgressEvent]) -> impl Iterator<Item = &std::path::
 }
 
 #[tokio::test]
+async fn dash_count_and_duration_filters_use_uncut_periods() -> Result<()> {
+    use haki_dl::{CustomRange, StreamFilter};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let list = root.join("filters.mpd");
+    let period = |i| {
+        format!(
+            r#"<Period duration="PT4S"><AdaptationSet mimeType="video/mp4">
+        <Representation id="v{i}"><SegmentTemplate duration="2" media="{i}-$Number$.m4s"/></Representation>
+        </AdaptationSet></Period>"#
+        )
+    };
+    std::fs::write(&list, format!("<MPD>{}{}</MPD>", period(0), period(1)))?;
+    std::fs::write(root.join("0-2.m4s"), "A")?;
+    std::fs::write(root.join("1-1.m4s"), "B")?;
+    let min = StreamFilter {
+        segment_count_min: Some(2),
+        playlist_duration_min: Some(4.),
+        ..StreamFilter::all()
+    };
+    let max = StreamFilter {
+        segment_count_max: Some(1),
+        playlist_duration_max: Some(2.),
+        ..StreamFilter::all()
+    };
+    for (name, select, drop, success) in [
+        ("keep-min", vec![min.clone()], vec![], true),
+        ("keep-max", vec![max.clone()], vec![], false),
+        ("drop-min", vec![], vec![min], false),
+        ("drop-max", vec![], vec![max], true),
+    ] {
+        let options = DownloadOptions {
+            custom_range: Some(CustomRange::Segment {
+                input: "1-2".into(),
+                start_index: 1,
+                end_index: 2,
+            }),
+            auto_select: select.is_empty(),
+            select_video: select,
+            drop_video: drop,
+            binary_merge: true,
+            save_name: Some(name.into()),
+            ..local_options(root)?
+        };
+        let result =
+            complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await;
+        if success {
+            let events = result?;
+            let files = artifact_paths(&events)
+                .map(std::fs::read_to_string)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            assert_eq!(files, ["AB"]);
+        } else {
+            assert!(matches!(result, Err(Error::Compatibility { .. })), "{name}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_part_prompt_skips_a_single_surviving_section() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("one.m3u8");
+    std::fs::write(
+        &list,
+        "#EXTM3U\n#EXTINF:2,\nabsent.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2,\nlast.ts\n#EXT-X-ENDLIST\n",
+    )?;
+    std::fs::write(root.join("last.ts"), "selected")?;
+    let options = DownloadOptions {
+        vod_select_parts: Some(true),
+        vod_drop_parts: vec![0],
+        binary_merge: true,
+        ..local_options(root)?
+    };
+    let events =
+        complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await?;
+    let files = artifact_paths(&events)
+        .map(std::fs::read_to_string)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files, ["selected"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn dash_filters_match_each_period_before_the_tracks_are_joined() -> Result<()> {
     use haki_dl::StreamFilter;
     let dir = tempfile::tempdir()?;

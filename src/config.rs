@@ -612,11 +612,9 @@ impl DownloadOptions {
         if self.use_ffmpeg_concat_demuxer && self.ffmpeg_concat_mode == FfmpegConcatMode::Protocol {
             return Err(Error::config("conflicting FFmpeg concatenation modes"));
         }
-        if self.vod_select_parts == Some(true)
-            && (!self.vod_drop_parts.is_empty() || self.vod_list_parts)
-        {
+        if self.vod_select_parts == Some(true) && self.vod_list_parts {
             return Err(Error::config(
-                "interactive VOD selection cannot be combined with listing or dropping parts",
+                "interactive VOD selection cannot be combined with listing parts",
             ));
         }
         Ok(())

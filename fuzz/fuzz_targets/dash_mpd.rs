@@ -44,6 +44,15 @@ fuzz_target!(|data: &[u8]| {
             let refresh = synthetic.replace("<!--label-->", "<Label>Boost</Label>");
             let _ = parser.refresh_streams(&mut parsed.streams, &refresh, url, &config);
         } else {
+            let _ = haki_dl::interactive_default_streams(&parsed.streams);
+            let _ = haki_dl::vod::list_parts(&parsed.streams);
+            let index = i64::from(data.get(3).copied().unwrap_or_default() % 8);
+            let range = haki_dl::CustomRange::Segment {
+                input: format!("{index}-{}", index + 1),
+                start_index: index,
+                end_index: index + 1,
+            };
+            haki_dl::apply_custom_range(&mut parsed.streams, Some(&range));
             let _ = haki_dl::vod::list_parts(&parsed.streams);
         }
     }

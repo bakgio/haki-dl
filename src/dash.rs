@@ -2,7 +2,7 @@
 
 mod index;
 mod tracks;
-pub(crate) use tracks::{TrackContext, index_periods};
+pub(crate) use tracks::{TrackContext, index_periods, period_predecessors};
 
 use crate::datetime::{parse_manifest_timestamp, parse_manifest_timestamp_millis};
 use crate::error::{Error, Result};
@@ -338,8 +338,18 @@ impl DashParser {
         client: &crate::http::DefaultHttpClient,
         config: &ParserConfig,
     ) -> Result<()> {
-        index::resolve_selected(streams, &client.async_client().await?, config).await;
-        Ok(())
+        index::resolve_selected(streams, &client.async_client().await?, config, None).await
+    }
+
+    // Before period planning, apply URL processors to the index request only.
+    // The retained media URLs go through normal processing once after selection.
+    pub(crate) async fn resolve_period_index(
+        &self,
+        stream: &mut Stream,
+        client: &reqwest::Client,
+        config: &ParserConfig,
+    ) -> Result<()> {
+        index::resolve_selected(std::slice::from_mut(stream), client, config, Some(self)).await
     }
 
     /// Applies configured URL processors to already-selected DASH streams.
@@ -1026,16 +1036,16 @@ pub(crate) fn ranked_tracks(
 }
 
 pub(crate) fn apply_dash_default_external_tracks(streams: &mut [Stream]) {
-    let audio_id = streams
-        .iter()
-        .filter(|stream| stream.media_type == Some(MediaType::Audio))
-        .max_by_key(|stream| stream.bandwidth.unwrap_or(0))
-        .and_then(|stream| stream.group_id.clone());
-    let subtitle_id = streams
-        .iter()
-        .filter(|stream| stream.media_type == Some(MediaType::Subtitles))
-        .max_by_key(|stream| stream.bandwidth.unwrap_or(0))
-        .and_then(|stream| stream.group_id.clone());
+    // Manifest order breaks equal-bandwidth ties, including after exclusions.
+    let preferred = |kind| {
+        streams
+            .iter()
+            .filter(|s| s.media_type == Some(kind))
+            .min_by_key(|s| std::cmp::Reverse(s.bandwidth))
+            .and_then(|s| s.group_id.clone())
+    };
+    let audio_id = preferred(MediaType::Audio);
+    let subtitle_id = preferred(MediaType::Subtitles);
     for stream in streams
         .iter_mut()
         .filter(|stream| stream.resolution.is_some())

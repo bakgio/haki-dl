@@ -365,14 +365,14 @@ pub(super) fn refreshed<'a>(
 // Source indexes belong to a representation chain. Parallel tracks can have
 // different segment durations, even within the same media type. A removed
 // period still consumes its original positions, including incompatible ads.
-pub(crate) fn index_periods(streams: &mut [Stream], labels: &TrackContext) {
-    let mut offsets = vec![0i64; streams.len()];
+pub(crate) fn period_predecessors(streams: &[Stream], labels: &TrackContext) -> Vec<Option<usize>> {
+    let mut predecessors = vec![None; streams.len()];
     for kind in [
         crate::MediaType::Video,
         crate::MediaType::Audio,
         crate::MediaType::Subtitles,
     ] {
-        let mut previous: Vec<(&Stream, i64)> = Vec::new();
+        let mut previous: Vec<(&Stream, usize)> = Vec::new();
         let mut pos = 0;
         for period in streams.chunk_by(|a, b| ordinal(a) == ordinal(b)) {
             let mut next = Vec::new();
@@ -380,7 +380,7 @@ pub(crate) fn index_periods(streams: &mut [Stream], labels: &TrackContext) {
                 if s.media_type.unwrap_or(crate::MediaType::Video) != kind {
                     continue;
                 }
-                let offset = previous
+                predecessors[pos + i] = previous
                     .iter()
                     .filter(|(old, _)| labels.same_track(old, s))
                     .max_by_key(|(old, _)| {
@@ -394,9 +394,8 @@ pub(crate) fn index_periods(streams: &mut [Stream], labels: &TrackContext) {
                             ),
                         )
                     })
-                    .map_or(0, |(_, end)| *end);
-                offsets[pos + i] = offset;
-                next.push((s, offset.saturating_add(s.segments_count() as i64)));
+                    .map(|(_, index)| *index);
+                next.push((s, pos + i));
             }
             pos += period.len();
             if !next.is_empty() {
@@ -406,7 +405,15 @@ pub(crate) fn index_periods(streams: &mut [Stream], labels: &TrackContext) {
             }
         }
     }
-    for (s, offset) in streams.iter_mut().zip(offsets) {
+    predecessors
+}
+
+// Count after index expansion, before any cuts or exclusions.
+pub(crate) fn index_periods(streams: &mut [Stream], predecessors: &[Option<usize>]) {
+    let mut ends = Vec::with_capacity(streams.len());
+    for (s, previous) in streams.iter_mut().zip(predecessors) {
+        let offset: i64 = previous.map_or(0, |i| ends[i]);
+        ends.push(offset.saturating_add(s.segments_count() as i64));
         if offset == 0 {
             continue;
         }

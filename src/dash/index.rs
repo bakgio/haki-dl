@@ -1,5 +1,5 @@
 //! Resolve small, flat ISO BMFF segment indexes for selected VOD clips.
-use crate::manifest::{MediaSegment, Playlist, Stream};
+use crate::manifest::{MediaSection, MediaSegment, Playlist, Stream};
 use crate::processor::ParserConfig;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -133,49 +133,36 @@ async fn read(
     (data.len() == length).then_some((data, size))
 }
 
-async fn resolve(
-    playlist: &mut Playlist,
+async fn resolve_section(
+    section: &MediaSection,
+    source: &MediaSegment,
+    url: &str,
     client: &reqwest::Client,
     config: &ParserConfig,
-) -> Option<()> {
-    if playlist.is_live || playlist.sections.len() != 1 {
-        return None;
-    }
-    let section = playlist.sections.get_mut(&0)?;
+) -> Option<(MediaSection, Vec<MediaSegment>)> {
     let period = section.period.as_ref()?;
     let (start, end) = period.index_range?;
-    let [part] = playlist.media_parts.as_mut_slice() else {
-        return None;
-    };
-    let [source] = part.media_segments.as_slice() else {
-        return None;
-    };
-    if source.start_range.is_some() {
-        return None;
-    }
-    let (data, total) = read(&source.url, start, end, client, config).await?;
+    let (data, total) = read(url, start, end, client, config).await?;
     let (earliest, segments) = parse(&data, start, total, source)?;
-    if playlist.media_init.is_none() {
+    let mut expanded = section.clone();
+    if expanded.init.is_none() {
         let (a, b) = period
             .initialization_range
             .or_else(|| Some((0, start.checked_sub(1)?)))?;
         if b >= start {
             return None;
         }
-        let init = MediaSegment {
+        expanded.init = Some(MediaSegment {
             index: -1,
             duration: 0.0,
             start_range: Some(i64::try_from(a).ok()?),
             expected_length: Some(i64::try_from(b - a + 1).ok()?),
             ..source.clone()
-        };
-        section.init = Some(init.clone());
-        playlist.media_init = Some(init);
+        });
     }
-    // The SIDX and MPD can use different timescales. Both origins are
-    // expressed in seconds here, relative to the same media clock.
+    // Both origins are in seconds, even if the MPD and SIDX use different scales.
     let mut local = earliest - period.presentation_time_offset;
-    section.segment_times = segments
+    expanded.segment_times = segments
         .iter()
         .map(|segment| {
             let time = (local, period.start + local);
@@ -183,26 +170,97 @@ async fn resolve(
             time
         })
         .collect();
-    part.media_segments = segments;
-    Some(())
+    Some((expanded, segments))
 }
 
-pub(crate) async fn resolve_selected(
-    streams: &mut [Stream],
+async fn resolve(
+    playlist: &mut Playlist,
     client: &reqwest::Client,
     config: &ParserConfig,
-) {
-    for playlist in streams.iter_mut().filter_map(|s| s.playlist.as_mut()) {
-        if playlist
-            .sections
-            .values()
-            .any(|s| s.period.as_ref().and_then(|p| p.index_range).is_some())
-            && resolve(playlist, client, config).await.is_none()
+    parser: Option<&super::DashParser>,
+) -> crate::Result<()> {
+    if playlist.is_live {
+        return Ok(());
+    }
+    // Fetch first. Cancellation must not leave the section map out of sync
+    // with media indexes. A bad index affects only its own period.
+    let mut expanded = std::collections::BTreeMap::new();
+    for part in &playlist.media_parts {
+        let [source] = part.media_segments.as_slice() else {
+            continue;
+        };
+        let Some(section) = playlist.sections.get(&source.index) else {
+            continue;
+        };
+        if source.start_range.is_some()
+            || section
+                .period
+                .as_ref()
+                .and_then(|p| p.index_range)
+                .is_none()
         {
+            continue;
+        }
+        let url = match parser {
+            Some(parser) => parser.process_resolved_url(&source.url, config)?,
+            None => source.url.clone(),
+        };
+        if let Some(result) = resolve_section(section, source, &url, client, config).await {
+            expanded.insert(source.index, result);
+        } else {
             config.push_diagnostic(
                 crate::LogLevel::Warn,
                 "DASH index unavailable or unsupported, keeping whole-file addressing",
             );
         }
     }
+    if expanded.is_empty() {
+        return Ok(());
+    }
+    // Each resolved file replaces one original position. Shift all later
+    // boundaries by the extra entries, preserving gaps and original times.
+    let mut extra = 0i64;
+    let mut shifts = std::collections::BTreeMap::new();
+    for (base, mut section) in std::mem::take(&mut playlist.sections) {
+        let new_base = base.saturating_add(extra);
+        shifts.insert(base, extra);
+        if let Some((new_section, segments)) = expanded.get_mut(&base) {
+            section = std::mem::take(new_section);
+            extra = extra.saturating_add(segments.len() as i64 - 1);
+        }
+        playlist.sections.insert(new_base, section);
+    }
+    for part in &mut playlist.media_parts {
+        let Some(first) = part.media_segments.first() else {
+            continue;
+        };
+        let base = first.index;
+        let shift = shifts
+            .range(..=base)
+            .next_back()
+            .map_or(0, |(_, shift)| *shift);
+        if let Some((_, mut segments)) = expanded.remove(&base) {
+            for seg in &mut segments {
+                seg.index = seg.index.saturating_add(base);
+            }
+            part.media_segments = segments;
+        }
+        for seg in &mut part.media_segments {
+            seg.index = seg.index.saturating_add(shift);
+        }
+    }
+    playlist.select_initialization();
+    Ok(())
+}
+
+pub(super) async fn resolve_selected(
+    streams: &mut [Stream],
+    client: &reqwest::Client,
+    config: &ParserConfig,
+    parser: Option<&super::DashParser>,
+) -> crate::Result<()> {
+    for playlist in streams.iter_mut().filter_map(|s| s.playlist.as_mut()) {
+        resolve(playlist, client, config, parser).await?;
+    }
+    Ok(())
 }

@@ -67,7 +67,7 @@ async fn ttml_extraction_handles_text_italics_images_and_png_writing() -> Result
     let mut sub = extract_ttml_documents(&documents, 0)?;
 
     assert_eq!(sub.cues.len(), 2);
-    assert_eq!(sub.cues[0].payload, format!("<i>Hello</i>{}World", nl()));
+    assert_eq!(sub.cues[0].payload, "<i>Hello</i>World");
     assert_eq!(sub.cues[1].payload, "Base64::iVBORw0KGgo=");
 
     let images = write_image_pngs(&mut sub, temp.path()).await?;
@@ -86,10 +86,7 @@ fn ttml_extraction_preserves_child_order_and_repairs_invalid_text() -> Result<()
     let ordered_sub = extract_ttml_documents(&ordered, 0)?;
 
     assert_eq!(ordered_sub.cues.len(), 1);
-    assert_eq!(
-        ordered_sub.cues[0].payload,
-        format!("Hello{}World{}Again", nl(), nl())
-    );
+    assert_eq!(ordered_sub.cues[0].payload, "Hello World Again");
 
     let repaired = vec![r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="00:00:00.000" end="00:00:01.000">1 < 2 tts:fontStyle="italic"</p></div></body></tt>"#.to_string()];
     let repaired_sub = extract_ttml_documents(&repaired, 0)?;
@@ -99,6 +96,30 @@ fn ttml_extraction_preserves_child_order_and_repairs_invalid_text() -> Result<()
         repaired_sub.cues[0].payload,
         "1 < 2 tts:fontStyle=\"italic\""
     );
+    Ok(())
+}
+
+#[test]
+fn ttml_inline_styles_and_explicit_breaks_survive_srt_and_webvtt() -> Result<(), Box<dyn Error>> {
+    let xml = r#"<tt xmlns:tts="http://www.w3.org/ns/ttml#styling"><body><div>
+    <p begin="1s" end="2s">One <span tts:fontWeight="bold">two <span tts:fontStyle="italic">three</span></span>, four<br/>
+       <span tts:textDecoration="underline">five<br/>six</span>!</p>
+    <p begin="2s" end="3s" xml:space="preserve">  A  <span>B</span>  C  </p>
+    <p begin="3s" end="4s" tts:fontStyle="oblique">First <span tts:fontStyle="normal">second</span> third</p>
+    <p begin="4s" end="5s"><span>half</span><span>way</span> to&#160;go</p>
+    </div></body></tt>"#;
+    let sub = extract_ttml_documents(&[xml.into()], 0)?;
+    assert_eq!(sub.cues.len(), 4);
+    let expected = format!(
+        "One <b>two <i>three</i></b>, four{}<u>five{}six</u>!",
+        nl(),
+        nl()
+    );
+    assert_eq!(sub.cues[0].payload, expected);
+    assert!(sub.to_srt().contains(&expected) && sub.to_vtt().contains(&expected));
+    assert_eq!(sub.cues[1].payload, "  A  B  C  ");
+    assert_eq!(sub.cues[2].payload, "<i>First</i> second <i>third</i>");
+    assert_eq!(sub.cues[3].payload, "halfway to\u{a0}go");
     Ok(())
 }
 

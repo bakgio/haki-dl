@@ -466,13 +466,6 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal()
     });
-    if dash_vod && prompt_parts {
-        let parts = crate::vod::list_parts(&manifest.streams)?;
-        if parts.len() > 1 || request.options.vod_select_parts == Some(true) {
-            request.options.vod_drop_parts =
-                crate::vod::prompt(&manifest.streams, &request, &transport, &config).await?;
-        }
-    }
     let dash_range = dash_vod
         && request.options.custom_range.is_some()
         && crate::vod::list_parts(&manifest.streams)?.len() > 1;
@@ -483,13 +476,22 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         // A removed alternative still makes an unlabelled continuation ambiguous.
         labels = crate::dash::TrackContext::new(&manifest.streams);
         if dash_range || !request.options.ad_keywords.is_empty() {
-            crate::dash::index_periods(&mut manifest.streams, &labels);
+            let previous = crate::dash::period_predecessors(&manifest.streams, &labels);
+            if dash_range {
+                request
+                    .cancellation_token
+                    .until_cancelled(resolve_dash_period_indexes(
+                        &mut manifest.streams,
+                        &previous,
+                        &request,
+                        &transport,
+                        &config,
+                    ))
+                    .await??;
+            }
+            crate::dash::index_periods(&mut manifest.streams, &previous);
         }
         crate::vod::drop_parts(&mut manifest.streams, &request.options.vod_drop_parts)?;
-        if dash_range && let Some(range) = &request.options.custom_range {
-            crate::vod::DashTimeline::cut_media(&mut manifest.streams, range);
-            manifest.streams.retain(|s| s.segments_count() > 0);
-        }
         if !request.options.ad_keywords.is_empty() {
             clean_ad_segments_with_logs(
                 &mut manifest.streams,
@@ -501,7 +503,14 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             .await?;
             manifest.streams.retain(|s| s.segments_count() > 0);
         }
-        manifest.streams = plan_dash_vod(manifest.streams, &request, &labels)?;
+        manifest.streams = exclude_dash_tracks(manifest.streams, &request)?;
+        if prompt_parts {
+            let drop = crate::vod::prompt(&manifest.streams, &request, &transport, &config).await?;
+            crate::vod::drop_parts(&mut manifest.streams, &drop)?;
+            request.options.vod_drop_parts.extend(drop);
+        }
+        let range = request.options.custom_range.as_ref().filter(|_| dash_range);
+        manifest.streams = plan_dash_vod(manifest.streams, &request, &labels, range)?;
         if request.stream_selector == StreamSelector::Auto
             || (request.stream_selector == StreamSelector::Interactive
                 && request.options.auto_select
@@ -555,6 +564,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     }
     if loaded.kind == LoadedSourceKind::Dash
         && !dash_range
+        && !request.options.vod_list_parts
         && request.options.custom_range.is_some()
     {
         request
@@ -583,33 +593,33 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             }
         }
     }
-    let interactive = !dash_vod
-        && prompt_parts
-        && (!selected_is_live || request.options.vod_select_parts == Some(true));
-    if request.options.vod_list_parts || interactive {
-        let parts = crate::vod::list_parts(&selected)?;
-        if request.options.vod_list_parts {
-            for part in parts {
-                events.push(ProgressEvent::Log {
-                    level: LogLevel::Info,
-                    message: part.to_string(),
-                });
-            }
-            events.push(ProgressEvent::Finished { success: true });
-            emit_new_progress_events(
-                &events,
-                progress_callback.as_ref(),
-                &mut emitted_event_count,
-            )?;
-            return Ok(events);
+    if request.options.vod_list_parts {
+        let parts = if loaded.kind == LoadedSourceKind::Hls {
+            crate::vod::inspect_parts(&selected, &request, &transport, &config).await?
+        } else {
+            crate::vod::list_parts(&selected)?
+        };
+        for part in parts {
+            events.push(ProgressEvent::Log {
+                level: LogLevel::Info,
+                message: part.to_string(),
+            });
         }
-        if parts.len() > 1 || request.options.vod_select_parts == Some(true) {
-            request.options.vod_drop_parts =
-                crate::vod::prompt(&selected, &request, &transport, &config).await?;
-        }
+        events.push(ProgressEvent::Finished { success: true });
+        emit_new_progress_events(
+            &events,
+            progress_callback.as_ref(),
+            &mut emitted_event_count,
+        )?;
+        return Ok(events);
     }
     if !dash_vod {
         crate::vod::drop_parts(&mut selected, &request.options.vod_drop_parts)?;
+        if prompt_parts && (!selected_is_live || request.options.vod_select_parts == Some(true)) {
+            let drop = crate::vod::prompt(&selected, &request, &transport, &config).await?;
+            crate::vod::drop_parts(&mut selected, &drop)?;
+            request.options.vod_drop_parts.extend(drop);
+        }
     } else if !explicit_filters {
         crate::vod::check_dash_coverage(&manifest.streams, &selected, &labels)?;
     }
@@ -3898,11 +3908,107 @@ fn selected_requires_playlist_fetch(kind: LoadedSourceKind, selected: &[Stream])
         || matches!(kind, LoadedSourceKind::Dash | LoadedSourceKind::Mss)
 }
 
-fn plan_dash_vod(
-    mut streams: Vec<Stream>,
+// Match only metadata available before reading an index. The final filters
+// still run on the expanded, uncut representation before ranking.
+fn dash_index_candidate(stream: &Stream, request: &DownloadRequest) -> Result<bool> {
+    let o = &request.options;
+    let kind = stream.media_type.unwrap_or(MediaType::Video);
+    let (select, drop) = match kind {
+        MediaType::Audio => (&o.select_audio, &o.drop_audio),
+        MediaType::Subtitles => (&o.select_subtitle, &o.drop_subtitle),
+        _ => (&o.select_video, &o.drop_video),
+    };
+    let matches = |filter: &crate::StreamFilter| {
+        crate::selection::matching_streams(std::slice::from_ref(stream), filter)
+            .map(|s| !s.is_empty())
+    };
+    for filter in drop {
+        if filter.for_choice == "all"
+            && filter.segment_count_min.is_none()
+            && filter.segment_count_max.is_none()
+            && filter.playlist_duration_min.is_none()
+            && filter.playlist_duration_max.is_none()
+            && matches(filter)?
+        {
+            return Ok(false);
+        }
+    }
+    match &request.stream_selector {
+        StreamSelector::SubtitlesOnly => Ok(kind == MediaType::Subtitles),
+        StreamSelector::Interactive if has_keep_filters(o) => {
+            for filter in select {
+                let metadata = crate::StreamFilter {
+                    segment_count_min: None,
+                    segment_count_max: None,
+                    playlist_duration_min: None,
+                    playlist_duration_max: None,
+                    ..filter.clone()
+                };
+                if matches(&metadata)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        StreamSelector::ExplicitIds(ids) => Ok(ids.iter().any(|id| stream_matches_id(stream, id))),
+        _ => Ok(true),
+    }
+}
+
+async fn resolve_dash_period_indexes(
+    streams: &mut [Stream],
+    previous: &[Option<usize>],
     request: &DownloadRequest,
-    labels: &crate::dash::TrackContext,
-) -> Result<Vec<Stream>> {
+    transport: &DefaultHttpClient,
+    config: &ParserConfig,
+) -> Result<()> {
+    let o = &request.options;
+    fn period(s: &Stream) -> Option<(usize, &crate::manifest::DashPeriod)> {
+        let section = s.playlist.as_ref()?.sections.get(&0)?;
+        Some((section.id, section.period.as_ref()?))
+    }
+    let indexed = |s: &Stream| period(s).is_some_and(|(_, p)| p.index_range.is_some());
+    if !streams.iter().any(indexed) {
+        return Ok(());
+    }
+    let mut needed = vec![false; streams.len()];
+    for (i, stream) in streams.iter().enumerate().rev() {
+        let Some((id, p)) = period(stream) else {
+            continue;
+        };
+        let overlaps = match &o.custom_range {
+            Some(CustomRange::Time {
+                start_seconds,
+                end_seconds,
+                ..
+            }) => {
+                p.start <= *end_seconds
+                    && p.duration
+                        .is_none_or(|d| d <= 0.0 || p.start + d > *start_seconds)
+            }
+            _ => true,
+        };
+        needed[i] |=
+            overlaps && !o.vod_drop_parts.contains(&id) && dash_index_candidate(stream, request)?;
+        // A segment cut still needs the counts of excluded predecessors.
+        if needed[i]
+            && matches!(o.custom_range, Some(CustomRange::Segment { .. }))
+            && let Some(prev) = previous[i]
+        {
+            needed[prev] = true;
+        }
+    }
+    let client = transport.async_client().await?;
+    let parser = DashParser::new();
+    for (stream, wanted) in streams.iter_mut().zip(needed) {
+        if wanted && indexed(stream) {
+            parser.resolve_period_index(stream, &client, config).await?;
+        }
+    }
+    Ok(())
+}
+
+fn exclude_dash_tracks(mut streams: Vec<Stream>, request: &DownloadRequest) -> Result<Vec<Stream>> {
     let o = &request.options;
     if !o.drop_video.is_empty() || !o.drop_audio.is_empty() || !o.drop_subtitle.is_empty() {
         let ordinal = |s: &Stream| {
@@ -3929,7 +4035,26 @@ fn plan_dash_vod(
     if let StreamSelector::ExplicitIds(ids) = &request.stream_selector {
         streams.retain(|stream| ids.iter().any(|id| stream_matches_id(stream, id)));
     }
+    Ok(streams)
+}
+
+fn plan_dash_vod(
+    mut streams: Vec<Stream>,
+    request: &DownloadRequest,
+    labels: &crate::dash::TrackContext,
+    range: Option<&crate::CustomRange>,
+) -> Result<Vec<Stream>> {
+    let o = &request.options;
+    // A cut must not change count or duration filter eligibility. Only
+    // surviving periods participate in compatibility checks and ranking.
+    let clip = |tracks: &mut Vec<Stream>| {
+        if let Some(range) = range {
+            crate::vod::DashTimeline::cut_media(tracks, range);
+            tracks.retain(|s| s.segments_count() > 0);
+        }
+    };
     if request.stream_selector != StreamSelector::Interactive || !has_keep_filters(o) {
+        clip(&mut streams);
         let mut tracks = crate::dash::ranked_tracks(streams, "", labels);
         crate::dash::apply_dash_default_external_tracks(&mut tracks);
         return Ok(tracks);
@@ -3945,7 +4070,8 @@ fn plan_dash_vod(
         (subs, &o.select_subtitle),
     ] {
         for filter in filters {
-            let candidates = crate::selection::matching_streams(&group, filter)?;
+            let mut candidates = crate::selection::matching_streams(&group, filter)?;
+            clip(&mut candidates);
             let choice = &filter.for_choice;
             let mut tracks = crate::dash::ranked_tracks(candidates, choice, labels);
             // Validate each explicit selection against its own surviving

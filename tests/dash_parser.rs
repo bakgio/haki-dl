@@ -398,6 +398,46 @@ fn live_segment_list_open_repeat_ends_at_last_published_url() -> Result<(), Box<
 }
 
 #[test]
+fn dash_external_defaults_use_the_first_surviving_track_on_ties() -> Result<(), Box<dyn Error>> {
+    let period = |i, first, second| {
+        let tracks = |lang| {
+            format!(
+                r#"<AdaptationSet mimeType="audio/mp4" lang="{lang}">
+        <Representation id="a{i}{lang}" bandwidth="64000"><BaseURL>a{i}{lang}.m4a</BaseURL></Representation></AdaptationSet>
+        <AdaptationSet mimeType="text/vtt" lang="{lang}"><Representation id="s{i}{lang}" bandwidth="1000">
+        <BaseURL>s{i}{lang}.vtt</BaseURL></Representation></AdaptationSet>"#
+            )
+        };
+        format!(
+            r#"<Period duration="PT2S"><AdaptationSet mimeType="video/mp4"><Representation id="v{i}" width="640" height="360">
+        <BaseURL>v{i}.mp4</BaseURL></Representation></AdaptationSet>{}{}</Period>"#,
+            tracks(first),
+            tracks(second)
+        )
+    };
+    for (first, second) in [("en", "fr"), ("fr", "en")] {
+        for next in [String::new(), period(1, second, first)] {
+            let xml = format!("<MPD>{}{next}</MPD>", period(0, first, second));
+            let parsed = DashParser::new().parse(
+                &xml,
+                "https://example.invalid/a.mpd",
+                &ParserConfig::default(),
+            )?;
+            let defaults = haki_dl::interactive_default_streams(&parsed.streams);
+            assert_eq!(defaults.len(), 3);
+            assert_eq!(defaults[0].audio_id, Some(format!("a0{first}")));
+            assert_eq!(defaults[0].subtitle_id, Some(format!("s0{first}")));
+            assert!(
+                defaults[1..]
+                    .iter()
+                    .all(|s| s.language.as_deref() == Some(first))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn dash_segment_template_timeline_expands_segments() -> Result<(), Box<dyn Error>> {
     let mpd = r#"<MPD type="static" mediaPresentationDuration="PT6S" minimumUpdatePeriod="PT5S" publishTime="1997-01-01T10:00:00Z">
   <BaseURL>http://cdn.example/base/</BaseURL>

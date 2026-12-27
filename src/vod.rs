@@ -348,6 +348,30 @@ pub(crate) fn media_windows(streams: &[Stream]) -> BTreeMap<usize, (f64, f64)> {
     windows
 }
 
+pub(crate) async fn inspect_parts(
+    streams: &[Stream],
+    request: &crate::DownloadRequest,
+    transport: &crate::http::DefaultHttpClient,
+    config: &crate::ParserConfig,
+) -> Result<Vec<VodPart>> {
+    if streams
+        .iter()
+        .any(|s| s.playlist.as_ref().is_some_and(|p| p.is_live))
+    {
+        return list_parts(streams);
+    }
+    let probes = request
+        .cancellation_token
+        .until_cancelled(preview::inspect(
+            streams,
+            &request.options,
+            transport,
+            config,
+        ))
+        .await??;
+    describe_parts(streams, &probes)
+}
+
 pub(crate) async fn prompt(
     streams: &[Stream],
     request: &crate::DownloadRequest,
@@ -355,25 +379,28 @@ pub(crate) async fn prompt(
     config: &crate::ParserConfig,
 ) -> Result<Vec<usize>> {
     use std::io::{IsTerminal, Write};
+    let mut clean;
+    let preview = if request.options.ad_keywords.is_empty() {
+        streams
+    } else {
+        clean = streams.to_vec();
+        crate::selection::clean_ad_segments(&mut clean, &request.options.ad_keywords)?;
+        &clean
+    };
+    if list_parts(preview)?.len() < 2 {
+        return Ok(Vec::new());
+    }
     if !std::io::stdin().is_terminal() {
         return Err(Error::config(
             "interactive VOD selection requires a terminal, use --vod-drop-parts",
         ));
     }
-    let mut preview = streams.to_vec();
-    crate::selection::clean_ad_segments(&mut preview, &request.options.ad_keywords)?;
-    let probes = request
-        .cancellation_token
-        .until_cancelled(preview::inspect(
-            &preview,
-            &request.options,
-            transport,
-            config,
-        ))
-        .await??;
-    let parts = describe_parts(&preview, &probes)?;
+    let parts = inspect_parts(preview, request, transport, config).await?;
+    let groups = groups::group(&parts);
+    if groups.len() < 2 && request.options.vod_select_parts != Some(true) {
+        return Ok(Vec::new());
+    }
     tokio::task::spawn_blocking(move || {
-        let groups = groups::group(&parts);
         for (i, group) in groups.iter().enumerate() {
             eprintln!(
                 "Group {} | {} | {:.3} s | parts {}",

@@ -69,6 +69,150 @@ async fn inherited_segment_base_expands_only_checked_flat_indexes() -> Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn joined_indexes_preserve_section_boundaries_and_whole_file_fallback()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut xml = String::from("<MPD>");
+    for (i, version, length) in [(0, 0, 3), (1, 0, 300), (2, 1, 3)] {
+        let bytes = media(version, length);
+        let end = bytes.len() - 10;
+        std::fs::write(root.join(format!("{i}.mp4")), bytes)?;
+        xml.push_str(&format!(
+            r#"<Period duration="PT2.5S"><AdaptationSet mimeType="video/mp4">
+          <Representation id="v"><BaseURL>{i}.mp4</BaseURL><SegmentBase indexRange="4-{end}">
+          <Initialization range="0-3"/></SegmentBase></Representation></AdaptationSet></Period>"#
+        ));
+    }
+    xml.push_str("</MPD>");
+    let parser = DashParser::new();
+    let config = ParserConfig::default();
+    let mut streams = parser
+        .parse(&xml, &root.join("clip.mpd").to_string_lossy(), &config)?
+        .streams;
+    assert_eq!(streams.len(), 1);
+    let client = DefaultHttpClient::new();
+    for _ in 0..2 {
+        parser
+            .resolve_segment_indexes(&mut streams, &client, &config)
+            .await?;
+        let p = streams[0].playlist.as_ref().ok_or("missing playlist")?;
+        assert_eq!(p.sections.keys().copied().collect::<Vec<_>>(), [0, 2, 3]);
+        assert_eq!(p.sections[&3].segment_times, [(0., 5.), (1.25, 6.25)]);
+        assert!(
+            p.sections[&3]
+                .init
+                .as_ref()
+                .is_some_and(|s| s.url.ends_with("2.mp4"))
+        );
+        assert!(p.sections[&2].init.is_none());
+        assert_eq!(p.media_parts[1].media_segments.len(), 1);
+        assert!(p.media_parts[1].media_segments[0].start_range.is_none());
+        assert_eq!(
+            p.media_parts
+                .iter()
+                .flat_map(|p| &p.media_segments)
+                .map(|s| s.index)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn custom_range_resolves_indexes_before_period_exclusions() -> Result<(), Box<dyn Error>> {
+    use haki_dl::{CustomRange, DownloadClient, DownloadOptions, DownloadRequest, ProgressEvent};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let list = root.join("clip.mpd");
+    let mut xml = String::from("<MPD>");
+    for i in [0, 1] {
+        let mut bytes = media(i, 3);
+        let end = bytes.len() - 10;
+        if i == 1 {
+            bytes[..4].copy_from_slice(b"next");
+            bytes[end + 6..].copy_from_slice(b"LAST");
+        }
+        std::fs::write(root.join(format!("{i}.mp4")), bytes)?;
+        xml.push_str(&format!(
+            r#"<Period duration="PT2.5S"><AdaptationSet mimeType="video/mp4">
+          <Representation id="v{i}" bandwidth="100"><BaseURL>{i}.mp4</BaseURL><SegmentBase indexRange="4-{end}">
+          <Initialization range="0-3"/></SegmentBase></Representation>
+          <Representation id="unused" bandwidth="200"><BaseURL>missing.mp4</BaseURL>
+          <SegmentBase indexRange="4-59"/></Representation></AdaptationSet></Period>"#
+        ));
+    }
+    std::fs::write(&list, xml + "</MPD>")?;
+    for (name, range, drop, expected) in [
+        (
+            "first",
+            CustomRange::Segment {
+                input: "1-1".into(),
+                start_index: 1,
+                end_index: 1,
+            },
+            vec![],
+            "initDEFG",
+        ),
+        (
+            "second",
+            CustomRange::Segment {
+                input: "3-3".into(),
+                start_index: 3,
+                end_index: 3,
+            },
+            vec![0],
+            "nextLAST",
+        ),
+        (
+            "time",
+            CustomRange::Time {
+                input: "00:00:03-00:00:04".into(),
+                start_seconds: 3.,
+                end_seconds: 4.,
+            },
+            vec![],
+            "nextLAST",
+        ),
+    ] {
+        let options = DownloadOptions {
+            binary_merge: true,
+            custom_range: Some(range),
+            vod_drop_parts: drop,
+            save_name: Some(name.into()),
+            save_dir: Some(root.join("out")),
+            tmp_dir: Some(root.join("tmp")),
+            no_log: true,
+            write_meta_json: false,
+            disable_update_check: true,
+            use_system_proxy: false,
+            ffmpeg_binary_path: Some(std::env::current_exe()?),
+            ..Default::default()
+        };
+        let id = if name == "first" { "v0" } else { "v1" };
+        let request = DownloadRequest::new(list.to_string_lossy())
+            .with_options(options)
+            .with_stream_selector(haki_dl::StreamSelector::ExplicitIds(vec![id.into()]));
+        let events = DownloadClient::new().prepare(request)?.start().await?;
+        assert!(!events.iter().any(|e| matches!(e, ProgressEvent::Log { message, .. } if message.contains("DASH index unavailable"))));
+        let paths = events
+            .iter()
+            .filter_map(|e| {
+                if let ProgressEvent::OutputArtifact(f) = e {
+                    Some(&f.path)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(std::fs::read_to_string(paths[0])?, expected);
+    }
+    Ok(())
+}
+
 #[test]
 fn complete_adaptation_list_is_inherited_unless_overridden() -> Result<(), Box<dyn Error>> {
     let xml = r#"<MPD type="static" mediaPresentationDuration="PT2S"><Period>
