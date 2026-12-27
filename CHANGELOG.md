@@ -1,3 +1,28 @@
+# 0.4.0 (Dec 27, 2026)
+
+## New features
+
+- Parse extended M3U playlists, select IPTV channels by ID, and record multiple channels independently.
+- Resume interrupted HTTP downloads when the server confirms the same file and byte range. Large downloads can fetch ranges in parallel and write them in order.
+- Inspect and select sections with `--vod-list-parts`, `--vod-select-parts`, and `--vod-drop-parts`. Start live recordings from a lookback or timestamp with `--live-catchup`.
+- Save CLI defaults in a configuration file, load arguments from `@FILE`, generate shell completions, and control cookies, HTTP versions, and network interfaces.
+- Use `doctor` to check installed tools and `concat`, `merge`, or `mux` to process local files. Preview file operations with `--dry-run`.
+- Use `DownloadSession::run()` to stream progress without retaining the event history. Use `start()` when you need the full ordered history.
+
+## Fixes and improvements
+
+- Resolve HLS playlist variables and session keys, preserve linked audio and subtitle selections across playlist refreshes, and handle initialization changes at discontinuities.
+- Keep DASH tracks and timestamps consistent across periods, segment indexes, and range cuts. Respect per-track clocks and repeated chunks in Smooth Streaming.
+- Recover delayed live segments while continuing to poll for new media. Preserve recording order across sequence resets and report incomplete recordings when segments expire.
+- Update to `mp4forge` 0.9.0, preserve fragmented MP4 timing across joins, and keep WebVTT and TTML captions aligned with retained media.
+- Reject truncated transfers and protect existing output files during cancellation, failed merges, and concurrent downloads.
+- Improve async cancellation, preserve progress event order across concurrent workers, and keep JSON-RPC status consistent through pause and resume.
+
+## Rust API migration
+
+- Update exhaustive struct literals and patterns for new fields on `DownloadOptions`, `StreamFilter`, `Stream`, `Playlist`, `EncryptionInfo`, and `LiveStreamState`. Use constructors or `..Default::default()` where available. Existing serialized manifests can omit the new fields.
+- Handle `LoadedSourceKind::Iptv` in exhaustive matches.
+
 # 0.3.0 (Jun 11, 2026)
 
 - Added the optional `rpc` feature with a haki-native JSON-RPC server over HTTP POST and WebSocket, including `RpcServer`, `RpcServerBuilder`, `RpcSessionManager`, token/basic/TLS configuration, CORS control, and request-size limits.
