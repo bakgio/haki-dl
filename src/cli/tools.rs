@@ -1,6 +1,7 @@
 //! Local file utilities. Work on a private staging file and install only on success.
 mod doctor;
 mod inputs;
+mod recording;
 mod timeline;
 use crate::session::write_ffmpeg_concat_list;
 use crate::{Error, FfmpegConcatMode, Result};
@@ -104,6 +105,18 @@ fn next(args: &mut std::slice::Iter<'_, String>) -> Result<String> {
         .ok_or_else(|| Error::config("missing tool option value"))
 }
 
+fn flag(args: &mut std::slice::Iter<'_, String>) -> Result<bool> {
+    if args
+        .as_slice()
+        .first()
+        .is_some_and(|s| super::is_bool_text(s))
+    {
+        super::parse_bool(&next(args)?)
+    } else {
+        Ok(true)
+    }
+}
+
 // FFmpeg numbers output streams, so a single input can shift every subsequent index.
 async fn map_tracks(
     cmd: &mut Command,
@@ -194,19 +207,12 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
                     files.push(PathBuf::from(input));
                 }
             }
-            "--auto-subtitle-fix" if name == "mux" => {
-                let value = args.as_slice().first().filter(|v| super::is_bool_text(v));
-                fix_subtitles = if value.is_some() {
-                    super::parse_bool(&next(&mut args)?)?
-                } else {
-                    true
-                };
-            }
+            "--auto-subtitle-fix" if name == "mux" => fix_subtitles = flag(&mut args)?,
             "-o" | "--output" if output.is_none() => output = Some(PathBuf::from(next(&mut args)?)),
             "--input-dir" => dir = Some(PathBuf::from(next(&mut args)?)),
             "--pattern" => pattern = Some(next(&mut args)?),
-            "--overwrite" => overwrite = true,
-            "--dry-run" => dry = true,
+            "--overwrite" => overwrite = flag(&mut args)?,
+            "--dry-run" => dry = flag(&mut args)?,
             "--ffmpeg-binary-path" if name != "concat" => {
                 ffmpeg = Some(PathBuf::from(next(&mut args)?))
             }
@@ -264,12 +270,12 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
     if name != "concat" && !matches!(ext.as_str(), "mp4" | "m4a" | "mkv" | "ts") {
         return Err(Error::config("expected MP4, M4A, MKV or TS output"));
     }
-    let plan = inputs::Plan::resolve(files, name, pattern.as_deref()).await?;
-    let imports = plan
-        .owners
-        .iter()
-        .map(|i| metadata.get(i))
-        .collect::<Vec<_>>();
+    let mut plan = inputs::Plan::resolve(files, name, pattern.as_deref()).await?;
+    if let Some(output) = &existing
+        && plan.protected.iter().any(|root| output.starts_with(root))
+    {
+        return Err(Error::config("output overlaps a recording source"));
+    }
     let strategy = mode.unwrap_or(if plan.demux {
         FfmpegConcatMode::Demuxer
     } else {
@@ -290,7 +296,12 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
             "mux" => println!("Muxer {muxer}"),
             _ => {}
         }
-        for (i, (group, import)) in plan.groups.iter().zip(&imports).enumerate() {
+        if let Some(title) = &title {
+            println!("title={title}");
+        }
+        for (i, (group, import)) in plan.groups.iter().zip(plan.imports(&metadata)).enumerate() {
+            let group = &group.paths;
+            let import = import.as_ref();
             let language = import
                 .and_then(|m| m.language.as_deref())
                 .unwrap_or_default();
@@ -322,13 +333,17 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
     if name == "concat" {
         crate::combine_files(&paths, &target).await?;
     } else {
+        // Track preparation may omit empty captions. Keep metadata aligned
+        // with the actual mux inputs, including any explicit imports.
+        let resolved = plan.imports(&metadata);
+        let imports = resolved.iter().map(Option::as_ref).collect::<Vec<_>>();
         let mkv = muxer == "mkvmerge";
         let delays = if name == "mux" && fix_subtitles {
             timeline::prepare(
                 &mut paths,
                 temp.path(),
                 ffmpeg.as_deref().unwrap_or(Path::new("ffmpeg")),
-                plan.recording,
+                &plan,
             )
             .await?
         } else {

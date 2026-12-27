@@ -7,9 +7,6 @@ use haki_dl::{
 };
 use std::error::Error;
 
-mod support;
-use support::TempDirectory;
-
 #[tokio::test]
 async fn key_map_matches_complete_ids_and_skips_malformed_entries() -> Result<(), Box<dyn Error>> {
     let temp = tempfile::tempdir()?;
@@ -65,7 +62,7 @@ fn aes_cbc_ecb_and_sample_ctr_decrypt_behaviour() -> Result<(), Box<dyn Error>> 
 
 #[tokio::test]
 async fn decrypt_hls_segment_file_replaces_file_in_place() -> Result<(), Box<dyn Error>> {
-    let temp = TempDirectory::new("decrypt-file")?;
+    let temp = tempfile::tempdir()?;
     let path = temp.path().join("segment.bin");
     let key = [1_u8; 16];
     let iv = [2_u8; 16];
@@ -202,16 +199,9 @@ fn redaction_covers_keys_and_signed_url_values() {
     assert!(!redacted.contains("sig=def"));
 }
 
-fn box_bytes(name: &[u8; 4], payload: Vec<u8>) -> Vec<u8> {
-    let mut output = Vec::new();
-    output.extend(((payload.len() + 8) as u32).to_be_bytes());
-    output.extend(name);
-    output.extend(payload);
-    output
-}
-
+use super::boxes::{full_mp4_box, mp4_box as box_bytes};
 fn full_box(name: &[u8; 4], payload: Vec<u8>) -> Vec<u8> {
-    box_bytes(name, [[0_u8; 4].as_slice(), payload.as_slice()].concat())
+    full_mp4_box(name, 0, 0, payload)
 }
 
 fn widevine_system_id() -> Vec<u8> {

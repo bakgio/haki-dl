@@ -2,13 +2,10 @@ use std::error::Error;
 
 use haki_dl::{combine_files, partial_combine_files};
 
-mod support;
-use support::TempDirectory;
-
 #[tokio::test]
 async fn binary_and_partial_combine_write_temp_outputs_and_remove_grouped_inputs()
 -> Result<(), Box<dyn Error>> {
-    let temp = TempDirectory::new("mux-combine")?;
+    let temp = tempfile::tempdir()?;
     let first = temp.path().join("0.ts");
     let second = temp.path().join("1.ts");
     std::fs::write(&first, b"aa")?;

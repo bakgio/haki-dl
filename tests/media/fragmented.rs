@@ -1,8 +1,6 @@
 use std::{fs, io, path::PathBuf};
 
-#[path = "../src/file_path.rs"]
-mod file_path;
-#[path = "../src/fragment.rs"]
+#[path = "../../src/fragment.rs"]
 mod fragment;
 
 fn binary_plan(files: &[PathBuf], gaps: &[Option<u64>]) -> io::Result<Option<Vec<fragment::Edit>>> {

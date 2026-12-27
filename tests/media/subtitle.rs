@@ -6,9 +6,6 @@ use haki_dl::{
     format_subtitle, parse_webvtt, write_image_pngs,
 };
 
-mod support;
-use support::TempDirectory;
-
 #[test]
 fn webvtt_parser_formats_shifts_and_strips_class_tags() -> Result<(), Box<dyn Error>> {
     let text = "WEBVTT\r\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:90000\r\n\r\n00:00:02.000 --> 00:00:04.500 align:start\r\n<c.red>Hello</c>\u{200b}\r\n\r\n";
@@ -62,7 +59,7 @@ fn webvtt_add_cues_repairs_mpegts_offsets_and_merges_split_cues() {
 #[tokio::test]
 async fn ttml_extraction_handles_text_italics_images_and_png_writing() -> Result<(), Box<dyn Error>>
 {
-    let temp = TempDirectory::new("subtitle-images")?;
+    let temp = tempfile::tempdir()?;
     let documents = vec![r##"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling" xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt" xmlns:xml="http://www.w3.org/XML/1998/namespace"><head><metadata><smpte:image xml:id="img0">iVBORw0KGgo=</smpte:image></metadata></head><body><div><p begin="00:00:01.000" end="00:00:02.000"><span tts:fontStyle="italic">Hello</span><span>World</span></p><p begin="00:00:03.000" end="00:00:04.000" smpte:backgroundImage="#img0"></p></div></body></tt>"##.to_string()];
     let mut sub = extract_ttml_documents(&documents, 0)?;
 
@@ -240,24 +237,7 @@ fn wvtt_media_segment(cue_payload: Vec<u8>) -> Vec<u8> {
     .collect()
 }
 
-fn box_bytes(name: &[u8; 4], payload: Vec<u8>) -> Vec<u8> {
-    let mut output = Vec::new();
-    output.extend(((payload.len() + 8) as u32).to_be_bytes());
-    output.extend(name);
-    output.extend(payload);
-    output
-}
-
-fn full_box(name: &[u8; 4], version: u8, flags: u32, payload: Vec<u8>) -> Vec<u8> {
-    let mut full_payload = vec![
-        version,
-        ((flags >> 16) & 0xff) as u8,
-        ((flags >> 8) & 0xff) as u8,
-        (flags & 0xff) as u8,
-    ];
-    full_payload.extend(payload);
-    box_bytes(name, full_payload)
-}
+use super::boxes::{full_mp4_box as full_box, mp4_box as box_bytes};
 
 fn nl() -> &'static str {
     if cfg!(windows) { "\r\n" } else { "\n" }

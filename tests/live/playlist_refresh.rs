@@ -342,6 +342,29 @@ fn live_resets_and_short_batches_keep_a_monotonic_recording() -> Result<(), Box<
         );
     }
     assert_eq!(state.recorded_duration_secs, 1);
+    // Each distinct transition should warn once even when the previous
+    // movement was in the same direction. Repeating a window stays quiet.
+    let mut state = LiveStreamState::default();
+    for (index, warn) in [
+        (1, false),
+        (5, true),
+        (5, false),
+        (9, true),
+        (2, true),
+        (0, true),
+        (0, false),
+    ] {
+        let mut next = window(&[(index, "reused.ts")]);
+        let refresh = filter_new_live_segments(&mut next, &mut state, true, None)?;
+        assert_eq!(
+            refresh
+                .events
+                .iter()
+                .any(|e| matches!(e, ProgressEvent::Warning { .. })),
+            warn,
+            "sequence {index}"
+        );
+    }
     Ok(())
 }
 

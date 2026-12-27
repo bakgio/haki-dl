@@ -1,4 +1,4 @@
-#[path = "../src/live/identity.rs"]
+#[path = "../../src/live/identity.rs"]
 mod identity;
 use identity::SourceIdentity;
 

@@ -2,10 +2,9 @@ use haki_dl::{
     CustomKey, DownloadOptions, EncryptionInfo, Error, KeySource, MediaSegment, Mp4ProtectionInfo,
     Playlist, ProgressEvent, Result, Stream, custom_keys_to_pairs,
 };
-use haki_dl::{config, decrypt, error, event, manifest};
 
 // Exercise the private selection logic without exposing it through the public API.
-#[path = "../src/session/key_resolution.rs"]
+#[path = "../../src/session/key_resolution.rs"]
 mod key_resolution;
 use key_resolution::{preferred_decrypt_kid, select_supplied_decrypt_key};
 

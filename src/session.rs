@@ -55,7 +55,7 @@ use crate::http::{
 };
 use crate::live::{
     HttpLiveTsState, LiveStreamState, add_recorded_duration, compute_live_wait_seconds,
-    filter_new_live_segments, live_option_effects, plan_live_pipe_mux, sync_live_startup_windows,
+    filter_recording, live_option_effects, plan_live_pipe_mux, sync_live_startup_windows,
     update_http_live_ts_state,
 };
 use crate::manifest::{
@@ -601,6 +601,18 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         push_parser_diagnostics(&mut events, &log_plan, request.options.log_level, &config).await;
     }
     let selected_is_live = selected.iter().any(stream_is_live);
+    let mut live_states = Vec::new();
+    if selected_is_live && !request.options.live_perform_as_vod {
+        for stream in &selected {
+            let mut state = LiveStreamState::default();
+            state.observe_window(
+                stream,
+                loaded.kind == LoadedSourceKind::Hls,
+                &request.options,
+            );
+            live_states.push(state);
+        }
+    }
     let ended = catchup
         .map(|window| window.trim(&mut selected, crate::live::catchup::now(), true))
         .transpose()?;
@@ -646,7 +658,6 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     } else if !explicit_filters {
         crate::vod::check_dash_coverage(&manifest.streams, &selected, &labels)?;
     }
-    let mut live_states = Vec::new();
     let mut live_record_limit_reached_logged = false;
     if selected_is_live && !request.options.live_perform_as_vod {
         apply_live_runtime_option_effects(&mut request.options, &selected);
@@ -841,8 +852,9 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             loaded.kind,
             LoadedSourceKind::Hls | LoadedSourceKind::Dash | LoadedSourceKind::Mss
         ) {
-            live_states = seed_live_states(
+            seed_live_states(
                 &mut selected,
+                &mut live_states,
                 loaded.kind == LoadedSourceKind::Hls,
                 request
                     .options
@@ -852,7 +864,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             )?;
             if let Some(ended) = ended {
                 for (state, done) in live_states.iter_mut().zip(ended) {
-                    state.record_limit_reached = done;
+                    state.record_limit_reached |= done;
                 }
             }
             log_live_record_limit_reached_if_needed(
@@ -2271,20 +2283,18 @@ fn live_streams_need_fmp4_binary_merge(streams: &[Stream]) -> bool {
 
 fn seed_live_states(
     streams: &mut [Stream],
+    states: &mut [LiveStreamState],
     extractor_is_hls: bool,
     record_limit: Option<Duration>,
     events: &mut Vec<ProgressEvent>,
-) -> Result<Vec<LiveStreamState>> {
-    let mut states = Vec::with_capacity(streams.len());
-    for (stream_index, stream) in streams.iter_mut().enumerate() {
-        let mut state = LiveStreamState::default();
-        let mut refresh =
-            filter_new_live_segments(stream, &mut state, extractor_is_hls, record_limit)?;
+) -> Result<()> {
+    for (stream_index, (stream, state)) in streams.iter_mut().zip(states).enumerate() {
+        let mut refresh = filter_recording(stream, state, extractor_is_hls, record_limit)?;
+        state.record_limit_reached |= !stream_is_live(stream);
         annotate_live_refresh_events(&mut refresh.events, stream, stream_index, false, None);
         events.extend(refresh.events);
-        states.push(state);
     }
-    Ok(states)
+    Ok(())
 }
 
 fn record_live_downloaded_durations(
@@ -2820,7 +2830,6 @@ async fn download_live_batches(
     events: &mut Vec<ProgressEvent>,
     recovery: &crate::live::recovery::Recovery,
 ) -> Result<Vec<LiveDownloadedBatch>> {
-    clean_ad_segments_in_batches(batches, &request.options.ad_keywords)?;
     let shared_events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut realtime_hooks = realtime_decrypt_hooks(&request.options, &request.cancellation_token);
     realtime_hooks.recovery = Some(recovery.clone());
@@ -2879,24 +2888,6 @@ async fn download_live_batches(
     }
     downloaded.sort_by_key(|batch| batch.stream_index);
     Ok(downloaded)
-}
-
-fn clean_ad_segments_in_batches(
-    batches: &mut [LiveQueuedSegments],
-    ad_keywords: &[String],
-) -> Result<()> {
-    if ad_keywords.is_empty() {
-        return Ok(());
-    }
-    let mut streams = batches
-        .iter()
-        .map(|batch| batch.stream.clone())
-        .collect::<Vec<_>>();
-    clean_ad_segments(&mut streams, ad_keywords)?;
-    for (batch, stream) in batches.iter_mut().zip(streams) {
-        batch.stream = stream;
-    }
-    Ok(())
 }
 
 fn record_live_downloaded_indexed(
@@ -2997,16 +2988,6 @@ fn ensure_loaded_kind(
         Ok(loaded)
     } else {
         Err(Error::live("live refresh source kind changed"))
-    }
-}
-
-fn clear_stream_media_segments(stream: &mut Stream) {
-    if let Some(playlist) = stream.playlist.as_mut() {
-        let Some(part) = playlist.media_parts.first_mut() else {
-            return;
-        };
-        part.media_segments.clear();
-        playlist.media_parts.truncate(1);
     }
 }
 

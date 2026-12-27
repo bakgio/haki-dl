@@ -157,14 +157,7 @@ async fn indexed_filters_count_the_uncut_file_with_one_or_two_periods() -> Resul
                         end_index: 0,
                     }),
                     save_name: Some(format!("clip-{periods}-{drop}-{min}")),
-                    save_dir: Some(root.join("out")),
-                    tmp_dir: Some(root.join("tmp")),
-                    no_log: true,
-                    write_meta_json: false,
-                    disable_update_check: true,
-                    use_system_proxy: false,
-                    ffmpeg_binary_path: Some(std::env::current_exe()?),
-                    ..Default::default()
+                    ..super::file_options(root)?
                 };
                 let result = DownloadClient::new()
                     .prepare(DownloadRequest::new(list.to_string_lossy()).with_options(options))?
@@ -253,14 +246,7 @@ async fn custom_range_resolves_indexes_before_period_exclusions() -> Result<(), 
             custom_range: Some(range),
             vod_drop_parts: drop,
             save_name: Some(name.into()),
-            save_dir: Some(root.join("out")),
-            tmp_dir: Some(root.join("tmp")),
-            no_log: true,
-            write_meta_json: false,
-            disable_update_check: true,
-            use_system_proxy: false,
-            ffmpeg_binary_path: Some(std::env::current_exe()?),
-            ..Default::default()
+            ..super::file_options(root)?
         };
         let id = if name == "first" { "v0" } else { "v1" };
         let request = DownloadRequest::new(list.to_string_lossy())

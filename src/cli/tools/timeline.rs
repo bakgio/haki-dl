@@ -1,6 +1,6 @@
 //! Normalize local recording clocks only when all media inputs overlap.
 use super::{Command, Path, PathBuf, Result, Stdio, inputs::extension};
-use crate::subtitle::{parse_timestamp_ms, repair_mux_timing};
+use crate::subtitle::{parse_timestamp_ms, repair_mapped_timing};
 use std::time::Duration;
 
 async fn probe(binary: &Path, path: &Path) -> Option<(i64, i64)> {
@@ -32,10 +32,10 @@ pub(super) async fn prepare(
     paths: &mut [PathBuf],
     staging: &Path,
     binary: &Path,
-    recording: bool,
+    plan: &super::inputs::Plan,
 ) -> Result<Vec<i64>> {
     let subtitle = |p: &Path| matches!(extension(p).as_str(), "srt" | "vtt");
-    if !recording && !paths.iter().any(|p| subtitle(p)) {
+    if !plan.recording && !paths.iter().any(|p| subtitle(p)) {
         return Ok(Vec::new());
     }
     let mut media = Vec::new();
@@ -70,7 +70,8 @@ pub(super) async fn prepare(
         let Ok(raw) = tokio::fs::read_to_string(&p).await else {
             continue;
         };
-        if let Some(text) = repair_mux_timing(&raw, origin, duration) {
+        let map = plan.groups[i].track.as_ref().and_then(|t| t.map.as_deref());
+        if let Some(text) = repair_mapped_timing(&raw, origin, duration, map) {
             let dir = staging.join("subtitles");
             tokio::fs::create_dir_all(&dir).await?;
             let copy = dir.join(format!("{i}.{}", extension(p)));
@@ -79,7 +80,7 @@ pub(super) async fn prepare(
         }
     }
     let mut delays = vec![0; paths.len()];
-    if recording {
+    if plan.recording {
         for (i, start, _) in media {
             delays[i] = start.saturating_sub(origin);
         }

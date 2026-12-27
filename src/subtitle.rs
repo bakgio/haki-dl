@@ -15,6 +15,7 @@ const NEWLINE: &str = "\r\n";
 const NEWLINE: &str = "\n";
 
 mod repair;
+pub(crate) use repair::repair_mapped_timing;
 pub use repair::repair_mux_timing;
 
 /// One subtitle cue with millisecond timestamps.
@@ -121,6 +122,20 @@ pub fn format_subtitle(subtitle: &WebVttSubtitle, format: SubtitleFormat) -> Str
     }
 }
 
+pub(crate) fn timestamp_map(line: &str) -> Result<(f64, u64)> {
+    let invalid = || Error::subtitle("invalid WebVTT timestamp map");
+    let fields = line.split_once('=').ok_or_else(invalid)?.1;
+    let value = |key: &str| {
+        fields
+            .split(',')
+            .find_map(|s| s.trim().strip_prefix(key))
+            .ok_or_else(invalid)
+    };
+    let local = parse_timestamp_ms(value("LOCAL:")?)? as f64;
+    let ticks = value("MPEGTS:")?.parse::<u64>().map_err(|_| invalid())?;
+    Ok((local, ticks))
+}
+
 impl WebVttSubtitle {
     /// Adds cues from another subtitle, applying MPEG-TS offset repair and split-cue merging.
     pub fn add_cues_from_one(&mut self, mut other: WebVttSubtitle) {
@@ -179,16 +194,7 @@ impl WebVttSubtitle {
             .lines()
             .find(|line| line.trim_start().starts_with("X-TIMESTAMP-MAP"))
         {
-            let invalid = || Error::subtitle("invalid WebVTT timestamp map");
-            let fields = line.split_once('=').ok_or_else(invalid)?.1;
-            let value = |key: &str| {
-                fields
-                    .split(',')
-                    .find_map(|s| s.trim().strip_prefix(key))
-                    .ok_or_else(invalid)
-            };
-            let local = parse_timestamp_ms(value("LOCAL:")?)? as f64;
-            let ticks = value("MPEGTS:")?.parse::<u64>().map_err(|_| invalid())?;
+            let (local, ticks) = timestamp_map(line)?;
             let first = self.cues.first().map_or(local, |cue| cue.start_ms as f64);
             const WRAP_MS: f64 = (1_u64 << 33) as f64 / 90.0;
             timestamp = ticks as f64 / 90.0;
@@ -953,6 +959,20 @@ fn collect_named_box_payloads(data: &[u8], target: &[u8; 4]) -> Result<Vec<Vec<u
         Ok(())
     })?;
     Ok(payloads)
+}
+
+pub(crate) fn track_language(data: &[u8]) -> Option<String> {
+    let mdhd = find_first_full_box(data, b"mdhd")?;
+    let pos = match mdhd.first()? {
+        0 => 20,
+        1 => 32,
+        _ => return None,
+    };
+    let bits = u16::from_be_bytes(mdhd.get(pos..pos + 2)?.try_into().ok()?);
+    let code = [10, 5, 0].map(|shift| ((bits >> shift) & 31) as u8 + 0x60);
+    code.iter()
+        .all(u8::is_ascii_lowercase)
+        .then(|| String::from_utf8_lossy(&code).into_owned())
 }
 
 fn find_first_full_box(data: &[u8], target: &[u8; 4]) -> Option<Vec<u8>> {

@@ -1,10 +1,10 @@
 #![no_main]
 
-use std::sync::OnceLock;
+#[path = "support/runtime.rs"]
+mod runtime;
 
 use haki_dl::{HlsParser, ParserConfig};
 use libfuzzer_sys::fuzz_target;
-use tokio::runtime::{Builder, Runtime};
 
 const MAX_INPUT: usize = 64 * 1024;
 
@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
         ..ParserConfig::default()
     };
 
-    runtime().block_on(async {
+    runtime::get().block_on(async {
         if let Ok(mut master) = HlsParser::new()
             .parse(&text, "https://example.invalid/fuzz/master.m3u8", &config)
             .await
@@ -69,13 +69,3 @@ fuzz_target!(|data: &[u8]| {
         }
     });
 });
-
-fn runtime() -> &'static Runtime {
-    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("fuzz runtime should build")
-    })
-}

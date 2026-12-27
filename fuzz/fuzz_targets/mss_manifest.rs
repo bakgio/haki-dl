@@ -1,5 +1,9 @@
 #![no_main]
 
+#[path = "support/number.rs"]
+mod numbers;
+use numbers::number;
+
 use haki_dl::{MssParser, ParserConfig};
 use libfuzzer_sys::fuzz_target;
 
@@ -31,7 +35,8 @@ fuzz_target!(|data: &[u8]| {
 fn synthetic_mss(data: &[u8]) -> String {
     let bitrate = number(data, 0, 1, 9_999_999);
     let duration = number(data, 1, 1, 600_000_000);
-    let chunk = number(data, 2, 1, duration.max(1));
+    // Bound the number of generated fragments for open repeats.
+    let chunk = number(data, 2, duration.div_ceil(128), duration);
     let repeat = i32::from(data.get(3).copied().unwrap_or_default() % 6) - 2;
     let live = if data.get(4).copied().unwrap_or_default() & 1 == 0 {
         "false"
@@ -54,9 +59,4 @@ fn synthetic_mss(data: &[u8]) -> String {
   </StreamIndex>
 </SmoothStreamingMedia>"#
     )
-}
-
-fn number(data: &[u8], index: usize, min: u32, max: u32) -> u32 {
-    let value = u32::from(data.get(index).copied().unwrap_or_default());
-    min + value % max.saturating_sub(min).saturating_add(1)
 }

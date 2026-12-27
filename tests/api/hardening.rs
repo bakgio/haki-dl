@@ -5,9 +5,6 @@ use haki_dl::{
 };
 use std::error::Error;
 
-mod support;
-use support::TempDirectory;
-
 #[test]
 fn resource_limits_reject_large_stream_and_manifest_shapes() {
     let stream = stream_with_segments(3);
@@ -33,7 +30,7 @@ fn bounded_event_queue_enforces_backpressure() {
 
 #[test]
 fn cleanup_validation_rejects_paths_outside_temp_root() -> Result<(), Box<dyn Error>> {
-    let temp = TempDirectory::new("hardening-cleanup")?;
+    let temp = tempfile::tempdir()?;
     let inside = temp.path().join("inside.bin");
     std::fs::write(&inside, b"x")?;
     validate_cleanup_paths(temp.path(), std::slice::from_ref(&inside))?;

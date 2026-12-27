@@ -23,6 +23,9 @@ fn prepare(
     extractor_is_hls: bool,
     recovery: &mut Recovery,
 ) -> Result<Vec<LiveQueuedSegments>> {
+    // Exclusions must precede duration accounting and output numbering.
+    // Keep the original indices of the surviving suffix for live recovery.
+    clean_ad_segments(&mut refreshed_streams, &request.options.ad_keywords)?;
     let mut batches = Vec::new();
     for (stream_index, (stream, state)) in refreshed_streams
         .iter_mut()
@@ -30,11 +33,9 @@ fn prepare(
         .enumerate()
     {
         if state.record_limit_reached {
-            clear_stream_media_segments(stream);
             continue;
         }
-        // Use the entire window before reducing this track to its new suffix.
-        let timeout = crate::live::live_timeouts(stream, &request.options).1;
+        let timeout = state.timeouts().1;
         let source_indices = stream
             .playlist
             .iter()
@@ -42,7 +43,7 @@ fn prepare(
             .flat_map(|part| &part.media_segments)
             .map(|s| s.index)
             .collect::<Vec<_>>();
-        let refresh = filter_new_live_segments(
+        let refresh = filter_recording(
             stream,
             state,
             extractor_is_hls,
@@ -135,14 +136,21 @@ impl Feed {
                     wait_for_live_refresh(wait, &request.cancellation_token).await?;
                     let mut events = Vec::new();
                     let mut attempt = 0;
-                    let limit = streams
+                    let active = states
                         .iter()
-                        .filter(|s| stream_is_live(s))
-                        .map(|s| crate::live::live_timeouts(s, &request.options).0)
+                        .enumerate()
+                        .filter_map(|(i, state)| (!state.record_limit_reached).then_some(i))
+                        .collect::<Vec<_>>();
+                    let limit = active
+                        .iter()
+                        .map(|&i| states[i].timeouts().0)
                         .min()
                         .unwrap_or(request.options.http_request_timeout);
-                    let mut next = loop {
-                        let mut next = streams.clone();
+                    let fresh = loop {
+                        let mut next = active
+                            .iter()
+                            .map(|&i| streams[i].clone())
+                            .collect::<Vec<_>>();
                         attempt += 1;
                         let result = refresh_live_streams(
                             &mut next,
@@ -175,9 +183,18 @@ impl Feed {
                         }
                     };
                     events.extend(parser_diagnostic_events(&config));
-                    wait = compute_live_wait_seconds(&next, request.options.live_wait_time);
-                    windows.update(&next, wait, source == LoadedSourceKind::Hls);
-                    streams = next.clone();
+                    wait = compute_live_wait_seconds(&fresh, request.options.live_wait_time);
+                    // Preserve the original output slots when siblings finish early.
+                    for (i, stream) in active.into_iter().zip(fresh) {
+                        events.extend(states[i].observe_window(
+                            &stream,
+                            source == LoadedSourceKind::Hls,
+                            &request.options,
+                        ));
+                        streams[i] = stream;
+                    }
+                    windows.update(&streams, wait, source == LoadedSourceKind::Hls);
+                    let mut next = streams.clone();
                     let ended = match catchup {
                         Some(window) => window.trim(&mut next, now(), false)?,
                         None => vec![false; next.len()],

@@ -1,7 +1,7 @@
 use haki_dl::{DownloadOptions, MediaPart, MediaSegment, Playlist, Stream};
 use std::time::Duration;
 
-#[path = "../src/live/timeout.rs"]
+#[path = "../../src/live/timeout.rs"]
 mod timeout;
 use timeout::{live_timeouts, segment_timeout};
 
@@ -36,6 +36,17 @@ fn each_track_uses_the_upper_median_of_its_last_sixteen_valid_durations() {
     assert_eq!(live_timeouts(&stream(&[1.]), &options), (sec(3), sec(5)));
     assert_eq!(live_timeouts(&stream(&[30.]), &options), (sec(10), sec(15)));
     assert_eq!(live_timeouts(&stream(&[]), &options), (sec(5), sec(5)));
+    let recent = Some(live_timeouts(&stream(&samples), &options));
+    for window in [&[][..], &[0., f64::NAN, -1.]] {
+        assert_eq!(
+            timeout::estimate(&stream(window), &options, recent),
+            (sec(8), sec(8))
+        );
+    }
+    assert_eq!(
+        timeout::estimate(&stream(&[2.]), &options, recent),
+        (sec(3), sec(5))
+    );
     let manual = DownloadOptions {
         http_request_timeout_explicit: true,
         ..options

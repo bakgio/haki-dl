@@ -16,13 +16,16 @@ fuzz_target!(|data: &[u8]| {
 
     let text = String::from_utf8_lossy(data);
     let base_timestamp_ms = i64::from(data.first().copied().unwrap_or_default()) * 1000;
-    let _ = parse_webvtt(&text, base_timestamp_ms);
-    let _ = haki_dl::subtitle::repair_mux_timing(&text, base_timestamp_ms, 60_000);
-    if let Ok(mut subtitle) = parse_webvtt_bytes(data, base_timestamp_ms) {
-        let _ = format_subtitle(&subtitle, SubtitleFormat::Vtt);
-        let _ = format_subtitle(&subtitle, SubtitleFormat::Srt);
-        subtitle.left_shift_ms(base_timestamp_ms / 2);
+    for base in std::iter::once(base_timestamp_ms).chain((base_timestamp_ms != 0).then_some(0)) {
+        let bytes = parse_webvtt_bytes(data, base);
+        assert_eq!(parse_webvtt(&text, base).as_ref().ok(), bytes.as_ref().ok());
+        if let Ok(mut subtitle) = bytes {
+            let _ = format_subtitle(&subtitle, SubtitleFormat::Vtt);
+            let _ = format_subtitle(&subtitle, SubtitleFormat::Srt);
+            subtitle.left_shift_ms(base / 2);
+        }
     }
+    let _ = haki_dl::subtitle::repair_mux_timing(&text, base_timestamp_ms, 60_000);
 
     let style = match data.first().copied().unwrap_or_default() % 3 {
         0 => "italic",

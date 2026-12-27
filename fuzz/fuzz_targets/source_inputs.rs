@@ -1,10 +1,10 @@
 #![no_main]
 
-use std::sync::OnceLock;
+#[path = "support/runtime.rs"]
+mod runtime;
 
 use haki_dl::{ParserConfig, SourceLoader};
 use libfuzzer_sys::fuzz_target;
-use tokio::runtime::{Builder, Runtime};
 
 const MAX_INPUT: usize = 8192;
 
@@ -19,9 +19,10 @@ fuzz_target!(|data: &[u8]| {
     let loader = SourceLoader::new();
     let config = ParserConfig::default();
 
-    runtime().block_on(async {
+    runtime::get().block_on(async {
         let _ = loader.load_segment_bytes(&base64_url, &config).await;
-        let _ = loader.load_segment_bytes(&hex_url, &config).await;
+        let decoded = loader.load_segment_bytes(&hex_url, &config).await;
+        assert_eq!(decoded.as_deref().ok(), Some(&data[..data.len().min(512)]));
     });
 });
 
@@ -31,14 +32,4 @@ fn hex_text(data: &[u8]) -> String {
         output.push_str(&format!("{byte:02x}"));
     }
     output
-}
-
-fn runtime() -> &'static Runtime {
-    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("fuzz runtime should build")
-    })
 }

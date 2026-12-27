@@ -1,10 +1,8 @@
-use haki_dl::{OutputFile, error, event, mux};
+use haki_dl::OutputFile;
 use std::error::Error;
 use std::fs;
 
-#[path = "../src/file_path.rs"]
-mod file_path;
-#[path = "../src/session/output.rs"]
+#[path = "../../src/session/output.rs"]
 mod output;
 
 #[tokio::test]

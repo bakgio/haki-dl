@@ -223,18 +223,23 @@ impl Recording {
     }
 }
 
+pub(super) struct Group {
+    pub(super) paths: Vec<PathBuf>,
+    owner: usize,
+    pub(super) track: Option<super::recording::Track>,
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
-    pub(super) groups: Vec<Vec<PathBuf>>,
-    pub(super) owners: Vec<usize>,
+    pub(super) groups: Vec<Group>,
+    pub(super) protected: Vec<PathBuf>,
     pub(super) sources: Vec<PathBuf>,
     pub(super) demux: bool,
     pub(super) recording: bool,
 }
 
 impl Plan {
-    fn push(&mut self, group: Vec<PathBuf>, owner: usize) {
-        self.owners.push(owner);
+    fn push(&mut self, group: Vec<PathBuf>, owner: usize, track: Option<super::recording::Track>) {
         if !group.first().is_some_and(|p| name(p).starts_with("_init")) {
             self.demux |= group.iter().any(|p| {
                 matches!(
@@ -252,7 +257,29 @@ impl Plan {
                 )
             });
         }
-        self.groups.push(group);
+        self.groups.push(Group {
+            paths: group,
+            owner,
+            track,
+        });
+    }
+
+    pub(super) fn imports(
+        &self,
+        metadata: &BTreeMap<usize, crate::mux::MuxImport>,
+    ) -> Vec<Option<crate::mux::MuxImport>> {
+        self.groups
+            .iter()
+            .map(|group| {
+                let mut import = metadata.get(&group.owner).cloned();
+                if let Some(language) = group.track.as_ref().and_then(|t| t.language.as_ref()) {
+                    let info =
+                        import.get_or_insert_with(|| crate::mux::MuxImport::new(&group.paths[0]));
+                    info.language.get_or_insert_with(|| language.clone());
+                }
+                import
+            })
+            .collect()
     }
 
     async fn recording(
@@ -265,6 +292,11 @@ impl Plan {
     ) -> Result<bool> {
         let part = listing.parts.is_some();
         let files = if let Some(parts) = listing.parts {
+            // Protect the whole source track, including its initialization
+            // cache and files outside the selected nested part.
+            if let Some(root) = parts.parent() {
+                self.protected.push(tokio::fs::canonicalize(root).await?);
+            }
             single_part(&parts).await?
         } else {
             listing.files
@@ -272,7 +304,12 @@ impl Plan {
         if let Some(paths) = rules.track(&files, explicit || part, op == "concat")? {
             self.recording = true;
             self.sources.extend(files);
-            self.push(paths, owner);
+            let track = if op == "mux" {
+                Some(super::recording::Track::inspect(&paths).await?)
+            } else {
+                None
+            };
+            self.push(paths, owner, track);
             return Ok(true);
         }
         if part {
@@ -304,7 +341,7 @@ impl Plan {
         for (owner, path) in files.into_iter().enumerate() {
             if !tokio::fs::metadata(&path).await?.is_dir() {
                 plan.sources.push(path.clone());
-                plan.push(vec![path], owner);
+                plan.push(vec![path], owner, None);
                 continue;
             }
             directory = true;
@@ -342,7 +379,7 @@ impl Plan {
                     |p| p.is_match(&base),
                 ) {
                     plan.sources.push(file.clone());
-                    plan.push(vec![file], owner)
+                    plan.push(vec![file], owner, None)
                 }
             }
             if plan.groups.len() == start {
@@ -356,23 +393,38 @@ impl Plan {
     }
 
     pub(super) async fn materialize(
-        &self,
+        &mut self,
         dir: &Path,
         mux: bool,
         demux: bool,
     ) -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
-        for (i, group) in self.groups.iter().enumerate() {
-            let initialized = group.first().is_some_and(|p| name(p).starts_with("_init"));
-            if (mux || (demux && initialized)) && group.len() > 1 {
-                let tracks = dir.join("tracks");
+        let tracks = dir.join("tracks");
+        for (i, mut group) in std::mem::take(&mut self.groups).into_iter().enumerate() {
+            let files = &group.paths;
+            let initialized = files.first().is_some_and(|p| name(p).starts_with("_init"));
+            if let Some(track) = group.track.as_mut().filter(|t| t.is_caption()) {
                 tokio::fs::create_dir_all(&tracks).await?;
-                let path = tracks.join(format!("{i}.{}", extension(&group[0])));
-                crate::combine_files(group, &path).await?;
+                let Some(path) = track
+                    .captions(files, tracks.join(format!("{i}.srt")))
+                    .await?
+                else {
+                    eprintln!("Skipping empty recorded subtitle track {i}.");
+                    continue;
+                };
+                paths.push(path);
+            } else if (mux || (demux && initialized)) && files.len() > 1 {
+                tokio::fs::create_dir_all(&tracks).await?;
+                let path = tracks.join(format!("{i}.{}", extension(&files[0])));
+                crate::combine_files(files, &path).await?;
                 paths.push(path)
             } else {
-                paths.extend(group.iter().cloned())
+                paths.extend(files.iter().cloned())
             }
+            self.groups.push(group);
+        }
+        if paths.is_empty() {
+            return Err(Error::config("recording has no usable tracks"));
         }
         Ok(paths)
     }

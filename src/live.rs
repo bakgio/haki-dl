@@ -51,8 +51,8 @@ pub struct LiveTracking {
     last: Option<SourceIdentity>,
     recorded: Duration,
     refreshed: Duration,
-    warned_jump: bool,
-    warned_reset: bool,
+    observed: Option<SourceIdentity>,
+    timeouts: Option<(Duration, Duration)>,
 }
 
 mod identity;
@@ -89,6 +89,65 @@ impl SourceIdentity {
 }
 
 impl LiveStreamState {
+    // Observe the unfiltered source before catch-up, ads or deduplication
+    // change the recording window. Empty snapshots carry no new evidence.
+    pub(crate) fn observe_window(
+        &mut self,
+        stream: &Stream,
+        hls: bool,
+        options: &DownloadOptions,
+    ) -> Option<ProgressEvent> {
+        self.tracking.timeouts = Some(timeout::estimate(stream, options, self.tracking.timeouts));
+        if hls {
+            self.observe_sequence(stream)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn timeouts(&self) -> (Duration, Duration) {
+        self.tracking
+            .timeouts
+            .unwrap_or((Duration::from_secs(5), Duration::from_secs(5)))
+    }
+
+    fn observe_sequence(&mut self, stream: &Stream) -> Option<ProgressEvent> {
+        let segments = stream
+            .playlist
+            .as_ref()?
+            .media_parts
+            .iter()
+            .flat_map(|p| &p.media_segments);
+        let tail = segments.clone().next_back()?;
+        let previous = self.tracking.observed.replace(SourceIdentity::new(tail))?;
+        let mut window = segments.clone();
+        let current =
+            if let Some(i) = previous.locate(segments.map(SourceIdentity::new), true, false) {
+                let matched = window.nth(i)?.index;
+                if matched != previous.index {
+                    matched
+                } else {
+                    window.next()?.index
+                }
+            } else {
+                window.next()?.index
+            };
+        if previous.index.checked_add(1) == Some(current) {
+            return None;
+        }
+        let reason = if current <= previous.index {
+            "reset"
+        } else {
+            "jump"
+        };
+        Some(ProgressEvent::Warning {
+            message: format!(
+                "Live media sequence {reason} from {} to {current}",
+                previous.index
+            ),
+        })
+    }
+
     // The polling task owns the source cursor. Only the ordered writer can
     // advance the number and duration of successfully recorded segments.
     pub(crate) fn advance_window(&mut self, mut next: Self) {
@@ -367,6 +426,24 @@ pub fn filter_new_live_segments(
     extractor_is_hls: bool,
     record_limit: Option<Duration>,
 ) -> Result<LiveRefreshResult> {
+    let warning = if extractor_is_hls && !state.record_limit_reached {
+        state.observe_sequence(stream)
+    } else {
+        None
+    };
+    let mut refresh = filter_recording(stream, state, extractor_is_hls, record_limit)?;
+    if let Some(warning) = warning {
+        refresh.events.insert(0, warning);
+    }
+    Ok(refresh)
+}
+
+pub(crate) fn filter_recording(
+    stream: &mut Stream,
+    state: &mut LiveStreamState,
+    extractor_is_hls: bool,
+    record_limit: Option<Duration>,
+) -> Result<LiveRefreshResult> {
     let Some(playlist) = &mut stream.playlist else {
         return Ok(LiveRefreshResult {
             new_segments: Vec::new(),
@@ -419,21 +496,6 @@ pub fn filter_new_live_segments(
         let overlap = last.overlap(&part.media_segments, extractor_is_hls);
         if let Some(index) = overlap {
             start = index + 1;
-        }
-        if extractor_is_hls && let Some(first) = part.media_segments.get(start) {
-            let jump = first.index > last.index.saturating_add(1);
-            let reset = first.index <= last.index;
-            if (jump && !state.tracking.warned_jump) || (reset && !state.tracking.warned_reset) {
-                state.tracking.warned_jump |= jump;
-                state.tracking.warned_reset |= reset;
-                let reason = if reset { "reset" } else { "jump" };
-                events.push(ProgressEvent::Warning {
-                    message: format!(
-                        "Live media sequence {reason} from {} to {}",
-                        last.index, first.index
-                    ),
-                });
-            }
         }
     }
     let first_index = part.media_segments.first().map_or(0, |s| s.index);

@@ -1,5 +1,9 @@
 #![no_main]
 
+#[path = "support/number.rs"]
+mod numbers;
+use numbers::number;
+
 use haki_dl::{DashParser, ParserConfig};
 use libfuzzer_sys::fuzz_target;
 
@@ -65,6 +69,8 @@ fn synthetic_mpd(data: &[u8]) -> String {
     let height = number(data, 3, 1, 4320);
     let timescale = number(data, 4, 1, 100_000);
     let duration = number(data, 5, 1, 10_000);
+    // Expanding a negative repeat must remain cheap even at large timescales.
+    let span = 8.0 * f64::from(duration) / f64::from(timescale);
     let rate = match data.get(7).copied().unwrap_or_default() % 3 {
         0 => "30000/1001",
         1 => "25",
@@ -121,7 +127,7 @@ fn synthetic_mpd(data: &[u8]) -> String {
         );
     }
     format!(
-        r#"<MPD type="static" mediaPresentationDuration="PT{duration}S">
+        r#"<MPD type="static" mediaPresentationDuration="PT{span}S">
   <BaseURL>https://cdn.example.invalid/{id}/</BaseURL>
   <Period id="p0">
     <AdaptationSet mimeType="video/mp4" codecs="avc1.640028" frameRate="{rate}">
@@ -135,11 +141,6 @@ fn synthetic_mpd(data: &[u8]) -> String {
   </Period>
 </MPD>"#
     )
-}
-
-fn number(data: &[u8], index: usize, min: u32, max: u32) -> u32 {
-    let value = u32::from(data.get(index).copied().unwrap_or_default());
-    min + value % max.saturating_sub(min).saturating_add(1)
 }
 
 fn ascii_token(data: &[u8], start: usize, max_len: usize) -> String {

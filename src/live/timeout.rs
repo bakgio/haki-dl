@@ -3,6 +3,14 @@ use std::time::Duration;
 
 // Estimate the playlist and segment timeouts separately for each track.
 pub(crate) fn live_timeouts(stream: &Stream, options: &DownloadOptions) -> (Duration, Duration) {
+    estimate(stream, options, None)
+}
+
+pub(crate) fn estimate(
+    stream: &Stream,
+    options: &DownloadOptions,
+    previous: Option<(Duration, Duration)>,
+) -> (Duration, Duration) {
     let manual = options.http_request_timeout;
     if options.http_request_timeout_explicit || manual != Duration::from_secs(100) {
         return (manual, manual);
@@ -18,11 +26,10 @@ pub(crate) fn live_timeouts(stream: &Stream, options: &DownloadOptions) -> (Dura
         .take(16)
         .collect();
     let middle = durations.len() / 2;
-    let typical = if durations.is_empty() {
-        5.0
-    } else {
-        *durations.select_nth_unstable_by(middle, f64::total_cmp).1
-    };
+    if durations.is_empty() {
+        return previous.unwrap_or((Duration::from_secs(5), Duration::from_secs(5)));
+    }
+    let typical = *durations.select_nth_unstable_by(middle, f64::total_cmp).1;
     (
         Duration::from_secs_f64(typical.clamp(3.0, 10.0)),
         Duration::from_secs_f64(typical.clamp(5.0, 15.0)),

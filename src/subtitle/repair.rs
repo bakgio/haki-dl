@@ -9,6 +9,15 @@ use super::{
 /// Returns None when the clock is ambiguous, no cue intersects the media,
 /// or no repair is needed. In those cases callers should keep the source.
 pub fn repair_mux_timing(text: &str, origin: i64, duration: i64) -> Option<String> {
+    repair_mapped_timing(text, origin, duration, None)
+}
+
+pub(crate) fn repair_mapped_timing(
+    text: &str,
+    origin: i64,
+    duration: i64,
+    map: Option<&str>,
+) -> Option<String> {
     if duration <= 0 {
         return None;
     }
@@ -25,9 +34,12 @@ pub fn repair_mux_timing(text: &str, origin: i64, duration: i64) -> Option<Strin
     let mut output = Vec::with_capacity(blocks.len());
     let mut sub = WebVttSubtitle::default();
     let mut relative = false;
-    let mapped = text
-        .lines()
-        .any(|s| s.trim_start().starts_with("X-TIMESTAMP-MAP"));
+    let header = map.or_else(|| {
+        text.starts_with("WEBVTT").then_some(())?;
+        text.lines()
+            .take_while(|line| !line.trim().is_empty())
+            .find(|s| s.trim_start().starts_with("X-TIMESTAMP-MAP"))
+    });
     for (index, raw) in blocks.iter().enumerate() {
         let heading = raw.split_whitespace().next().unwrap_or_default();
         let Some(c) = timing
@@ -36,7 +48,7 @@ pub fn repair_mux_timing(text: &str, origin: i64, duration: i64) -> Option<Strin
         else {
             output.push(Some(
                 raw.lines()
-                    .filter(|s| !s.trim_start().starts_with("X-TIMESTAMP-MAP"))
+                    .filter(|s| index != 0 || Some(*s) != header)
                     .collect::<Vec<_>>()
                     .join("\n"),
             ));
@@ -56,10 +68,11 @@ pub fn repair_mux_timing(text: &str, origin: i64, duration: i64) -> Option<Strin
         });
         output.push(None);
     }
-    if sub.cues.is_empty() || (!mapped && (relative || origin == 0)) {
+    if sub.cues.is_empty() || (header.is_none() && (relative || origin == 0)) {
         return None;
     }
-    sub.align_hls(&text, Some(origin), 0, 0, duration).ok()?;
+    sub.align_hls(header.unwrap_or_default(), Some(origin), 0, 0, duration)
+        .ok()?;
     let mut any = false;
     for cue in sub.cues {
         if cue.start_ms >= duration {

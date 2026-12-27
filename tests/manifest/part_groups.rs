@@ -3,7 +3,7 @@ use haki_dl::{
     vod::{VodPart, parse_part_ids},
 };
 use std::collections::{BTreeMap, BTreeSet};
-#[path = "../src/vod/groups.rs"]
+#[path = "../../src/vod/groups.rs"]
 mod groups;
 
 #[test]

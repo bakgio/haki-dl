@@ -1,9 +1,8 @@
 #![no_main]
 
 use haki_dl::{
-    CustomKey, EncryptionMethod, MediaType, Stream, SubtitleFormat, decrypt_hls_segment_bytes,
-    format_save_pattern, format_subtitle, read_mp4_protection_info, redact_secrets,
-    save_name_from_input_with_suffix, valid_file_name,
+    CustomKey, EncryptionMethod, MediaType, Stream, decrypt_hls_segment_bytes, format_save_pattern,
+    read_mp4_protection_info, redact_secrets, save_name_from_input_with_suffix, valid_file_name,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -54,11 +53,6 @@ fuzz_target!(|data: &[u8]| {
         },
     ];
     let _ = haki_dl::custom_keys_to_pairs(&custom_keys);
-
-    if let Ok(subtitle) = haki_dl::parse_webvtt_bytes(data, 0) {
-        let _ = format_subtitle(&subtitle, SubtitleFormat::Srt);
-        let _ = format_subtitle(&subtitle, SubtitleFormat::Vtt);
-    }
 });
 
 fn media_type(value: u8) -> MediaType {

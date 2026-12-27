@@ -1,10 +1,10 @@
 #![no_main]
 
-use std::sync::OnceLock;
+#[path = "support/runtime.rs"]
+mod runtime;
 
 use haki_dl::parse_args;
 use libfuzzer_sys::fuzz_target;
-use tokio::runtime::{Builder, Runtime};
 
 const MAX_INPUT: usize = 4096;
 const VALUE_OPTIONS: &[&str] = &[
@@ -79,7 +79,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let args = build_args(data);
-    runtime().block_on(async {
+    runtime::get().block_on(async {
         let _ = parse_args(args).await;
     });
 });
@@ -129,14 +129,4 @@ fn value_token(bytes: &[u8]) -> String {
     } else {
         value
     }
-}
-
-fn runtime() -> &'static Runtime {
-    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("fuzz runtime should build")
-    })
 }

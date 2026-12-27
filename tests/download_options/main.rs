@@ -6,7 +6,7 @@ use std::fs;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[path = "../src/concat.rs"]
+#[path = "../../src/concat.rs"]
 mod concat;
 
 #[tokio::test]
@@ -297,3 +297,4 @@ async fn cookies_follow_request_path_and_persist_across_redirects() -> Result<()
     assert!(!r.debug_logs.join("").contains("next=two"));
     Ok(())
 }
+mod local_tools;

@@ -90,7 +90,7 @@ fn structured_inputs_expand_in_order_and_imports_stay_files() -> std::io::Result
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_haki-dl"))
             .current_dir(root)
-            .args(["mux", "--no-config", "--dry-run", "-o", "out.mkv"])
+            .args(["mux", "--no-config", "--dry-run=true", "-o", "out.mkv"])
             .args(args)
             .output()
     };
@@ -127,5 +127,26 @@ fn structured_inputs_expand_in_order_and_imports_stay_files() -> std::io::Result
             .success()
     );
     assert!(!root.join("out.mkv").exists());
+    std::fs::create_dir(root.join("1_sub_en"))?;
+    std::fs::write(
+        root.join("1_sub_en/0.fix.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nHello",
+    )?;
+    std::fs::write(root.join("out.mkv"), b"existing")?;
+    let args = ["-i", "1_sub_en", "--title", "Preview"];
+    assert!(
+        !run(&[&args[..], &["--overwrite=false"]].concat())?
+            .status
+            .success()
+    );
+    let result = run(&[&args[..], &["--overwrite", "true"]].concat())?;
+    let preview = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && preview.contains("eng") && preview.contains("Preview"),
+        "{preview}"
+    );
+    let explicit = run(&["-i", "path=1_sub_en:lang=fra", "--overwrite"])?;
+    assert!(explicit.status.success() && String::from_utf8_lossy(&explicit.stdout).contains("fra"));
+    assert_eq!(std::fs::read(root.join("out.mkv"))?, b"existing");
     Ok(())
 }
