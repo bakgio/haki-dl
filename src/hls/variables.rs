@@ -3,7 +3,7 @@ use crate::selection::percent_decode_lossy;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-type Variables = BTreeMap<String, String>;
+pub(super) type Variables = BTreeMap<String, String>;
 
 // ParserConfig clones for a single operation share only the master's definitions.
 // Media definitions are rebuilt on every refresh.
@@ -128,13 +128,13 @@ fn define(
 }
 
 pub(super) fn expand(
-    text: &str,
+    text: String,
     url: &str,
     parent: Option<&Variables>,
 ) -> Result<(String, Variables)> {
     let mut vars = Variables::new();
     if !text.contains("{$") && !text.contains("#EXT-X-DEFINE:") {
-        return Ok((text.to_owned(), vars));
+        return Ok((text, vars));
     }
     let mut out = String::with_capacity(text.len());
     let mut budget = 16 * 1024 * 1024;

@@ -972,7 +972,6 @@ impl DownloadScheduler {
         let mut files = Vec::new();
         let mut segment_results = Vec::new();
         let mut media_infos = Vec::new();
-        let mut media_info_read = false;
         let mut completed = 0_u64;
         let mut segments = media_segments(stream);
         let mut plan = None;
@@ -1153,7 +1152,6 @@ impl DownloadScheduler {
             }
             probe_and_log_media_info_once(
                 &mut media_infos,
-                &mut media_info_read,
                 &stream_id,
                 options,
                 &result.actual_file_path,
@@ -1235,7 +1233,6 @@ impl DownloadScheduler {
             }
             probe_and_log_media_info_once(
                 &mut media_infos,
-                &mut media_info_read,
                 &stream_id,
                 options,
                 &result.actual_file_path,
@@ -1284,7 +1281,7 @@ impl DownloadScheduler {
                         .await
                     {
                         Ok(result) => result,
-                        Err(error) if should_collect_later_segment_error(&error) => {
+                        Err(error) if should_collect_later_segment_error(emitter, &error) => {
                             missing_later_segments = missing_later_segments.saturating_add(1);
                             emitter
                                 .push(
@@ -1339,7 +1336,8 @@ impl DownloadScheduler {
                         &segments,
                         &temp_dir,
                         pad_width,
-                        stream,
+                        stream.extension.as_deref().unwrap_or("clip"),
+                        hook_stream,
                         &speed,
                         headers,
                         options,
@@ -1370,7 +1368,6 @@ impl DownloadScheduler {
             push_download_protection_logs(events, &stream_id, path, emitter).await?;
             probe_and_log_media_info_once(
                 &mut media_infos,
-                &mut media_info_read,
                 &stream_id,
                 options,
                 path,
@@ -1461,7 +1458,8 @@ impl DownloadScheduler {
         segments: &[MediaSegment],
         temp_dir: &Path,
         pad_width: usize,
-        stream: &Stream,
+        extension: &str,
+        stream: Option<Arc<Stream>>,
         speed: &Arc<Mutex<SpeedState>>,
         headers: &BTreeMap<String, String>,
         options: &DownloadOptions,
@@ -1484,11 +1482,7 @@ impl DownloadScheduler {
         let mut downloaded = Vec::new();
         let mut missing = 0_usize;
         // Refill a freed slot immediately, preserving manifest order at merge time.
-        let extension = Arc::<str>::from(stream.extension.as_deref().unwrap_or("clip"));
-        let stream = hooks
-            .segment_completed
-            .as_ref()
-            .map(|_| Arc::new(stream.clone()));
+        let extension = Arc::<str>::from(extension);
         let headers = Arc::new(headers.clone());
         let options = Arc::new(options.clone());
         let mut handles = tokio::task::JoinSet::new();
@@ -1591,9 +1585,7 @@ impl DownloadScheduler {
                         .push(events, ProgressEvent::Warning { message })
                         .await?;
                 }
-                Ok(Err(error))
-                    if emitter.recovery.is_none() && should_collect_later_segment_error(&error) =>
-                {
+                Ok(Err(error)) if should_collect_later_segment_error(emitter, &error) => {
                     missing = missing.saturating_add(1);
                     concurrent_emitter
                         .push(
@@ -2483,14 +2475,13 @@ async fn push_retry_extra_logs(
 
 async fn probe_and_log_media_info_once(
     media_infos: &mut Vec<MediaInfo>,
-    media_info_read: &mut bool,
     stream_id: &str,
     options: &DownloadOptions,
     path: &Path,
     events: &mut Vec<ProgressEvent>,
     emitter: &DownloadEventEmitter,
 ) -> Result<()> {
-    if *media_info_read {
+    if !media_infos.is_empty() {
         return Ok(());
     }
     let Some(ffmpeg) = options.ffmpeg_binary_path.as_deref() else {
@@ -2512,7 +2503,6 @@ async fn probe_and_log_media_info_once(
             .await?;
     }
     *media_infos = infos;
-    *media_info_read = true;
     Ok(())
 }
 
@@ -2578,8 +2568,9 @@ fn ensure_content_lengths(results: &[SegmentDownloadResult]) -> Result<()> {
     Ok(())
 }
 
-fn should_collect_later_segment_error(error: &Error) -> bool {
-    !matches!(error, Error::UserCancelled)
+fn should_collect_later_segment_error(emitter: &DownloadEventEmitter, error: &Error) -> bool {
+    // A byte range is part of one resource, never an optional manifest segment.
+    emitter.split.is_none() && emitter.recovery.is_none() && !matches!(error, Error::UserCancelled)
 }
 
 async fn http_client(options: &DownloadOptions) -> Result<ReqwestClient> {
@@ -2791,13 +2782,16 @@ fn live_init_groups(stream: &Stream) -> Vec<Stream> {
         .iter()
         .flat_map(|part| &part.media_segments)
         .collect::<Vec<_>>();
-    let mut template = stream.clone();
-    if let Some(list) = &mut template.playlist {
-        list.sections.clear();
-        list.media_parts.clear();
-    }
+    let template = std::cell::LazyCell::new(|| {
+        let mut template = stream.clone();
+        if let Some(list) = &mut template.playlist {
+            list.sections.clear();
+            list.media_parts.clear();
+        }
+        template
+    });
     let build = |init: Option<&MediaSegment>, media: &[&MediaSegment]| {
-        let mut group = template.clone();
+        let mut group = (*template).clone();
         if let Some(list) = &mut group.playlist {
             list.media_init = init.cloned();
             list.media_parts = vec![crate::MediaPart {

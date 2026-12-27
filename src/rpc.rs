@@ -646,51 +646,44 @@ impl RpcSessionManager {
 
     /// Returns active download status objects.
     pub fn tell_active(&self, keys: &[String]) -> RpcCallResult<Value> {
-        let states = self.lock_states()?;
-        let values = states
-            .values()
-            .filter(|state| state.status == RpcDownloadStatus::Active)
-            .map(|state| state.to_status_value(keys))
-            .collect::<Vec<_>>();
-        Ok(Value::Array(values))
+        self.status_list(keys, |s| s == RpcDownloadStatus::Active, None)
     }
 
     /// Returns completed, failed, or removed download status objects.
     pub fn tell_stopped(&self, offset: i64, count: usize, keys: &[String]) -> RpcCallResult<Value> {
-        let states = self.lock_states()?;
-        let values = paginate_states(
-            ordered_states(
-                states
-                    .values()
-                    .filter(|state| state.status.is_terminal())
-                    .collect(),
-            ),
-            offset,
-            count,
-        )
-        .into_iter()
-        .map(|state| state.to_status_value(keys))
-        .collect::<Vec<_>>();
-        Ok(Value::Array(values))
+        self.status_list(keys, |s| s.is_terminal(), Some((offset, count)))
     }
 
     /// Returns queued downloads.
     pub fn tell_waiting(&self, offset: i64, count: usize, keys: &[String]) -> RpcCallResult<Value> {
-        let states = self.lock_states()?;
-        let values = paginate_states(
-            ordered_states(
-                states
-                    .values()
-                    .filter(|state| state.status.is_queued())
-                    .collect(),
-            ),
-            offset,
-            count,
-        )
-        .into_iter()
-        .map(|state| state.to_status_value(keys))
-        .collect::<Vec<_>>();
-        Ok(Value::Array(values))
+        self.status_list(keys, |s| s.is_queued(), Some((offset, count)))
+    }
+
+    fn status_list(
+        &self,
+        keys: &[String],
+        include: impl Fn(RpcDownloadStatus) -> bool,
+        page: Option<(i64, usize)>,
+    ) -> RpcCallResult<Value> {
+        // Only copy the requested page. Build JSON and bitfields outside the progress lock.
+        let snapshots = {
+            let states = self.lock_states()?;
+            let matching = states.values().filter(|s| include(s.status));
+            if let Some((offset, count)) = page {
+                paginate_states(ordered_states(matching.collect()), offset, count)
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                matching.cloned().collect()
+            }
+        };
+        Ok(Value::Array(
+            snapshots
+                .into_iter()
+                .map(|s| s.to_status_value(keys))
+                .collect(),
+        ))
     }
 
     /// Returns the global option template applied to future RPC-added jobs.
@@ -786,7 +779,7 @@ impl RpcSessionManager {
     /// Returns the option snapshot supplied when the download was added.
     pub fn get_option(&self, gid: &str) -> RpcCallResult<Value> {
         let state = self.find_state(gid)?;
-        Ok(Value::Object(state.options_snapshot))
+        Ok(Value::Object(Arc::unwrap_or_clone(state.options_snapshot)))
     }
 
     /// Cancels or removes a download by GID.
@@ -1021,12 +1014,11 @@ impl RpcSessionManager {
             Self::require_runtime()?;
         }
         let mut selector = Some(state.stream_selector.clone());
-        let mut candidate = state.options.clone();
+        let mut candidate = (*state.options).clone();
         apply_options_object(&mut candidate, &mut selector, object)?;
-        state.options = candidate;
+        state.options = Arc::new(candidate);
         state.stream_selector = selector.unwrap_or_else(|| state.options.selector());
-        state
-            .options_snapshot
+        Arc::make_mut(&mut state.options_snapshot)
             .extend(sanitize_options_snapshot(object.clone()));
         state.updated_at_ms = now_ms();
         if is_active {
@@ -1262,7 +1254,7 @@ impl RpcSessionManager {
         {
             lifecycle = Some(NOTIFY_COMPLETE);
             state.updated_at_ms = now_ms();
-            state.download_speed = 0;
+            state.clear_speed();
             match result {
                 Ok(()) => state.status = RpcDownloadStatus::Complete,
                 Err(Error::UserCancelled) => {
@@ -1339,7 +1331,7 @@ impl RpcQueuedStart {
         Self {
             gid: state.gid.clone(),
             input: state.input.clone(),
-            options: state.options.clone(),
+            options: (*state.options).clone(),
             stream_selector: state.stream_selector.clone(),
             cancellation_token: state.cancellation_token.clone(),
             run_generation: state.run_generation,
@@ -1351,9 +1343,9 @@ impl RpcQueuedStart {
 struct RpcDownloadState {
     gid: String,
     input: String,
-    options: DownloadOptions,
+    options: Arc<DownloadOptions>,
     stream_selector: StreamSelector,
-    options_snapshot: Map<String, Value>,
+    options_snapshot: Arc<Map<String, Value>>,
     status: RpcDownloadStatus,
     cancellation_token: CancellationToken,
     run_generation: u64,
@@ -1383,8 +1375,15 @@ struct RpcDownloadInit {
 impl RpcDownloadState {
     fn invalidate_run(&mut self) -> CancellationToken {
         self.run_generation = self.run_generation.saturating_add(1);
-        self.download_speed = 0;
+        self.clear_speed();
         std::mem::take(&mut self.cancellation_token)
+    }
+
+    fn clear_speed(&mut self) {
+        self.download_speed = 0;
+        for stream in self.streams.values_mut() {
+            stream.download_speed = 0;
+        }
     }
 
     fn start_run(&mut self) -> RpcQueuedStart {
@@ -1425,9 +1424,9 @@ impl RpcDownloadState {
         Self {
             gid: init.gid,
             input: init.input,
-            options: init.options,
+            options: Arc::new(init.options),
             stream_selector: init.stream_selector,
-            options_snapshot: init.options_snapshot,
+            options_snapshot: Arc::new(init.options_snapshot),
             status: init.status,
             cancellation_token: init.cancellation_token,
             run_generation: 0,
@@ -1495,7 +1494,7 @@ impl RpcDownloadState {
                         stream.finished_segments.resize(required, 0);
                     }
                     set_bit(&mut stream.finished_segments, piece);
-                    stream.completed_segments = stream.completed_segments.saturating_add(1);
+                    // StreamProgress reports absolute counts, sometimes before this event.
                 }
             }
             ProgressEvent::OutputArtifact(artifact) => {
@@ -1527,8 +1526,8 @@ impl RpcDownloadState {
         } else {
             progress.bytes_per_second
         };
-        stream.download_speed = progress.bytes_per_second;
-        if progress.completed_segments == 0 {
+        stream.total_length = progress.total_bytes;
+        if progress.completed_segments == 0 && stream.completed_segments > 0 {
             stream.pending.clear();
             stream.next_piece = 0;
             stream.finished_segments.clear();

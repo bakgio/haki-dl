@@ -76,12 +76,13 @@ impl HlsParser {
         url: &str,
         config: &ParserConfig,
     ) -> Result<HlsManifest> {
-        self.parse_for_selection(raw_text, url, config, false).await
+        self.parse_for_selection(raw_text.into(), url, config, false)
+            .await
     }
 
     pub(crate) async fn parse_for_selection(
         &self,
-        raw_text: &str,
+        raw_text: std::borrow::Cow<'_, str>,
         url: &str,
         config: &ParserConfig,
         prefer_first_audio_format: bool,
@@ -91,15 +92,12 @@ impl HlsParser {
             effective_config.url = url.to_string();
         }
         push_allow_hls_multi_ext_map_warning(&effective_config);
-        let text = preprocess_hls_text(raw_text, &effective_config)?;
-        let text = text.as_str();
-        if !text.starts_with("#EXTM3U") {
-            return Err(Error::protocol("HLS input must start with #EXTM3U"));
-        }
-        if is_master_playlist(text) {
-            let (text, variables) = variables::expand(text, url, None)?;
-            let streams =
-                self.parse_master(&text, url, &effective_config, prefer_first_audio_format)?;
+        let (text, variables, master) =
+            prepare_text(raw_text, url, &effective_config, None).await?;
+        if master {
+            let streams = self
+                .parse_master(&text, url, &effective_config, prefer_first_audio_format)
+                .await?;
             config.diagnostics.master.set(url, variables)?;
             Ok(HlsManifest {
                 streams,
@@ -113,7 +111,6 @@ impl HlsParser {
                 effective_config.custom_key = None;
                 effective_config.custom_iv = None;
             }
-            let (text, _) = variables::expand(text, url, None)?;
             config.diagnostics.master.set(url, Default::default())?;
             let playlist = self
                 .parse_media_playlist(&text, url, &effective_config)
@@ -203,13 +200,9 @@ impl HlsParser {
                         && !audio_only_variant(stream)
                 }
             };
-            if !loaded.text.starts_with("#EXTM3U") || is_master_playlist(&loaded.text) {
-                return Err(Error::protocol(
-                    "expected an HLS media playlist for selected stream",
-                ));
-            }
             let parent = config.diagnostics.master.get(&config.url)?;
-            let (media, _) = variables::expand(&loaded.text, &loaded.final_url, Some(&parent))?;
+            let (media, _, _) =
+                prepare_text(loaded.text.into(), &loaded.final_url, &child, Some(parent)).await?;
             let mut scoped;
             let effective = if apply {
                 &child
@@ -274,7 +267,7 @@ impl HlsParser {
             .await
     }
 
-    fn parse_master(
+    async fn parse_master(
         &self,
         text: &str,
         url: &str,
@@ -284,7 +277,10 @@ impl HlsParser {
         let mut streams = Vec::new();
         let mut audio_formats = std::collections::BTreeMap::new();
         let mut pending_variant: Option<Stream> = None;
-        for line in text.lines().filter(|line| !line.is_empty()) {
+        for (index, line) in text.lines().filter(|line| !line.is_empty()).enumerate() {
+            if index % 512 == 511 {
+                tokio::task::yield_now().await;
+            }
             if let Some(value) = line.strip_prefix("#EXT-X-STREAM-INF:") {
                 let average_bandwidth = hls_attribute(value, "AVERAGE-BANDWIDTH")?;
                 let bandwidth_value = if average_bandwidth.as_deref().is_none_or(str::is_empty) {
@@ -702,9 +698,11 @@ impl HlsParser {
             }
             other => other?,
         };
-        let text = preprocess_hls_text(&loaded.text, &master_config)?;
-        let (text, vars) = variables::expand(&text, &loaded.final_url, None)?;
-        let refreshed = self.parse_master(&text, &loaded.final_url, &master_config, false)?;
+        let (text, vars, _) =
+            prepare_text(loaded.text.into(), &loaded.final_url, &master_config, None).await?;
+        let refreshed = self
+            .parse_master(&text, &loaded.final_url, &master_config, false)
+            .await?;
         let mut replacements = Vec::with_capacity(streams.len());
         let mut used = std::collections::BTreeSet::new();
         for stream in streams.iter() {
@@ -734,6 +732,48 @@ fn push_allow_hls_multi_ext_map_warning(config: &ParserConfig) {
     {
         config.push_diagnostic(LogLevel::Warn, ALLOW_HLS_MULTI_EXT_MAP_WARNING);
     }
+}
+
+async fn prepare_text(
+    raw: std::borrow::Cow<'_, str>,
+    url: &str,
+    config: &ParserConfig,
+    parent: Option<std::sync::Arc<variables::Variables>>,
+) -> Result<(String, variables::Variables, bool)> {
+    fn prepare(
+        raw: std::borrow::Cow<'_, str>,
+        url: &str,
+        config: &ParserConfig,
+        parent: Option<&variables::Variables>,
+    ) -> Result<(String, variables::Variables, bool)> {
+        let text = if parent.is_some() {
+            raw.into_owned()
+        } else {
+            preprocess_hls_text(&raw, config)?
+        };
+        let master = is_master_playlist(&text);
+        if parent.is_some() && (!text.starts_with("#EXTM3U") || master) {
+            return Err(Error::protocol(
+                "expected an HLS media playlist for selected stream",
+            ));
+        }
+        if !text.starts_with("#EXTM3U") {
+            return Err(Error::protocol("HLS input must start with #EXTM3U"));
+        }
+        let (text, variables) = variables::expand(text, url, parent)?;
+        Ok((text, variables, master))
+    }
+
+    // Avoid a task round trip for short live updates. Large playlists share
+    // the same bounded blocking pool as DASH and Smooth Streaming.
+    if raw.len() < 64 * 1024 {
+        return prepare(raw, url, config, parent.as_deref());
+    }
+    let raw = raw.into_owned();
+    let config = config.clone();
+    let url = url.to_owned();
+    crate::hardening::parse_manifest(move || prepare(raw.into(), &url, &config, parent.as_deref()))
+        .await
 }
 
 fn preprocess_hls_text(raw_text: &str, config: &ParserConfig) -> Result<String> {

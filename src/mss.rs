@@ -135,7 +135,7 @@ impl MssParser {
             if let Some(new_stream) = refreshed
                 .streams
                 .iter()
-                .find(|candidate| stream_identity(candidate) == stream_identity(stream))
+                .find(|candidate| same_track(candidate, stream))
                 .or_else(|| {
                     refreshed.streams.iter().find(|candidate| {
                         candidate
@@ -154,6 +154,12 @@ impl MssParser {
                     (stream.playlist.as_mut(), new_stream.playlist.as_ref())
             {
                 existing.media_parts = updated.media_parts.clone();
+                existing.is_live = updated.is_live;
+            } else if !refreshed.is_live
+                && let Some(existing) = &mut stream.playlist
+            {
+                existing.media_parts.clear();
+                existing.is_live = false;
             }
         }
         self.process_stream_urls(streams, config)?;
@@ -1093,17 +1099,14 @@ fn apply_default_external_tracks(streams: &mut [Stream]) {
     }
 }
 
-fn stream_identity(stream: &Stream) -> String {
-    format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
-        stream.media_type,
-        stream.group_id,
-        stream.resolution,
-        stream.bandwidth,
-        stream.codecs,
-        stream.language,
-        stream.channels
-    )
+fn same_track(left: &Stream, right: &Stream) -> bool {
+    left.media_type == right.media_type
+        && left.group_id == right.group_id
+        && left.resolution == right.resolution
+        && left.bandwidth == right.bandwidth
+        && left.codecs == right.codecs
+        && left.language == right.language
+        && left.channels == right.channels
 }
 
 fn parse_codecs(four_cc: &str, private_data: &str) -> Option<String> {

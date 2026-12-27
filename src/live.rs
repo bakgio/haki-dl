@@ -431,11 +431,23 @@ pub fn filter_new_live_segments(
     } else {
         None
     };
-    let mut refresh = filter_recording(stream, state, extractor_is_hls, record_limit)?;
+    let (identity_mode, mut events) =
+        filter_recording(stream, state, extractor_is_hls, record_limit, |_, _| {})?;
     if let Some(warning) = warning {
-        refresh.events.insert(0, warning);
+        events.insert(0, warning);
     }
-    Ok(refresh)
+    // Only the public API needs a second, owned copy of the filtered playlist.
+    let new_segments = stream
+        .playlist
+        .iter()
+        .flat_map(|p| &p.media_parts)
+        .flat_map(|part| part.media_segments.iter().cloned())
+        .collect();
+    Ok(LiveRefreshResult {
+        new_segments,
+        identity_mode,
+        events,
+    })
 }
 
 pub(crate) fn filter_recording(
@@ -443,13 +455,10 @@ pub(crate) fn filter_recording(
     state: &mut LiveStreamState,
     extractor_is_hls: bool,
     record_limit: Option<Duration>,
-) -> Result<LiveRefreshResult> {
+    mut remember: impl FnMut(i64, i64),
+) -> Result<(LiveIdentityMode, Vec<ProgressEvent>)> {
     let Some(playlist) = &mut stream.playlist else {
-        return Ok(LiveRefreshResult {
-            new_segments: Vec::new(),
-            identity_mode: LiveIdentityMode::SegmentName,
-            events: Vec::new(),
-        });
+        return Ok((LiveIdentityMode::SegmentName, Vec::new()));
     };
     if playlist.media_parts.len() > 1 {
         let segments = playlist
@@ -462,11 +471,7 @@ pub(crate) fn filter_recording(
         });
     }
     let Some(part) = playlist.media_parts.first_mut() else {
-        return Ok(LiveRefreshResult {
-            new_segments: Vec::new(),
-            identity_mode: LiveIdentityMode::SegmentName,
-            events: Vec::new(),
-        });
+        return Ok((LiveIdentityMode::SegmentName, Vec::new()));
     };
     let all_has_datetime = part
         .media_segments
@@ -475,12 +480,14 @@ pub(crate) fn filter_recording(
     let all_same_path = match state.all_same_path {
         Some(value) => value,
         None => {
-            let names = part
+            let mut names = part
                 .media_segments
                 .iter()
-                .map(|segment| save_name_from_input_with_suffix(&segment.url, String::new(), false))
-                .collect::<Vec<_>>();
-            let value = names.len() > 1 && names.windows(2).all(|window| window[0] == window[1]);
+                .map(|s| save_name_from_input_with_suffix(&s.url, String::new(), false));
+            let value = part.media_segments.len() > 1
+                && names
+                    .next()
+                    .is_some_and(|first| names.all(|name| name == first));
             state.all_same_path = Some(value);
             value
         }
@@ -499,7 +506,8 @@ pub(crate) fn filter_recording(
         }
     }
     let first_index = part.media_segments.first().map_or(0, |s| s.index);
-    let mut new_segments = part.media_segments.split_off(start);
+    part.media_segments.drain(..start);
+    let new_segments = &mut part.media_segments;
     if let Some(last) = new_segments.last() {
         state.tracking.last = Some(SourceIdentity::new(last));
         state.last_file_name =
@@ -521,6 +529,7 @@ pub(crate) fn filter_recording(
                 .checked_add(1)
                 .ok_or_else(|| Error::live("live recording index overflow"))?;
         }
+        remember(segment.index, original);
         state.max_index = segment.index;
         if let Some((&key, section)) = section
             && previous_boundary != Some(key)
@@ -539,7 +548,7 @@ pub(crate) fn filter_recording(
     }
     state.tracking.refreshed = state
         .refreshed_duration()
-        .saturating_add(batch_duration(&new_segments));
+        .saturating_add(batch_duration(new_segments));
     state.refreshed_duration_secs = state.tracking.refreshed.as_secs();
     state.refreshed_segments = state
         .refreshed_segments
@@ -549,7 +558,6 @@ pub(crate) fn filter_recording(
     {
         state.record_limit_reached = true;
     }
-    part.media_segments = new_segments.clone();
     playlist.media_parts.truncate(1);
     if !boundaries.is_empty() {
         playlist.sections = boundaries;
@@ -565,11 +573,7 @@ pub(crate) fn filter_recording(
         is_waiting: false,
         recorded_size: None,
     });
-    Ok(LiveRefreshResult {
-        new_segments,
-        identity_mode,
-        events,
-    })
+    Ok((identity_mode, events))
 }
 
 /// Updates the recorded-duration counter after writing segments.

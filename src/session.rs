@@ -59,7 +59,7 @@ use crate::live::{
 use crate::manifest::{
     EncryptionMethod, ExtractorType, Manifest, MediaSegment, MediaType, Stream, StreamSelector,
 };
-use crate::media_info::{media_info_console_label, probe_ffmpeg_media_infos};
+use crate::media_info::probe_ffmpeg_media_infos;
 use crate::mss::MssParser;
 use crate::mux::{
     FfmpegMergeMetadata, FfmpegMergeRequest, MediaInfo, MergeOutputFormat, Mp4forgeSupportMatrix,
@@ -822,10 +822,8 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         &mut selected,
         &mut download_results,
         &mut request.options,
-        loaded.kind,
         &dirs.save_dir,
         &mut events,
-        &log_plan,
     )
     .await?;
     emit_new_progress_events(
@@ -1400,33 +1398,6 @@ async fn push_session_log(
     events.push(ProgressEvent::Log { level, message });
 }
 
-async fn push_media_info_log(
-    events: &mut Vec<ProgressEvent>,
-    log_plan: &LogFilePlan,
-    active_level: LogLevel,
-    stream_id: Option<String>,
-    media_infos: &[MediaInfo],
-) {
-    let show_warn = should_log(active_level, LogLevel::Warn);
-    let show_info = should_log(active_level, LogLevel::Info);
-    if !show_warn && !show_info {
-        return;
-    }
-    if show_warn {
-        append_session_log_file(log_plan, LogLevel::Warn, "Reading media info...").await;
-    }
-    let lines = media_infos
-        .iter()
-        .map(media_info_console_label)
-        .collect::<Vec<_>>();
-    if show_info {
-        for line in &lines {
-            append_session_log_file(log_plan, LogLevel::Info, line).await;
-        }
-    }
-    events.push(ProgressEvent::MediaInfo { stream_id, lines });
-}
-
 fn push_raw_console_lines<I>(events: &mut Vec<ProgressEvent>, lines: I)
 where
     I: IntoIterator<Item = String>,
@@ -1883,7 +1854,7 @@ async fn push_extracted_stream_logs(
     active_level: LogLevel,
     streams: &[Stream],
 ) {
-    let (basic_streams, audio_streams, subtitle_streams) = split_stream_groups(streams);
+    let (mut basic_streams, mut audio_streams, mut subtitle_streams) = split_stream_groups(streams);
     push_session_log(
         events,
         log_plan,
@@ -1898,13 +1869,24 @@ async fn push_extracted_stream_logs(
         ),
     )
     .await;
-    for stream in display_stream_order(streams) {
+    for group in [
+        &mut basic_streams,
+        &mut audio_streams,
+        &mut subtitle_streams,
+    ] {
+        group.sort_by(|a, b| crate::manifest::compare_streams_compatible(a, b));
+    }
+    for stream in basic_streams
+        .into_iter()
+        .chain(audio_streams)
+        .chain(subtitle_streams)
+    {
         push_session_log(
             events,
             log_plan,
             active_level,
             LogLevel::Info,
-            stream_full_label(&stream),
+            stream_full_label(stream),
         )
         .await;
     }
@@ -1934,17 +1916,6 @@ async fn push_selected_stream_logs(
         )
         .await;
     }
-}
-
-fn display_stream_order(streams: &[Stream]) -> Vec<Stream> {
-    let mut streams = streams.to_vec();
-    order_streams(&mut streams);
-    let (basic_streams, audios, subtitles) = split_stream_groups(&streams);
-    basic_streams
-        .into_iter()
-        .chain(audios)
-        .chain(subtitles)
-        .collect()
 }
 
 fn source_content_label(kind: LoadedSourceKind) -> &'static str {
@@ -2178,10 +2149,11 @@ fn seed_live_states(
     events: &mut Vec<ProgressEvent>,
 ) -> Result<()> {
     for (stream_index, (stream, state)) in streams.iter_mut().zip(states).enumerate() {
-        let mut refresh = filter_recording(stream, state, extractor_is_hls, record_limit)?;
+        let (_, mut refresh_events) =
+            filter_recording(stream, state, extractor_is_hls, record_limit, |_, _| {})?;
         state.record_limit_reached |= !stream_is_live(stream);
-        annotate_live_refresh_events(&mut refresh.events, stream, stream_index, false, None);
-        events.extend(refresh.events);
+        annotate_live_refresh_events(&mut refresh_events, stream, stream_index, false, None);
+        events.extend(refresh_events);
     }
     Ok(())
 }
@@ -2192,8 +2164,9 @@ fn record_live_downloaded_durations(
     events: &mut Vec<ProgressEvent>,
 ) {
     for (stream_index, (stream, state)) in streams.iter().zip(states.iter_mut()).enumerate() {
-        let segments = stream_media_segments(stream);
-        add_recorded_duration(state, &segments);
+        for part in stream.playlist.iter().flat_map(|p| &p.media_parts) {
+            add_recorded_duration(state, &part.media_segments);
+        }
         let (recorded_segments, total_segments) = live_display_segment_counts(stream, state);
         events.push(ProgressEvent::LiveRefresh {
             stream_id: Some(live_stream_task_id(stream, stream_index)),
@@ -2431,10 +2404,8 @@ async fn apply_media_info_decisions(
     streams: &mut [Stream],
     results: &mut [StreamDownloadResult],
     options: &mut DownloadOptions,
-    source_kind: LoadedSourceKind,
     save_dir: &Path,
     events: &mut Vec<ProgressEvent>,
-    log_plan: &LogFilePlan,
 ) -> Result<()> {
     let ffmpeg = options
         .ffmpeg_binary_path
@@ -2442,33 +2413,18 @@ async fn apply_media_info_decisions(
         .ok_or_else(|| Error::config("ffmpeg runtime tool was not found"))?;
     let mut supports_dv = None;
     for (index, (stream, result)) in streams.iter_mut().zip(results.iter_mut()).enumerate() {
-        let media_infos = if result.media_infos.is_empty() {
-            probe_download_media_info(stream, result, source_kind, &ffmpeg).await?
-        } else {
-            result.media_infos.clone()
-        };
-        if !media_infos.is_empty() && result.media_infos.is_empty() {
-            push_media_info_log(
-                events,
-                log_plan,
-                options.log_level,
-                Some(result.stream_id.clone()),
-                &media_infos,
-            )
-            .await;
-        }
-        if supports_dv.is_none() && media_infos.iter().any(|i| i.dolby_vision) {
+        // The scheduler already probed the init or first media file, even when
+        // FFmpeg returned no tracks. A merged output is probed separately.
+        if supports_dv.is_none() && result.media_infos.iter().any(|i| i.dolby_vision) {
             supports_dv = Some(crate::media_info::supports_dolby_vision(&ffmpeg).await);
         }
         apply_change_spec_info(
             stream,
             result,
             options,
-            &media_infos,
             supports_dv.unwrap_or(false),
             events,
         );
-        result.media_infos = media_infos;
         result.output_path = output_candidate(save_dir, stream, index, options);
     }
     reserve_unique_output_paths(streams, results).await?;
@@ -2487,42 +2443,14 @@ async fn reserve_unique_output_paths(
     Ok(())
 }
 
-async fn probe_download_media_info(
-    stream: &Stream,
-    result: &StreamDownloadResult,
-    source_kind: LoadedSourceKind,
-    ffmpeg: &Path,
-) -> Result<Vec<MediaInfo>> {
-    let Some(path) = media_info_probe_file(stream, result, source_kind) else {
-        return Ok(Vec::new());
-    };
-    probe_ffmpeg_media_infos(ffmpeg, path).await
-}
-
-fn media_info_probe_file<'a>(
-    stream: &Stream,
-    result: &'a StreamDownloadResult,
-    source_kind: LoadedSourceKind,
-) -> Option<&'a Path> {
-    if source_kind != LoadedSourceKind::Mss
-        && stream
-            .playlist
-            .as_ref()
-            .is_some_and(|playlist| playlist.media_init.is_some())
-    {
-        return result.files.first().map(PathBuf::as_path);
-    }
-    first_media_file_for_probe(stream, result)
-}
-
 fn apply_change_spec_info(
     stream: &mut Stream,
     result: &mut StreamDownloadResult,
     options: &mut DownloadOptions,
-    media_infos: &[MediaInfo],
     supports_dv: bool,
     events: &mut Vec<ProgressEvent>,
 ) {
+    let media_infos = &result.media_infos;
     if media_infos.is_empty() {
         return;
     }
@@ -2817,8 +2745,9 @@ fn record_live_downloaded_indexed(
         let Some(state) = states.get_mut(item.stream_index) else {
             continue;
         };
-        let segments = stream_media_segments(&item.stream);
-        add_recorded_duration(state, &segments);
+        for part in item.stream.playlist.iter().flat_map(|p| &p.media_parts) {
+            add_recorded_duration(state, &part.media_segments);
+        }
         let (recorded_segments, total_segments) = live_display_segment_counts(&item.stream, state);
         events.push(ProgressEvent::LiveRefresh {
             stream_id: Some(item.result.stream_id.clone()),
@@ -2851,7 +2780,7 @@ async fn refresh_live_streams(
                 reload_live_manifest(source_kind, request, config, transport, limit).await?;
             let config = config.clone();
             let mut tracks = std::mem::take(streams);
-            *streams = parse_xml(move || {
+            *streams = crate::hardening::parse_manifest(move || {
                 if source_kind == LoadedSourceKind::Dash {
                     DashParser::new().refresh_streams(
                         &mut tracks,
@@ -3031,8 +2960,7 @@ async fn execute_iptv(
     let opts = &request.options;
     let progress_callback = &request.progress_callback;
     let channels = crate::iptv::parse(&loaded.text, &loaded.final_url, config)?;
-    if opts.sub_only
-        || !opts.select_audio.is_empty()
+    if !opts.select_audio.is_empty()
         || !opts.select_subtitle.is_empty()
         || request.stream_selector == StreamSelector::SubtitlesOnly
     {
@@ -3471,6 +3399,17 @@ async fn record_direct_to_file(
             break;
         }
     }
+    tokio::io::AsyncWriteExt::flush(&mut output).await?;
+    if total_bytes.is_some_and(|expected| state.recording_size_bytes != expected) {
+        return Err(Error::http("direct response length mismatch"));
+    }
+    if state.recording_size_bytes == 0 {
+        return Err(if live {
+            Error::live("direct recording ended before any media was written")
+        } else {
+            Error::http("empty direct response")
+        });
+    }
     emit_direct_progress(
         stream,
         events,
@@ -3481,10 +3420,6 @@ async fn record_direct_to_file(
         &mut last_progress_bytes,
         true,
     );
-    tokio::io::AsyncWriteExt::flush(&mut output).await?;
-    if total_bytes.is_some_and(|expected| state.recording_size_bytes != expected) {
-        return Err(Error::http("direct response length mismatch"));
-    }
     emit_new_progress_events(events, callback, emitted_event_count)
 }
 
@@ -3597,7 +3532,7 @@ fn emit_direct_progress(
         }),
         refreshed_duration: duration,
         recorded_duration: duration,
-        recorded_segments: 0,
+        recorded_segments: u64::from(force),
         total_segments: 1,
         is_waiting: false,
         recorded_size: Some(display_size),
@@ -3860,23 +3795,6 @@ fn prepare_work_directories(options: &DownloadOptions) -> Result<WorkDirectories
     })
 }
 
-// Hold the permit on the worker so cancelling a waiter cannot overbook the pool.
-async fn parse_xml<T: Send + 'static>(
-    parse: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let permit = SLOTS
-        .acquire()
-        .await
-        .map_err(|_| Error::protocol("parser shutdown"))?;
-    tokio::task::spawn_blocking(move || {
-        let _slot = permit;
-        parse()
-    })
-    .await
-    .map_err(|_| Error::protocol("manifest parser interrupted"))?
-}
-
 async fn parse_loaded_manifest(
     text: String,
     kind: LoadedSourceKind,
@@ -3894,7 +3812,7 @@ async fn parse_loaded_manifest(
                 && o.drop_audio.is_empty()
                 && o.drop_subtitle.is_empty();
             let parsed = hls_parser_for_transport(transport)
-                .parse_for_selection(&text, final_url, config, prefer_first_audio_format)
+                .parse_for_selection(text.into(), final_url, config, prefer_first_audio_format)
                 .await?;
             let warnings = if parsed.is_master {
                 vec!["Master List detected, try parse all streams".to_string()]
@@ -3914,7 +3832,7 @@ async fn parse_loaded_manifest(
             let list_parts = request.options.vod_list_parts;
             let final_url = final_url.to_owned();
             let now = std::time::SystemTime::now();
-            parse_xml(move || {
+            crate::hardening::parse_manifest(move || {
                 if kind == LoadedSourceKind::Mss {
                     let parsed = MssParser::new().parse(&text, &final_url, &config)?;
                     return Ok(Manifest {
@@ -4072,7 +3990,7 @@ fn exclude_dash_tracks(mut streams: Vec<Stream>, request: &DownloadRequest) -> R
         };
         let mut retained = Vec::new();
         for period in streams.chunk_by(|a, b| ordinal(a) == ordinal(b)) {
-            let (video, audio, subs) = split_stream_groups(period);
+            let (video, audio, subs) = split_stream_groups(period.iter().cloned());
             for (group, drop) in [
                 (video, &o.drop_video),
                 (audio, &o.drop_audio),
@@ -4113,7 +4031,7 @@ fn plan_dash_vod(
 
     // Match IDs, names and constraints on the original representations. A
     // faster incompatible rendition must not displace a valid continuation.
-    let (video, audio, subs) = split_stream_groups(&streams);
+    let (video, audio, subs) = split_stream_groups(streams);
     let mut selected = Vec::new();
     for (group, filters) in [
         (video, &o.select_video),
@@ -4149,7 +4067,7 @@ fn plan_dash_vod(
 fn filter_candidates(streams: &[Stream], request: &DownloadRequest) -> Result<Vec<Stream>> {
     let mut streams = streams.to_vec();
     order_streams(&mut streams);
-    let (videos, audios, subtitles) = split_stream_groups(&streams);
+    let (videos, audios, subtitles) = split_stream_groups(streams);
     let o = &request.options;
     let mut filtered = Vec::new();
     for (group, drop, keep) in [
@@ -4182,29 +4100,26 @@ async fn select_streams(manifest: &Manifest, request: &DownloadRequest) -> Resul
     Ok(match &request.stream_selector {
         StreamSelector::Interactive if has_keep_filters(&request.options) => filtered,
         StreamSelector::Interactive => select_streams_interactively(&filtered, request).await?,
+        StreamSelector::Auto if filtered.len() <= 1 => filtered,
         StreamSelector::Auto => auto_select_for_extractor(&filtered, manifest.extractor_type),
         StreamSelector::SubtitlesOnly => subtitle_only_streams(&filtered),
         StreamSelector::ExplicitIds(_) => filtered,
     })
 }
 
-fn split_stream_groups(streams: &[Stream]) -> (Vec<Stream>, Vec<Stream>, Vec<Stream>) {
-    let basic_streams = streams
-        .iter()
-        .filter(|stream| stream.media_type.is_none() || stream.media_type == Some(MediaType::Video))
-        .cloned()
-        .collect();
-    let audios = streams
-        .iter()
-        .filter(|stream| stream.media_type == Some(MediaType::Audio))
-        .cloned()
-        .collect();
-    let subtitles = streams
-        .iter()
-        .filter(|stream| stream.media_type == Some(MediaType::Subtitles))
-        .cloned()
-        .collect();
-    (basic_streams, audios, subtitles)
+fn split_stream_groups<T: std::borrow::Borrow<Stream>>(
+    streams: impl IntoIterator<Item = T>,
+) -> (Vec<T>, Vec<T>, Vec<T>) {
+    let (mut video, mut audio, mut subtitles) = (Vec::new(), Vec::new(), Vec::new());
+    for stream in streams {
+        match stream.borrow().media_type {
+            None | Some(MediaType::Video) => video.push(stream),
+            Some(MediaType::Audio) => audio.push(stream),
+            Some(MediaType::Subtitles) => subtitles.push(stream),
+            Some(MediaType::ClosedCaptions) => {}
+        }
+    }
+    (video, audio, subtitles)
 }
 
 fn has_keep_filters(options: &DownloadOptions) -> bool {
@@ -5530,9 +5445,9 @@ struct LivePipeMuxSession {
     endpoints: Vec<LivePipeEndpoint>,
     child: TokioChild,
     output_path: PathBuf,
-    staging: Option<tempfile::TempDir>,
+    staging: Option<crate::file_path::Directory>,
     #[cfg(unix)]
-    _fifo_dir: tempfile::TempDir,
+    _fifo_dir: crate::file_path::Directory,
 }
 
 impl LivePipeMuxSession {
@@ -6610,7 +6525,7 @@ async fn decrypt_stream_files(
 
 async fn copy_mp4forge_fragment_info_init(init_path: &Path) -> Result<tempfile::TempPath> {
     let parent = init_path.parent().unwrap_or_else(|| Path::new("."));
-    let copy_path = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    let copy_path = crate::file_path::staging(parent).await?;
     tokio::fs::copy(init_path, &copy_path).await?;
     Ok(copy_path)
 }

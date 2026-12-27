@@ -91,7 +91,9 @@ impl Resource {
 }
 
 async fn probe(binary: PathBuf, bytes: Vec<u8>) -> Option<String> {
-    let dir = tempfile::tempdir().ok()?;
+    let dir = crate::file_path::directory(&std::env::temp_dir())
+        .await
+        .ok()?;
     let path = dir.path().join("init.mp4");
     tokio::fs::write(&path, bytes).await.ok()?;
     let infos = crate::media_info::probe_ffmpeg_media_infos(&binary, &path)

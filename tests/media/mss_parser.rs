@@ -289,6 +289,19 @@ fn mss_refresh_updates_media_parts_by_identity() -> Result<(), Box<dyn Error>> {
             .as_deref(),
         Some("10000000")
     );
+    assert!(playlist.is_live);
+    parser.refresh_streams(
+        &mut streams,
+        &second.replace(r#"IsLive="true""#, r#"IsLive="false""#),
+        "http://cdn.example/live/manifest.ism",
+        &ParserConfig::default(),
+    )?;
+    let ended = streams[0]
+        .playlist
+        .as_ref()
+        .ok_or("missing final playlist")?;
+    assert!(!ended.is_live);
+    assert_eq!(ended.media_parts[0].media_segments.len(), 1);
     Ok(())
 }
 

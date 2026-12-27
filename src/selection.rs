@@ -33,12 +33,11 @@ pub fn auto_select_for_extractor(
         return streams.to_vec();
     }
     let mut selected = Vec::new();
-    let mut basic_streams = streams
+    let basic = streams
         .iter()
-        .filter(|stream| media_is_video(stream))
-        .collect::<Vec<_>>();
-    basic_streams.sort_by(|a, b| compare_streams_compatible(a, b));
-    if let Some(&stream) = basic_streams.first() {
+        .filter(|s| media_is_video(s))
+        .min_by(|a, b| compare_streams_compatible(a, b));
+    if let Some(stream) = basic {
         selected.push(stream.clone());
     }
 
@@ -47,8 +46,7 @@ pub fn auto_select_for_extractor(
         .iter()
         .filter(|stream| stream.media_type == Some(MediaType::Audio))
         .collect::<Vec<_>>();
-    let linked_group = basic_streams
-        .first()
+    let linked_group = basic
         .filter(|_| extractor == Some(ExtractorType::Hls))
         .and_then(|video| video.audio_id.as_deref());
     audios.sort_by_key(|audio| {

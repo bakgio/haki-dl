@@ -280,7 +280,11 @@ async fn process(name: &str, args: &[String], token: &crate::CancellationToken) 
             "--muxer" if name == "mux" => muxer = next(&mut args)?.to_ascii_lowercase(),
             "--title" if name == "mux" => title = Some(next(&mut args)?),
             "--mux-import" if name == "mux" => {
-                extra_imports.push(super::parse_mux_import(&next(&mut args)?).await?);
+                extra_imports.push(
+                    token
+                        .until_cancelled(super::parse_mux_import(&next(&mut args)?))
+                        .await??,
+                );
             }
             _ => return Err(Error::config("unexpected file tool option, see --help")),
         }
@@ -325,7 +329,9 @@ async fn process(name: &str, args: &[String], token: &crate::CancellationToken) 
     if name != "concat" && !matches!(ext.as_str(), "mp4" | "m4a" | "mkv" | "ts") {
         return Err(Error::config("expected MP4, M4A, MKV or TS output"));
     }
-    let mut plan = inputs::Plan::resolve(files, name, pattern.as_deref()).await?;
+    let mut plan = token
+        .until_cancelled(inputs::Plan::resolve(files, name, pattern.as_deref()))
+        .await??;
     if let Some(output) = &existing
         && plan.protected.iter().any(|root| output.starts_with(root))
     {
@@ -337,9 +343,11 @@ async fn process(name: &str, args: &[String], token: &crate::CancellationToken) 
         FfmpegConcatMode::LocalHttp
     });
     let sources = std::mem::take(&mut plan.sources);
+    let validation = token.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let output = existing.map(same_file::Handle::from_path).transpose()?;
         for p in sources {
+            validation.check()?;
             if !std::fs::metadata(&p)?.is_file() {
                 return Err(Error::config("expected a regular file"));
             }
@@ -356,29 +364,37 @@ async fn process(name: &str, args: &[String], token: &crate::CancellationToken) 
     .map_err(|_| Error::config("input validation failed"))??;
     let out = std::path::absolute(out)?;
     if dry {
-        eprintln!("{name} {} inputs -> {}", plan.groups.len(), out.display());
-        match name {
-            "merge" => eprintln!("FFmpeg {strategy:?}"),
-            "mux" => eprintln!("Muxer {muxer}"),
-            _ => {}
-        }
-        if let Some(title) = &title {
-            eprintln!("title={title}");
-        }
-        for (i, (group, import)) in plan.groups.iter().zip(plan.imports(&metadata)).enumerate() {
-            let group = &group.paths;
-            let import = import.as_ref();
-            let language = import
-                .and_then(|m| m.language.as_deref())
-                .unwrap_or_default();
-            let title = import.and_then(|m| m.name.as_deref()).unwrap_or_default();
-            eprintln!("[{i}] {} file(s) {language} {title}", group.len());
-            for path in group {
-                eprintln!("  {}", path.display());
+        let name = name.to_owned();
+        let cancel = token.clone();
+        return tokio::task::spawn_blocking(move || -> Result<()> {
+            eprintln!("{name} {} inputs -> {}", plan.groups.len(), out.display());
+            match name.as_str() {
+                "merge" => eprintln!("FFmpeg {strategy:?}"),
+                "mux" => eprintln!("Muxer {muxer}"),
+                _ => {}
             }
-        }
-        println!("{name} => {}", out.display());
-        return Ok(());
+            if let Some(title) = &title {
+                eprintln!("title={title}");
+            }
+            for (i, (group, import)) in plan.groups.iter().zip(plan.imports(&metadata)).enumerate()
+            {
+                let group = &group.paths;
+                let import = import.as_ref();
+                let language = import
+                    .and_then(|m| m.language.as_deref())
+                    .unwrap_or_default();
+                let title = import.and_then(|m| m.name.as_deref()).unwrap_or_default();
+                eprintln!("[{i}] {} file(s) {language} {title}", group.len());
+                for path in group {
+                    cancel.check()?;
+                    eprintln!("  {}", path.display());
+                }
+            }
+            println!("{name} => {}", out.display());
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::config("input report failed"))?;
     }
     let parent = out
         .parent()
@@ -388,34 +404,37 @@ async fn process(name: &str, args: &[String], token: &crate::CancellationToken) 
     let temp = crate::file_path::directory(parent).await?;
     let mkv = muxer == "mkvmerge";
     eprintln!("Preparing {} input(s)", plan.groups.len());
-    let mut paths = plan
-        .materialize(
+    let mut paths = token
+        .until_cancelled(plan.materialize(
             temp.path(),
             name == "mux",
             name == "merge" && strategy == FfmpegConcatMode::Demuxer,
             mkv,
-        )
-        .await?;
+        ))
+        .await??;
     let target = temp.path().join(
         out.file_name()
             .ok_or_else(|| Error::config("output file name required"))?,
     );
     if name == "concat" {
         eprintln!("Joining {} files", paths.len());
-        crate::combine_files(&paths, &target).await?;
+        token
+            .until_cancelled(crate::combine_files(&paths, &target))
+            .await??;
     } else {
         // Track preparation may omit empty captions. Keep metadata aligned
         // with the actual mux inputs, including any explicit imports.
         let resolved = plan.imports(&metadata);
         let imports = resolved.iter().map(Option::as_ref).collect::<Vec<_>>();
         let delays = if name == "mux" && fix_subtitles {
-            timeline::prepare(
-                &mut paths,
-                temp.path(),
-                ffmpeg.as_deref().unwrap_or(Path::new("ffmpeg")),
-                &plan,
-            )
-            .await?
+            token
+                .until_cancelled(timeline::prepare(
+                    &mut paths,
+                    temp.path(),
+                    ffmpeg.as_deref().unwrap_or(Path::new("ffmpeg")),
+                    &plan,
+                ))
+                .await??
         } else {
             Vec::new()
         };
@@ -431,16 +450,19 @@ async fn process(name: &str, args: &[String], token: &crate::CancellationToken) 
         if name == "merge" {
             match strategy {
                 FfmpegConcatMode::LocalHttp => {
-                    let input = crate::concat::Input::serve(&paths).await?;
+                    let input = token
+                        .until_cancelled(crate::concat::Input::serve(&paths))
+                        .await??;
                     cmd.args(["-i", &input.url]);
                     server = Some(input);
                 }
                 FfmpegConcatMode::Demuxer => {
                     let list = temp.path().join("files.txt");
-                    write_concat_sources(&paths, &list, |i| {
-                        plan.servers.get(&i).map(|s| s.url.as_str())
-                    })
-                    .await?;
+                    token
+                        .until_cancelled(write_concat_sources(&paths, &list, |i| {
+                            plan.servers.get(&i).map(|s| s.url.as_str())
+                        }))
+                        .await??;
                     if !plan.servers.is_empty() {
                         cmd.args(["-protocol_whitelist", "file,http,tcp"]);
                     }
@@ -459,13 +481,17 @@ async fn process(name: &str, args: &[String], token: &crate::CancellationToken) 
             }
             map_media(&mut cmd, 0, ext == "m4a");
             if matches!(ext.as_str(), "mp4" | "mkv") {
-                let infos =
-                    crate::media_info::probe_input(&program, &plan.input(0, &paths[0]).await?)
-                        .await?;
+                let infos = token
+                    .until_cancelled(crate::media_info::probe_input(
+                        &program,
+                        &plan.input(0, &paths[0]).await?,
+                    ))
+                    .await??;
                 tag_video(&mut cmd, &infos, &ext);
             }
         } else {
             for (index, (path, &import)) in paths.iter().zip(&imports).enumerate() {
+                token.check()?;
                 if let Some(&delay) = delays.get(index).filter(|&&ms| ms > 0) {
                     if mkv {
                         cmd.arg("--sync").arg(format!("-1:{delay}"));
@@ -487,7 +513,11 @@ async fn process(name: &str, args: &[String], token: &crate::CancellationToken) 
                 cmd.arg(plan.input(index, path).await?);
             }
             if !mkv {
-                map_tracks(&mut cmd, &program, &paths, &imports, &ext, &plan).await?;
+                token
+                    .until_cancelled(map_tracks(
+                        &mut cmd, &program, &paths, &imports, &ext, &plan,
+                    ))
+                    .await??;
             }
             if let Some(t) = title {
                 if mkv {
@@ -531,6 +561,7 @@ async fn process(name: &str, args: &[String], token: &crate::CancellationToken) 
     if size == 0 {
         return Err(Error::mux("local media output is empty"));
     }
+    token.check()?;
     if overwrite {
         tokio::fs::rename(&target, &out).await?;
     } else {

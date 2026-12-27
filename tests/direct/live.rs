@@ -212,32 +212,56 @@ async fn split_manifest_encodings_keep_every_segment_and_end_marker() -> Result<
 
 #[tokio::test]
 async fn split_live_transport_packets_keep_probe_bytes_and_custom_name() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}/channel", listener.local_addr()?);
-    let mut packet = [0u8; 188];
-    packet[0] = 0x47;
-    let server = tokio::spawn(async move {
-        let (mut socket, _) = accept(&listener).await?;
-        drop(listener);
-        socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n")
-            .await?;
-        socket.write_all(&packet[..93]).await?;
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        socket.write_all(&packet[93..]).await?;
-        socket.write_all(&packet.repeat(5)).await
-    });
-    let mut options = local_options(dir.path())?;
-    options.save_pattern = Some("custom.ts".into());
-    complete(DownloadRequest::new(url).with_options(options)).await?;
-    server
-        .await
-        .map_err(|_| Error::http("packet server failed"))??;
-    assert_eq!(
-        std::fs::read(dir.path().join("out/custom.ts"))?,
-        packet.repeat(6)
-    );
+    for expire_before_write in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/channel", listener.local_addr()?);
+        let mut packet = [0u8; 188];
+        packet[0] = 0x47;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = accept(&listener).await?;
+            drop(listener);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            socket.write_all(&packet[..93]).await?;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            socket.write_all(&packet[93..]).await?;
+            socket.write_all(&packet.repeat(5)).await
+        });
+        let mut options = local_options(dir.path())?;
+        options.save_pattern = Some("custom.ts".into());
+        if expire_before_write {
+            options.max_speed = Some(1);
+            options.live_record_limit = Some(Duration::from_millis(100));
+        }
+        let result = complete(DownloadRequest::new(url).with_options(options)).await;
+        server
+            .await
+            .map_err(|_| Error::http("packet server failed"))??;
+        if expire_before_write {
+            assert!(
+                matches!(result, Err(Error::Live {ref message}) if message.contains("before any media")),
+                "{result:?}"
+            );
+            assert_eq!(std::fs::read_dir(dir.path().join("out"))?.count(), 0);
+            continue;
+        }
+        assert!(result?.iter().any(|e| matches!(
+            e,
+            ProgressEvent::LiveRefresh {
+                recorded_segments: 1,
+                total_segments: 1,
+                ..
+            }
+        )));
+        assert_eq!(
+            std::fs::read(dir.path().join("out/custom.ts"))?,
+            packet.repeat(6)
+        );
+    }
     Ok(())
 }
 

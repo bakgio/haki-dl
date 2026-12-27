@@ -220,7 +220,13 @@ async fn hls_imports_survive_refresh_but_child_variables_expire() -> Result<(), 
         ..Default::default()
     };
     let parser = HlsParser::new();
-    let mut streams = parser.parse(source, &master, &config).await?.streams;
+    // Exercise the large-manifest path with the same import and refresh assertions.
+    let large = source.replacen(
+        "#EXTM3U\n",
+        &format!("#EXTM3U\n{}", "# comment\n".repeat(7000)),
+        1,
+    );
+    let mut streams = parser.parse(&large, &master, &config).await?.streams;
     parser.fetch_playlists(&mut streams, &mut config).await?;
     assert_eq!(config.url, master);
     assert!(

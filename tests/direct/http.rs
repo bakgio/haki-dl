@@ -301,6 +301,7 @@ async fn iptv_selection_contacts_only_the_requested_channel() -> Result<()> {
             .await
     });
     let options = DownloadOptions {
+        sub_only: true, // An explicit selector takes precedence over this shorthand.
         save_dir: Some(dir.path().join("out")),
         tmp_dir: Some(dir.path().join("tmp")),
         ffmpeg_binary_path: Some(stub),
@@ -310,6 +311,11 @@ async fn iptv_selection_contacts_only_the_requested_channel() -> Result<()> {
         use_system_proxy: false,
         ..Default::default()
     };
+    let shorthand = DownloadRequest::new(list.to_string_lossy()).with_options(options.clone());
+    assert!(matches!(
+        complete(shorthand).await,
+        Err(Error::Config { .. })
+    ));
     let job = DownloadRequest::new(list.to_string_lossy())
         .with_options(options)
         .with_stream_selector(haki_dl::StreamSelector::ExplicitIds(vec!["wanted".into()]));
@@ -447,33 +453,86 @@ async fn waiting_is_reported_before_sleep_and_can_be_cancelled() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "rpc")]
+#[tokio::test]
+async fn rpc_counts_each_direct_transfer_once()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/clip.bin", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = accept(&listener).await?;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n\0abcdefg",
+            )
+            .await
+    });
+    let manager = haki_dl::rpc::RpcSessionManager::new();
+    let gid = manager.add_download(url, file_options(dir.path())?)?;
+    let status = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let status = manager.tell_status(&gid, &[])?;
+            if !matches!(status["status"].as_str(), Some("waiting" | "active")) {
+                break Ok::<_, haki_dl::rpc::RpcError>(status);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(status["status"], "complete", "{status}");
+    assert_eq!(status["numPieces"], "1");
+    assert_eq!(status["bitfield"], "80");
+    let stream = &status["streamProgress"][0];
+    assert_eq!(stream["completedSegments"], "1");
+    assert_eq!(stream["totalLength"], "8");
+    assert_eq!(stream["downloadSpeed"], "0");
+    server.await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn changing_split_entities_are_rejected_before_publication() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}/seg", listener.local_addr()?);
-    let list = temp.path().join("stream.m3u8");
-    std::fs::write(
-        &list,
-        format!("#EXTM3U\n#EXTINF:1,\n{url}\n#EXT-X-ENDLIST\n"),
-    )?;
-    let server = tokio::spawn(async move {
-        let (mut probe, head) = accept(&listener).await?;
-        assert!(head.starts_with("head "));
-        probe.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10485770\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").await?;
-        let (mut part, get) = accept(&listener).await?;
-        assert!(get.contains("if-range: \"v1\""));
-        part.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 10485760\r\nContent-Range: bytes 0-10485759/10485770\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n").await
-    });
-    let result = complete(
-        DownloadRequest::new(list.to_string_lossy()).with_options(local_options(temp.path())?),
-    )
-    .await;
-    assert!(
-        matches!(result,Err(Error::Http{ref message}) if message.contains("split resource changed")),
-        "{result:?}"
-    );
-    server.await.map_err(|_| Error::http("split server"))??;
+    for (thread_count, fail_first) in [(1, true), (1, false), (2, false)] {
+        let temp = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/seg", listener.local_addr()?);
+        let list = temp.path().join("stream.m3u8");
+        std::fs::write(
+            &list,
+            format!("#EXTM3U\n#EXTINF:1,\n{url}\n#EXT-X-ENDLIST\n"),
+        )?;
+        let server = tokio::spawn(async move {
+            let (mut probe, head) = accept(&listener).await?;
+            assert!(head.starts_with("head "));
+            probe.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10485770\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").await?;
+            let (mut part, get) = accept(&listener).await?;
+            assert!(get.contains("if-range: \"v1\""));
+            if !fail_first {
+                part.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 10485760\r\nContent-Range: bytes 0-10485759/10485770\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").await?;
+                tokio::io::copy(&mut tokio::io::repeat(0).take(10485760), &mut part).await?;
+                let (mut tail, get) = accept(&listener).await?;
+                assert!(get.contains("range: bytes=10485760-10485769"));
+                return tail.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 10\r\nContent-Range: bytes 10485760-10485769/10485770\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n").await;
+            }
+            part.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 10485760\r\nContent-Range: bytes 0-10485759/10485770\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n").await
+        });
+        let result = complete(DownloadRequest::new(list.to_string_lossy()).with_options(
+            DownloadOptions {
+                thread_count,
+                check_segments_count: false,
+                binary_merge: true,
+                ..local_options(temp.path())?
+            },
+        ))
+        .await;
+        assert!(
+            matches!(result,Err(Error::Http{ref message}) if message.contains("split resource changed")),
+            "{result:?}"
+        );
+        server.await.map_err(|_| Error::http("split server"))??;
+        assert_eq!(std::fs::read_dir(temp.path().join("out"))?.count(), 0);
+    }
     Ok(())
 }
 

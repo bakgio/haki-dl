@@ -30,7 +30,38 @@ pub(crate) async fn staging(dir: &Path) -> io::Result<tempfile::TempPath> {
     .await?
 }
 
-pub(crate) async fn directory(dir: &Path) -> io::Result<tempfile::TempDir> {
+// Private tool directories can contain many fragments. Move their recursive
+// cleanup off the executor, retaining tempfile's ownership on cancellation.
+pub(crate) struct Directory {
+    path: PathBuf,
+    owner: Option<tempfile::TempDir>,
+}
+
+impl Directory {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && let Some(owner) = self.owner.take()
+        {
+            runtime.spawn_blocking(move || drop(owner));
+        }
+    }
+}
+
+pub(crate) async fn directory(dir: &Path) -> io::Result<Directory> {
+    let owner = new_directory(dir).await?;
+    Ok(Directory {
+        path: owner.path().to_owned(),
+        owner: Some(owner),
+    })
+}
+
+pub(crate) async fn new_directory(dir: &Path) -> io::Result<tempfile::TempDir> {
     let dir = dir.to_owned();
     tokio::task::spawn_blocking(move || tempfile::tempdir_in(dir)).await?
 }

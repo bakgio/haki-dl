@@ -12,7 +12,7 @@ pub(super) async fn reserve(preferred: &Path) -> Result<PathBuf> {
     match fs::create_dir(preferred).await {
         Ok(()) => Ok(preferred.to_owned()),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            Ok(crate::file_path::directory(parent).await?.keep())
+            Ok(crate::file_path::new_directory(parent).await?.keep())
         }
         Err(e) => Err(e.into()),
     }

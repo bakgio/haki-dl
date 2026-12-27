@@ -28,66 +28,47 @@ fn prepare(
     // Keep the original indices of the surviving suffix for live recovery.
     clean_ad_segments(&mut refreshed_streams, &request.options.ad_keywords)?;
     let mut batches = Vec::new();
-    for (stream_index, (stream, state)) in refreshed_streams
-        .iter_mut()
+    let mut has_media = false;
+    let mut media_done = true;
+    for (stream_index, (mut stream, state)) in refreshed_streams
+        .into_iter()
         .zip(states.iter_mut())
         .enumerate()
     {
+        let media = stream.media_type != Some(MediaType::Subtitles);
+        has_media |= media;
         if state.record_limit_reached {
             continue;
         }
         let timeout = state.timeouts().1;
-        let source_indices = stream
-            .playlist
-            .iter()
-            .flat_map(|p| &p.media_parts)
-            .flat_map(|part| &part.media_segments)
-            .map(|s| s.index)
-            .collect::<Vec<_>>();
-        let refresh = filter_recording(
-            stream,
+        let (_, mut refresh_events) = filter_recording(
+            &mut stream,
             state,
             extractor_is_hls,
             request
                 .options
                 .live_record_limit
                 .filter(|_| request.options.live_catchup.is_none()),
+            |output, original| recovery.remember(stream_index, output, original),
         )?;
-        if ended[stream_index] || !stream_is_live(stream) {
+        if ended[stream_index] || !stream_is_live(&stream) {
             state.record_limit_reached = true;
         }
-        if refresh.new_segments.is_empty() {
+        if media {
+            media_done &= state.record_limit_reached;
+        }
+        if stream.segments_count() == 0 {
             continue;
         }
-        // Filtering keeps a suffix and may renumber it for ordered output.
-        for (s, original) in refresh
-            .new_segments
-            .iter()
-            .rev()
-            .zip(source_indices.into_iter().rev())
-        {
-            recovery.remember(stream_index, s.index, original);
-        }
-        let mut refresh_events = refresh.events;
-        annotate_live_refresh_events(&mut refresh_events, stream, stream_index, false, None);
+        annotate_live_refresh_events(&mut refresh_events, &stream, stream_index, false, None);
         batches.push(LiveQueuedSegments {
             stream_index,
             timeout,
-            stream: std::mem::take(stream),
+            stream,
             events: refresh_events,
         });
     }
-    if request.options.live_catchup.is_some()
-        && refreshed_streams
-            .iter()
-            .any(|s| s.media_type != Some(MediaType::Subtitles))
-        && refreshed_streams
-            .iter()
-            .zip(states.iter())
-            .all(|(s, state)| {
-                s.media_type == Some(MediaType::Subtitles) || state.record_limit_reached
-            })
-    {
+    if request.options.live_catchup.is_some() && has_media && media_done {
         for state in states.iter_mut() {
             state.record_limit_reached = true;
         }
