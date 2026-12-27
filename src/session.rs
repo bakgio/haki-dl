@@ -487,7 +487,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         }
         crate::vod::drop_parts(&mut manifest.streams, &request.options.vod_drop_parts)?;
         if dash_range && let Some(range) = &request.options.custom_range {
-            crate::vod::DashTimeline::cut(&mut manifest.streams, range);
+            crate::vod::DashTimeline::cut_media(&mut manifest.streams, range);
             manifest.streams.retain(|s| s.segments_count() > 0);
         }
         if !request.options.ad_keywords.is_empty() {
@@ -650,9 +650,19 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             )
             .await;
         }
-        if !dash_range && let Some(range) = &request.options.custom_range {
+        if let Some(range) = &request.options.custom_range {
             if dash_vod {
-                crate::vod::DashTimeline::cut(&mut selected, range);
+                if !dash_range {
+                    crate::vod::DashTimeline::cut_media(&mut selected, range);
+                }
+                // Only selected, surviving media can supply a caption clock.
+                // A subtitle-only selection uses its own original positions.
+                if !selected
+                    .iter()
+                    .any(|s| s.media_type != Some(MediaType::Subtitles) && s.segments_count() > 0)
+                {
+                    apply_custom_range(&mut selected, Some(range));
+                }
             } else {
                 apply_custom_range(&mut selected, Some(range));
             }

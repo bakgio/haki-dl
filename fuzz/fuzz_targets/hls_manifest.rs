@@ -39,12 +39,14 @@ fuzz_target!(|data: &[u8]| {
                 &master.streams,
                 Some(haki_dl::ExtractorType::Hls),
             );
-            let filter = haki_dl::StreamFilter {
-                bandwidth_min: Some(i64::from(data.last().copied().unwrap_or_default()) * 1000),
-                codecs: Some("^(ec-3|mp4a)".into()),
-                ..haki_dl::StreamFilter::all()
-            };
-            let _ = haki_dl::filter_keep(&master.streams, Some(&filter));
+            for pattern in ["^(ec-3|mp4a)", "(?i)(avc1|hvc1|av01)"] {
+                let filter = haki_dl::StreamFilter {
+                    bandwidth_min: Some(i64::from(data.last().copied().unwrap_or_default()) * 1000),
+                    codecs: Some(pattern.into()),
+                    ..haki_dl::StreamFilter::all()
+                };
+                let _ = haki_dl::filter_keep(&master.streams, Some(&filter));
+            }
         }
     });
 });

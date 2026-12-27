@@ -19,12 +19,9 @@ fn ms(seconds: f64) -> i64 {
 impl DashTimeline {
     // When media is present it defines the retained intervals. Filtering
     // subtitles by their own segment numbers first loses coarse cues.
-    pub(crate) fn cut(streams: &mut [Stream], range: &crate::CustomRange) {
-        let media = streams
-            .iter()
-            .any(|s| s.media_type != Some(MediaType::Subtitles));
+    pub(crate) fn cut_media(streams: &mut [Stream], range: &crate::CustomRange) {
         for stream in streams {
-            if !media || stream.media_type != Some(MediaType::Subtitles) {
+            if stream.media_type != Some(MediaType::Subtitles) {
                 crate::selection::apply_custom_range(std::slice::from_mut(stream), Some(range));
             }
         }

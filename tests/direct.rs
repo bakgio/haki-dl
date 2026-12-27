@@ -1310,6 +1310,47 @@ async fn dash_audio_coverage_respects_identity_before_and_after_selection() -> R
 }
 
 #[tokio::test]
+async fn hls_video_codec_filters_save_only_the_matching_rendition() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let master = root.join("master.m3u8");
+    std::fs::write(
+        &master,
+        r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",NAME="Audio",URI="unused.m3u8"
+#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="cam",NAME="Side",URI="side.m3u8",CODECS="hvc1.1",BANDWIDTH=1000000
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="sound",VIDEO="cam",RESOLUTION=1280x720,CODECS="mp4a.40.2,avc1.4d001f"
+main.m3u8"#,
+    )?;
+    for name in ["main", "side"] {
+        std::fs::write(
+            root.join(format!("{name}.m3u8")),
+            format!("#EXTM3U\n#EXTINF:2,\n{name}.ts\n#EXT-X-ENDLIST\n"),
+        )?;
+        std::fs::write(root.join(format!("{name}.ts")), name)?;
+    }
+    for (codec, expected) in [("avc1", "main"), ("hvc1", "side")] {
+        let options = DownloadOptions {
+            auto_select: false,
+            select_video: vec![haki_dl::StreamFilter {
+                codecs: Some(codec.into()),
+                ..haki_dl::StreamFilter::all()
+            }],
+            binary_merge: true,
+            save_name: Some(codec.into()),
+            ..local_options(root)?
+        };
+        let events =
+            complete(DownloadRequest::new(master.to_string_lossy()).with_options(options)).await?;
+        let files = artifact_paths(&events)
+            .map(std::fs::read_to_string)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(files, [expected]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn hls_listing_fetches_only_the_filtered_renditions() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -1507,6 +1548,117 @@ async fn dash_auto_select_downloads_the_playable_alternative_instead_of_the_mpd(
     let paths = artifact_paths(&events).collect::<Vec<_>>();
     assert_eq!(paths.len(), 1);
     assert_eq!(std::fs::read(paths[0])?, b"media");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_mixed_manifest_ranges_follow_the_selected_subtitles() -> Result<()> {
+    use haki_dl::{CustomRange, StreamSelector};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("mixed.mpd");
+    let period = |i| {
+        format!(
+            r#"<Period duration="PT4S">
+        <AdaptationSet mimeType="video/mp4"><Representation id="v{i}"><SegmentTemplate duration="2" media="v{i}-$Number$.m4s"/></Representation></AdaptationSet>
+        <AdaptationSet mimeType="text/vtt" lang="en"><Role value="subtitle"/><Representation id="s{i}"><SegmentTemplate duration="2" media="s{i}-$Number$.vtt"/></Representation></AdaptationSet>
+        </Period>"#
+        )
+    };
+    std::fs::write(&list, format!("<MPD>{}{}</MPD>", period(0), period(1)))?;
+    // Only the requested resources exist. Fetching the first period or video fails.
+    for (n, time) in [(1, 0), (2, 2)] {
+        std::fs::write(
+            root.join(format!("s1-{n}.vtt")),
+            format!(
+                "WEBVTT\n\n00:00:0{time}.000 --> 00:00:0{}.000\ncaption {n}\n\n",
+                time + 1
+            ),
+        )?;
+    }
+    let run = async |name: &str, range, selector| {
+        let options = DownloadOptions {
+            custom_range: Some(range),
+            save_name: Some(name.into()),
+            ..local_options(root)?
+        };
+        complete(
+            DownloadRequest::new(list.to_string_lossy())
+                .with_options(options)
+                .with_stream_selector(selector),
+        )
+        .await
+    };
+    for (name, range) in [
+        (
+            "indices",
+            CustomRange::Segment {
+                input: "2-3".into(),
+                start_index: 2,
+                end_index: 3,
+            },
+        ),
+        (
+            "time",
+            CustomRange::Time {
+                input: "00:00:04-00:00:07".into(),
+                start_seconds: 4.,
+                end_seconds: 7.,
+            },
+        ),
+    ] {
+        let events = run(name, range, StreamSelector::SubtitlesOnly).await?;
+        let files = artifact_paths(&events)
+            .map(std::fs::read_to_string)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(files.len(), 1);
+        assert!(files[0].contains("caption 1") && files[0].contains("caption 2"));
+    }
+    for selector in [StreamSelector::SubtitlesOnly, StreamSelector::Auto] {
+        let range = CustomRange::Segment {
+            input: "8-9".into(),
+            start_index: 8,
+            end_index: 9,
+        };
+        assert!(matches!(
+            run("empty", range, selector).await,
+            Err(Error::Compatibility { .. })
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_segment_list_time_cut_writes_only_the_requested_bytes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("timing.mpd");
+    let period = |i| {
+        format!(
+            r#"<Period duration="PT4S">
+        <AdaptationSet mimeType="video/mp4"><Representation id="v{i}"><SegmentList timescale="2" presentationTimeOffset="20">
+        <SegmentTimeline><S t="20" d="2"/><S d="6"/></SegmentTimeline>
+        <SegmentURL media="a{i}.m4s"/><SegmentURL media="b{i}.m4s"/>
+        </SegmentList></Representation></AdaptationSet></Period>"#
+        )
+    };
+    std::fs::write(&list, format!("<MPD>{}{}</MPD>", period(0), period(1)))?;
+    std::fs::write(root.join("b1.m4s"), b"second part, second segment")?;
+    let options = DownloadOptions {
+        custom_range: Some(haki_dl::CustomRange::Time {
+            input: "00:00:05-00:00:06".into(),
+            start_seconds: 5.,
+            end_seconds: 6.,
+        }),
+        binary_merge: true,
+        ..local_options(root)?
+    };
+    let events =
+        complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await?;
+    let files = artifact_paths(&events)
+        .map(std::fs::read_to_string)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files, ["second part, second segment"]);
     Ok(())
 }
 

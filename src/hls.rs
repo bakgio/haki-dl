@@ -280,8 +280,8 @@ impl HlsParser {
                 )?);
                 let audio_id = non_empty_hls_attribute(value, "AUDIO")?;
                 let mut codecs = hls_attribute(value, "CODECS")?;
-                if codecs.is_some() && audio_id.is_some() {
-                    codecs = codecs.and_then(|value| value.split(',').next().map(str::to_string));
+                if audio_id.is_some() {
+                    codecs = codecs.map(video_codecs);
                 }
                 let frame_rate = match hls_attribute(value, "FRAME-RATE")? {
                     Some(value) if !value.is_empty() => {
@@ -335,12 +335,18 @@ impl HlsParser {
             return Ok(None);
         };
         let stream_url = self.process_url(&uri, url, config)?;
-        // Some providers supply these directly on the audio rendition.
-        // A variant's aggregate bandwidth does not describe its audio.
-        let (codecs, bandwidth) = if media_type == Some(MediaType::Audio) {
+        // Use explicit rendition metadata only. The variant's aggregate
+        // bandwidth does not describe an individual rendition.
+        let (codecs, bandwidth) = if matches!(media_type, Some(MediaType::Audio | MediaType::Video))
+        {
             let codecs = non_empty_hls_attribute(value, "CODECS")?
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
+            let codecs = if media_type == Some(MediaType::Video) {
+                codecs.map(video_codecs)
+            } else {
+                codecs
+            };
             let bandwidth = non_empty_hls_attribute(value, "BANDWIDTH")?
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .filter(|&v| v > 0);
@@ -744,6 +750,28 @@ fn stream_refresh_identity_matches(left: &Stream, right: &Stream) -> bool {
 fn is_master_playlist(text: &str) -> bool {
     text.lines()
         .any(|line| line.trim_start().starts_with("#EXT-X-STREAM-INF:"))
+}
+
+// CODECS has no presentation order. Keep multiple video formats and avoid
+// guessing when none of the identifiers are recognized as video.
+fn video_codecs(codecs: String) -> String {
+    const VIDEO: &[&str] = &[
+        "avc1", "avc3", "hvc1", "hev1", "dvh1", "dvhe", "dva1", "dvav", "av01", "vp8", "vp08",
+        "vp9", "vp09", "vvc1", "vvi1", "mp4v",
+    ];
+    let video = codecs
+        .split(',')
+        .map(str::trim)
+        .filter(|codec| {
+            let id = codec.split('.').next().unwrap_or_default();
+            VIDEO.iter().any(|v| v.eq_ignore_ascii_case(id))
+        })
+        .collect::<Vec<_>>();
+    if video.is_empty() {
+        codecs
+    } else {
+        video.join(",")
+    }
 }
 
 // Infer the scope only for unambiguous, standalone audio variants.

@@ -108,11 +108,40 @@ impl From<&Stream> for TrackFamily {
     }
 }
 
-// Record alternatives before filters remove them. Only repeated families
-// need an entry. The value indicates whether their labels also differ.
+fn representation_id(stream: &Stream) -> Option<&str> {
+    last(stream)?
+        .representation_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+}
+
+// Count identities before filtering. A quality filter must never hide a
+// second camera or make a repeated representation ID look unique.
+#[derive(Default)]
+struct Alternatives {
+    distinct_labels: bool,
+    ids: BTreeMap<String, usize>,
+    resolutions: BTreeMap<String, usize>,
+}
+
+impl Alternatives {
+    fn record(&mut self, stream: &Stream) {
+        if stream.media_type.unwrap_or(MediaType::Video) == MediaType::Video {
+            *self
+                .ids
+                .entry(representation_id(stream).unwrap_or_default().into())
+                .or_default() += 1;
+            *self
+                .resolutions
+                .entry(stream.resolution.clone().unwrap_or_default())
+                .or_default() += 1;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TrackContext {
-    parallel: BTreeMap<usize, BTreeMap<TrackFamily, bool>>,
+    parallel: BTreeMap<usize, BTreeMap<TrackFamily, Alternatives>>,
 }
 
 impl TrackContext {
@@ -126,12 +155,18 @@ impl TrackContext {
             for s in period {
                 let family = TrackFamily::from(s);
                 if let Some(&other) = first.get(&family) {
-                    *context
+                    let alternatives = context
                         .parallel
                         .entry(id)
                         .or_default()
                         .entry(family)
-                        .or_default() |= !same_label(other, s);
+                        .or_insert_with(|| {
+                            let mut group = Alternatives::default();
+                            group.record(other);
+                            group
+                        });
+                    alternatives.record(s);
+                    alternatives.distinct_labels |= !same_label(other, s);
                 } else {
                     first.insert(family, s);
                 }
@@ -150,14 +185,45 @@ impl TrackContext {
                 self.parallel
                     .get(&sec.id)
                     .and_then(|groups| groups.get(&family))
-                    .is_some_and(|different| !distinct_labels || *different)
+                    .is_some_and(|group| !distinct_labels || group.distinct_labels)
             })
         })
     }
 
     fn unique_vod_pair(&self, a: &Stream, b: &Stream) -> bool {
-        [a, b].into_iter().all(|s| {
-            s.playlist.as_ref().is_some_and(|p| !p.is_live) && !self.has_alternatives(s, false)
+        if [a, b]
+            .into_iter()
+            .any(|s| s.playlist.as_ref().is_none_or(|p| p.is_live))
+        {
+            return false;
+        }
+        if !self.has_alternatives(a, false) && !self.has_alternatives(b, false) {
+            return true;
+        }
+        if a.media_type.unwrap_or(MediaType::Video) != MediaType::Video
+            || self.has_alternatives(a, true)
+            || self.has_alternatives(b, true)
+        {
+            return false;
+        }
+        // Uniform chapter labels can change across a video quality ladder.
+        // Require the same discriminator to be unique in both directions.
+        let family = TrackFamily::from(a);
+        let groups = [a, b].map(|s| self.parallel.get(&ordinal(s)?)?.get(&family));
+        if let Some(id) = representation_id(a)
+            && representation_id(b) == Some(id)
+            && groups
+                .iter()
+                .flatten()
+                .all(|group| group.ids.get(id) == Some(&1))
+        {
+            return true;
+        }
+        a.resolution.as_ref().is_some_and(|size| {
+            b.resolution.as_ref() == Some(size)
+                && groups.iter().flatten().all(|group| {
+                    !group.resolutions.contains_key("") && group.resolutions.get(size) == Some(&1)
+                })
         })
     }
 
@@ -199,18 +265,12 @@ fn unique_best(mut candidates: impl Iterator<Item = (usize, u8)>) -> Option<usiz
     (!ambiguous).then_some(index)
 }
 
-fn rank(a: &Stream, b: &Stream, labels: &TrackContext) -> Option<u8> {
-    if !labels.same_track(a, b) {
-        return None;
-    }
-    let same_id = last(a)
-        .and_then(|p| p.representation_id.as_ref())
-        .is_some_and(|id| last(b).and_then(|p| p.representation_id.as_ref()) == Some(id));
+fn compatible_format(a: &Stream, b: &Stream, labels: &TrackContext, same_id: bool) -> bool {
     let mut incomplete = a.video_range.is_some() != b.video_range.is_some();
     if let (Some(left), Some(right)) = (&a.video_range, &b.video_range)
         && !left.eq_ignore_ascii_case(right)
     {
-        return None;
+        return false;
     }
     let mut corroborated = same_id;
     for (left, right) in [
@@ -219,16 +279,22 @@ fn rank(a: &Stream, b: &Stream, labels: &TrackContext) -> Option<u8> {
         (&a.resolution, &b.resolution),
     ] {
         match (left, right) {
-            (Some(x), Some(y)) if !x.eq_ignore_ascii_case(y) => return None,
+            (Some(x), Some(y)) if !x.eq_ignore_ascii_case(y) => return false,
             (Some(_), Some(_)) => corroborated = true,
             (Some(_), None) | (None, Some(_)) => incomplete = true,
             _ => {}
         }
     }
-    // A missing declaration cannot override a conflict or select a quality
-    // from a ladder. Require independent evidence of the rendition as well.
-    if incomplete && (!corroborated || a.extension != b.extension || !labels.unique_vod_pair(a, b))
-    {
+    // Missing declarations require independent evidence of the rendition.
+    !incomplete || (corroborated && a.extension == b.extension && labels.unique_vod_pair(a, b))
+}
+
+fn rank(a: &Stream, b: &Stream, labels: &TrackContext) -> Option<u8> {
+    if !labels.same_track(a, b) {
+        return None;
+    }
+    let same_id = representation_id(a).is_some_and(|id| representation_id(b) == Some(id));
+    if !compatible_format(a, b, labels, same_id) {
         return None;
     }
     let same_rate = a.bandwidth == b.bandwidth;
@@ -242,23 +308,54 @@ pub(super) fn refreshed<'a>(
     streams: &'a [Stream],
     labels: &TrackContext,
 ) -> Option<&'a Stream> {
+    let same_period = |s: &Stream| {
+        last(old)
+            .zip(last(s))
+            .is_some_and(|(a, b)| a.id == b.id && a.start == b.start)
+    };
+    if old.media_type == Some(MediaType::Audio) && old.playlist.as_ref().is_some_and(|p| p.is_live)
+    {
+        // Prefer a stable representation ID. If it has changed, a shared
+        // initialization resource cannot tell an unlabelled pair apart.
+        let family = streams.iter().filter(|s| same_family(old, s));
+        let stable = representation_id(old)
+            .filter(|id| family.clone().any(|s| representation_id(s) == Some(*id)));
+        if stable.is_some() || family.clone().any(same_period) {
+            let init = old.playlist.as_ref()?.media_init.as_ref().map(resource);
+            let mut candidates = family
+                .filter(|s| {
+                    if let Some(id) = stable {
+                        representation_id(s) == Some(id)
+                    } else {
+                        same_period(s)
+                            && init.is_some()
+                            && s.playlist
+                                .as_ref()
+                                .and_then(|p| p.media_init.as_ref())
+                                .map(resource)
+                                == init
+                    }
+                })
+                .filter(|s| compatible_format(old, s, labels, stable.is_some()));
+            if old.name.is_some()
+                && let Some(s) = candidates.clone().find(|s| same_label(old, s))
+            {
+                return (candidates.filter(|other| same_label(old, other)).count() == 1)
+                    .then_some(s);
+            }
+            let first = candidates.next()?;
+            return (candidates.next().is_none() && (old.name.is_none() || first.name.is_none()))
+                .then_some(first);
+        }
+    }
     let i = unique_best(streams.iter().enumerate().filter_map(|(i, s)| {
         let score = rank(old, s, labels)?;
         if score < 5
-            && last(old)
-                .zip(last(s))
-                .is_some_and(|(a, b)| a.id == b.id && a.start == b.start)
+            && same_period(s)
+            && resource(old.playlist.as_ref()?.media_init.as_ref()?)
+                != resource(s.playlist.as_ref()?.media_init.as_ref()?)
         {
-            let init = |s: &Stream| {
-                s.playlist
-                    .as_ref()?
-                    .media_init
-                    .as_ref()
-                    .map(|m| m.url.clone())
-            };
-            if init(old).is_none() || init(old) != init(s) {
-                return None;
-            }
+            return None;
         }
         Some((i, score))
     }))?;

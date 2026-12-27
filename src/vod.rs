@@ -82,10 +82,13 @@ fn describe_parts(
                 seconds: 0.,
                 formats: Vec::new(),
             });
-            let duration = section
-                .and_then(|sec| sec.period.as_ref()?.duration)
-                .unwrap_or(f64::INFINITY);
-            item.seconds = item.seconds.max(total.min(duration));
+            let period = section.and_then(|sec| sec.period.as_ref());
+            let seconds = match period.and_then(|p| p.duration) {
+                Some(duration) if *total <= 0. => duration,
+                Some(duration) => total.min(duration),
+                None => *total,
+            };
+            item.seconds = item.seconds.max(seconds);
             let kind = match s.media_type {
                 Some(MediaType::Audio) => "audio",
                 Some(MediaType::Subtitles) => "subtitle",
@@ -96,8 +99,8 @@ fn describe_parts(
                 .and_then(|init| probes.get(&preview::Resource::from(init)))
                 .cloned()
                 .unwrap_or_else(|| {
-                    let codec = section
-                        .and_then(|sec| sec.period.as_ref()?.codecs.as_deref())
+                    let codec = period
+                        .and_then(|p| p.codecs.as_deref())
                         .or(s.codecs.as_deref());
                     [
                         Some(kind),
@@ -111,6 +114,14 @@ fn describe_parts(
                     .join(" ")
                 });
             // A probe identifies the media format, not the rendition's purpose.
+            if kind == "video"
+                && !label.contains(" fps")
+                && let Some(rate) = period.map_or(s.frame_rate, |p| p.frame_rate)
+                && rate.is_finite()
+                && rate > 0.
+            {
+                label.push_str(&format!(" {rate} fps"));
+            }
             let roles = crate::stream_label::role_label(s);
             let name = s
                 .name

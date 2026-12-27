@@ -38,11 +38,15 @@ fuzz_target!(|data: &[u8]| {
         let _ = haki_dl::selection::clean_ad_segments(&mut parsed.streams, &["advert".into()]);
     }
     let synthetic = synthetic_mpd(data);
-    let _ = parser.parse(
-        &synthetic,
-        "https://example.invalid/fuzz/stream.mpd",
-        &config,
-    );
+    let url = "https://example.invalid/fuzz/stream.mpd";
+    if let Ok(mut parsed) = parser.parse(&synthetic, url, &config) {
+        if parsed.is_dynamic {
+            let refresh = synthetic.replace("<!--label-->", "<Label>Boost</Label>");
+            let _ = parser.refresh_streams(&mut parsed.streams, &refresh, url, &config);
+        } else {
+            let _ = haki_dl::vod::list_parts(&parsed.streams);
+        }
+    }
 });
 
 fn synthetic_mpd(data: &[u8]) -> String {
@@ -58,6 +62,23 @@ fn synthetic_mpd(data: &[u8]) -> String {
         _ => "23.976",
     };
     let repeat = i32::from(data.get(6).copied().unwrap_or_default() % 6) - 2;
+    if data.first().is_some_and(|byte| byte & 7 == 7) {
+        return format!(
+            r#"<MPD type="dynamic"><Period><AdaptationSet mimeType="audio/mp4">
+            <Representation id="main"><SegmentList duration="2"><Initialization sourceURL="init.mp4"/><SegmentURL media="a.m4s"/></SegmentList></Representation>
+            <Representation id="{id}"><!--label--><SegmentList duration="2"><Initialization sourceURL="init.mp4"/><SegmentURL media="b.m4s"/></SegmentList></Representation>
+            </AdaptationSet></Period></MPD>"#
+        );
+    }
+    if data.first().is_some_and(|byte| byte & 7 == 4) {
+        return format!(
+            r#"<MPD><Period><AdaptationSet mimeType="video/mp4"><Representation id="{id}">
+            <SegmentList timescale="{timescale}" presentationTimeOffset="{width}">
+            <SegmentTimeline><S t="{width}" d="{duration}" r="{repeat}"/></SegmentTimeline>
+            <SegmentURL media="file.mp4" mediaRange="0-9"/><SegmentURL media="file.mp4" mediaRange="10-29"/>
+            </SegmentList></Representation></AdaptationSet></Period></MPD>"#
+        );
+    }
     if data.first().is_some_and(|byte| byte & 3 == 2) {
         let next = match data.get(2).copied().unwrap_or_default() % 4 {
             0 => "",
@@ -67,9 +88,11 @@ fn synthetic_mpd(data: &[u8]) -> String {
         };
         return format!(
             r#"<MPD><Period duration="PT2S"><AdaptationSet mimeType="video/mp4"><Label>First</Label>
-            <Representation id="{id}" videoRange="SDR" codecs="avc1.640028"><BaseURL>a.mp4</BaseURL></Representation></AdaptationSet></Period>
+            <Representation id="{id}" videoRange="SDR" codecs="avc1.640028" width="{width}" height="{height}" frameRate="{rate}"><BaseURL>a.mp4</BaseURL></Representation>
+            <Representation id="low" width="160" height="90"><BaseURL>c.mp4</BaseURL></Representation></AdaptationSet></Period>
             <Period duration="PT2S"><AdaptationSet mimeType="video/mp4"><Label>Second</Label>
-            <Representation id="{id}" {next}><BaseURL>b.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#
+            <Representation id="low" width="160" height="90"><BaseURL>d.mp4</BaseURL></Representation>
+            <Representation id="{id}" width="{width}" height="{height}" {next}><BaseURL>b.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#
         );
     }
     if data.first().is_some_and(|byte| byte & 1 != 0) {

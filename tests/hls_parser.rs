@@ -6,6 +6,47 @@ use haki_dl::{
 };
 
 #[tokio::test]
+async fn hls_video_metadata_uses_codec_type_and_explicit_rendition_values()
+-> Result<(), Box<dyn Error>> {
+    for (codecs, expected) in [
+        ("mp4a.40.2,avc1.4d001f", "avc1.4d001f"),
+        ("avc1.4d001f,mp4a.40.2", "avc1.4d001f"),
+        ("opus,AV01.0, hvc1.1", "AV01.0,hvc1.1"),
+        ("future.1,future.2", "future.1,future.2"),
+    ] {
+        let master = format!(
+            r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",NAME="Original",URI="sound.m3u8"
+#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="cam",NAME="Side",URI="side.m3u8",CODECS="hvc1.1",BANDWIDTH=1000000
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="sound",VIDEO="cam",RESOLUTION=1280x720,CODECS="{codecs}"
+main.m3u8"#
+        );
+        let parsed = HlsParser::new()
+            .parse(
+                &master,
+                "https://example.invalid/master.m3u8",
+                &ParserConfig::default(),
+            )
+            .await?;
+        let find = |name| {
+            parsed
+                .streams
+                .iter()
+                .find(|s| s.url.ends_with(name))
+                .ok_or("missing rendition")
+        };
+        assert_eq!(find("main.m3u8")?.codecs.as_deref(), Some(expected));
+        let side = find("side.m3u8")?;
+        assert_eq!(side.media_type, Some(MediaType::Video));
+        assert_eq!(side.codecs.as_deref(), Some("hvc1.1"));
+        assert_eq!(side.bandwidth, Some(1_000_000));
+        let sound = find("sound.m3u8")?;
+        assert!(sound.codecs.is_none() && sound.bandwidth.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn delivery_identifiers_are_never_requested_or_logged() -> Result<(), Box<dyn Error>> {
     let processor = DefaultHlsKeyProcessor::default();
     let config = ParserConfig {

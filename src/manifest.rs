@@ -338,6 +338,12 @@ pub struct DashPeriod {
     pub representation_id: Option<String>,
     /// Codec declaration for the representation.
     pub codecs: Option<String>,
+    /// Declared frames per second in this period, before joining video tracks.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub frame_rate: Option<f64>,
 }
 
 /// The original section at a media segment boundary.

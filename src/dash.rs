@@ -267,6 +267,7 @@ impl DashParser {
                             presentation_time_offset: offset,
                             representation_id: attr(representation, "id").map(str::to_owned),
                             codecs: stream.codecs.clone(),
+                            frame_rate: stream.frame_rate,
                         };
                         let mut section = playlist.sections.remove(&0).unwrap_or_default();
                         section.id = ordinal;
@@ -307,7 +308,11 @@ impl DashParser {
         for stream in streams.iter_mut() {
             if let Some(new_stream) = tracks::refreshed(stream, &refreshed.streams, &labels) {
                 if stream.playlist.as_ref().is_some_and(|p| p.is_live) {
+                    let known_label = stream.name.take();
                     *stream = new_stream.clone();
+                    if stream.media_type == Some(MediaType::Audio) && stream.name.is_none() {
+                        stream.name = known_label;
+                    }
                 } else if let (Some(existing), Some(updated)) =
                     (stream.playlist.as_mut(), new_stream.playlist.as_ref())
                 {
@@ -484,12 +489,20 @@ impl DashParser {
             self.parse_segment_base(segment_base, base_url, period_duration, playlist)?;
         }
         if let Some(segment_list) = first_child(representation, "SegmentList") {
-            self.parse_segment_list(segment_list, base_url, playlist)?;
+            let outer = first_child(adaptation, "SegmentList").unwrap_or(segment_list);
+            self.parse_segment_list(
+                segment_list,
+                outer,
+                base_url,
+                period_duration,
+                clock,
+                playlist,
+            )?;
         } else if !has_addressing(representation)
             && let Some(list) = first_child(adaptation, "SegmentList")
         {
             let mut inherited = playlist.clone();
-            self.parse_segment_list(list, base_url, &mut inherited)?;
+            self.parse_segment_list(list, list, base_url, period_duration, clock, &mut inherited)?;
             let part = &inherited.media_parts[0];
             // A shorter inherited list may be the only actual media. Prefer
             // a complete standalone file when there is one.
@@ -549,37 +562,83 @@ impl DashParser {
 
     fn parse_segment_list(
         &self,
-        segment_list: roxmltree::Node<'_, '_>,
+        list: roxmltree::Node<'_, '_>,
+        outer: roxmltree::Node<'_, '_>,
         base_url: &str,
+        period_duration: Option<f64>,
+        clock: PeriodClock,
         playlist: &mut Playlist,
     ) -> Result<()> {
-        if let Some(initialization) = first_child(segment_list, "Initialization") {
-            let init_url = attr(initialization, "sourceURL")
+        if let Some(init) =
+            first_child(list, "Initialization").or_else(|| first_child(outer, "Initialization"))
+        {
+            let init_url = attr(init, "sourceURL")
                 .map(|source_url| self.resolve_url(source_url, base_url))
                 .unwrap_or_else(|| base_url.to_string());
-            playlist.media_init = Some(init_segment(init_url, attr(initialization, "range"))?);
+            playlist.media_init = Some(init_segment(init_url, attr(init, "range"))?);
         }
+        let inherited = |name| attr(list, name).or_else(|| attr(outer, name));
         let timescale =
-            parse_optional_i32(attr(segment_list, "timescale"), "SegmentList timescale", 1)? as f64;
+            parse_optional_i32(inherited("timescale"), "SegmentList timescale", 1)? as f64;
         if timescale <= 0.0 {
             return Err(Error::protocol("invalid SegmentList timescale"));
         }
-        let duration =
-            parse_optional_i64(attr(segment_list, "duration"), "SegmentList duration", 0)? as f64;
-        for (index, segment_url) in children(segment_list, "SegmentURL").enumerate() {
-            let segment_url_value = attr(segment_url, "media")
-                .map(|media| self.resolve_url(media, base_url))
-                .unwrap_or_else(|| base_url.to_string());
+        let urls = if first_child(list, "SegmentURL").is_some() {
+            list
+        } else {
+            outer
+        };
+        let mut segments = children(urls, "SegmentURL").map(|node| -> Result<_> {
             let mut segment = MediaSegment {
-                index: i64::try_from(index).unwrap_or(0),
-                duration: duration / timescale,
-                url: segment_url_value,
+                url: attr(node, "media")
+                    .map(|media| self.resolve_url(media, base_url))
+                    .unwrap_or_else(|| base_url.to_string()),
                 ..MediaSegment::default()
             };
-            if let Some(range) = attr(segment_url, "mediaRange") {
+            if let Some(range) = attr(node, "mediaRange") {
                 apply_range(&mut segment, range)?;
             }
-            playlist.media_parts[0].media_segments.push(segment);
+            Ok(segment)
+        });
+        if let Some(timeline) = first_child(list, "SegmentTimeline").or_else(|| {
+            first_child(outer, "SegmentTimeline").filter(|_| attr(list, "duration").is_none())
+        }) {
+            let offset = parse_optional_i64(
+                inherited("presentationTimeOffset"),
+                "SegmentList presentationTimeOffset",
+                0,
+            )?;
+            let count = children(urls, "SegmentURL").count() as i64;
+            Self::expand_timeline(
+                clock,
+                timeline,
+                0,
+                timescale,
+                offset,
+                period_duration,
+                Some(count),
+                playlist,
+                |_, _| {
+                    segments.next().ok_or_else(|| {
+                        Error::protocol("SegmentTimeline has more entries than SegmentURL elements")
+                    })?
+                },
+            )?;
+            if segments.next().is_some() {
+                return Err(Error::protocol(
+                    "SegmentTimeline has fewer entries than SegmentURL elements",
+                ));
+            }
+        } else {
+            let duration =
+                parse_optional_i64(inherited("duration"), "SegmentList duration", 0)? as f64;
+            for (index, segment) in segments.enumerate() {
+                playlist.media_parts[0].media_segments.push(MediaSegment {
+                    index: index as i64,
+                    duration: duration / timescale,
+                    ..segment?
+                });
+            }
         }
         Ok(())
     }
@@ -651,18 +710,29 @@ impl DashParser {
                         || attr(outer, "duration").is_none())
             })
         }) {
-            self.expand_timeline(
+            Self::expand_timeline(
                 clock,
                 timeline,
-                media_template,
-                representation_id,
-                bandwidth,
                 start_number,
                 timescale,
                 presentation_time_offset,
                 period_duration,
-                base_url,
+                None,
                 playlist,
+                |number, time| {
+                    let media = replace_template(
+                        media_template,
+                        representation_id,
+                        bandwidth,
+                        Some(number),
+                        Some(time),
+                    );
+                    Ok(MediaSegment {
+                        name_from_var: media_template.contains("$Time").then(|| time.to_string()),
+                        url: self.resolve_url(&media, base_url),
+                        ..MediaSegment::default()
+                    })
+                },
             )?;
         } else if let Some(duration_value) =
             attr(segment_template, "duration").or_else(|| attr(outer, "duration"))
@@ -727,18 +797,15 @@ impl DashParser {
 
     #[allow(clippy::too_many_arguments)]
     fn expand_timeline(
-        &self,
         clock: PeriodClock,
         timeline: roxmltree::Node<'_, '_>,
-        media_template: &str,
-        representation_id: &str,
-        bandwidth: &str,
         mut number: i64,
         timescale: f64,
         presentation_time_offset: i64,
         period_duration: Option<f64>,
-        base_url: &str,
+        url_count: Option<i64>,
         playlist: &mut Playlist,
+        mut source: impl FnMut(i64, i64) -> Result<MediaSegment>,
     ) -> Result<()> {
         let mut current_time = 0_i64;
         let mut segment_index = 0_i64;
@@ -765,12 +832,15 @@ impl DashParser {
                                 .saturating_add((seconds * timescale).ceil() as i64)
                         })
                     });
-                match end {
-                    Some(end) if end <= current_time => {
+                match (end, url_count) {
+                    (Some(end), _) if end <= current_time => {
                         return Err(Error::protocol("non-increasing SegmentTimeline boundary"));
                     }
-                    Some(end) => end.saturating_sub(current_time).saturating_sub(1) / duration + 1,
-                    None if clock.start.is_some() => {
+                    (Some(end), _) => {
+                        end.saturating_sub(current_time).saturating_sub(1) / duration + 1
+                    }
+                    (None, Some(total)) => (total - segment_index).max(1),
+                    (None, None) if clock.start.is_some() => {
                         let origin = current_time as f64 - presentation_time_offset as f64;
                         let (skipped, count) = clock.window(origin, duration as f64, timescale)?;
                         current_time = skipped
@@ -782,20 +852,13 @@ impl DashParser {
                             .ok_or_else(|| Error::protocol("DASH segment number overflow"))?;
                         count
                     }
-                    None => 1,
+                    (None, None) => 1,
                 }
             } else {
                 repeat.saturating_add(1)
             };
             check_segment_count(segment_index.saturating_add(count))?;
             for _ in 0..count {
-                let media = replace_template(
-                    media_template,
-                    representation_id,
-                    bandwidth,
-                    Some(number),
-                    Some(current_time),
-                );
                 let local = (current_time as f64 - presentation_time_offset as f64) / timescale;
                 playlist
                     .sections
@@ -807,13 +870,7 @@ impl DashParser {
                     index: segment_index,
                     program_date_time: dash_timestamp(clock.start, local),
                     duration: duration as f64 / timescale,
-                    name_from_var: if media_template.contains("$Time") {
-                        Some(current_time.to_string())
-                    } else {
-                        None
-                    },
-                    url: self.resolve_url(&media, base_url),
-                    ..MediaSegment::default()
+                    ..source(number, current_time)?
                 });
                 current_time = current_time
                     .checked_add(duration)

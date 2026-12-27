@@ -212,6 +212,192 @@ fn dash_resolves_each_initialization_url_once_per_playlist() -> Result<(), Box<d
 }
 
 #[test]
+fn segment_list_inherits_timing_and_preserves_ranges_and_source_positions()
+-> Result<(), Box<dyn Error>> {
+    let parse = |timing: &str| {
+        let period = format!(
+            r#"<Period duration="PT4S"><AdaptationSet mimeType="video/mp4">
+            <SegmentList timescale="2" presentationTimeOffset="20"><Initialization range="0-9"/>{timing}</SegmentList>
+            <Representation id="v"><BaseURL>view.mp4</BaseURL><SegmentList>
+                <SegmentURL mediaRange="10-29"/><SegmentURL mediaRange="30-69"/>
+            </SegmentList></Representation></AdaptationSet></Period>"#
+        );
+        DashParser::new().parse(
+            &format!("<MPD>{period}{period}</MPD>"),
+            "https://example.invalid/a.mpd",
+            &ParserConfig::default(),
+        )
+    };
+    let parsed = parse(r#"<SegmentTimeline><S t="20" d="2"/><S d="6"/></SegmentTimeline>"#)?;
+    let p = parsed.streams[0].playlist.as_ref().ok_or("missing list")?;
+    assert_eq!(p.sections[&2].segment_times, [(0., 4.), (1., 5.)]);
+    assert_eq!(
+        p.media_init.as_ref().and_then(|s| s.expected_length),
+        Some(10)
+    );
+    let segments = &p.media_parts[1].media_segments;
+    assert_eq!((segments[0].duration, segments[1].duration), (1., 3.));
+    assert_eq!(
+        (segments[1].start_range, segments[1].expected_length),
+        (Some(30), Some(40))
+    );
+    for timing in [
+        r#"<SegmentTimeline><S t="20" d="4" r="-1"/></SegmentTimeline>"#,
+        "",
+    ] {
+        let parsed = parse(timing)?;
+        let parts = haki_dl::vod::list_parts(&parsed.streams)?;
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|p| p.seconds == 4.));
+    }
+    for item in [
+        r#"<S d="2"/>"#,
+        r#"<S d="2" r="2"/>"#,
+        r#"<S d="0" r="1"/>"#,
+    ] {
+        assert!(parse(&format!("<SegmentTimeline>{item}</SegmentTimeline>")).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn dash_quality_ladders_keep_chapter_identity_and_period_frame_rates() -> Result<(), Box<dyn Error>>
+{
+    let parse = |second: &str, width, extra_label: &str| {
+        let mpd = format!(
+            r#"<MPD><Period duration="PT2S"><AdaptationSet mimeType="video/mp4" codecs="avc1" frameRate="25/1">
+        <Label>First</Label><Representation id="high" width="1280" height="720"><BaseURL>high-a.mp4</BaseURL></Representation>
+        <Representation id="low" width="{width}" height="720">{extra_label}<BaseURL>low-a.mp4</BaseURL></Representation></AdaptationSet></Period>
+        <Period duration="PT2S"><AdaptationSet mimeType="video/mp4" frameRate="50/1">
+        <Label>Second</Label><Representation id="low-b" width="{width}" height="720"><BaseURL>low-b.mp4</BaseURL></Representation>
+        <Representation id="{second}" width="1280" height="720"><BaseURL>high-b.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#
+        );
+        DashParser::new().parse(
+            &mpd,
+            "https://example.invalid/a.mpd",
+            &ParserConfig::default(),
+        )
+    };
+    for id in ["high", "renamed"] {
+        let parsed = parse(id, 960, "")?;
+        assert_eq!(parsed.streams.len(), 2);
+        for stream in &parsed.streams {
+            let p = stream.playlist.as_ref().ok_or("missing playlist")?;
+            let level = if stream.resolution.as_deref() == Some("1280x720") {
+                "high"
+            } else {
+                "low"
+            };
+            assert_eq!(p.media_parts.len(), 2);
+            for (part, chapter) in p.media_parts.iter().zip(["a", "b"]) {
+                assert!(
+                    part.media_segments[0]
+                        .url
+                        .ends_with(&format!("{level}-{chapter}.mp4"))
+                );
+            }
+        }
+        let parts = haki_dl::vod::list_parts(&parsed.streams)?;
+        for (i, rate) in ["25 fps", "50 fps"].into_iter().enumerate() {
+            assert_eq!(parts[i].formats.len(), 2);
+            assert!(parts[i].formats.iter().all(|f| f.contains(rate)));
+        }
+    }
+    assert_eq!(parse("renamed", 1280, "")?.streams.len(), 4);
+    assert_eq!(parse("high", 1280, "")?.streams.len(), 3);
+    assert_eq!(
+        parse("high", 960, "<Label>Other camera</Label>")?
+            .streams
+            .len(),
+        4
+    );
+    Ok(())
+}
+
+#[test]
+fn live_audio_refresh_distinguishes_new_labels_from_track_switches() -> Result<(), Box<dyn Error>> {
+    let config = ParserConfig::default();
+    let parser = DashParser::new();
+    let url = "https://example.invalid/audio.mpd";
+    for init in ["", "shared", "separate"] {
+        let manifest = |chapter, suffix: &str, name: &str| {
+            let track = |id, label: &str| {
+                let resource = if init == "separate" { id } else { init };
+                let start = if init.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#"<Initialization sourceURL="{resource}.mp4"/>"#)
+                };
+                format!(
+                    r#"<Representation id="{id}{suffix}" bandwidth="64000">{label}<SegmentList duration="2">{start}
+                    <SegmentURL media="{id}-{chapter}.m4s"/></SegmentList></Representation>"#
+                )
+            };
+            format!(
+                r#"<MPD type="dynamic"><Period><AdaptationSet mimeType="audio/mp4" lang="en" codecs="mp4a.40.2">{}{}</AdaptationSet></Period></MPD>"#,
+                track("normal", ""),
+                track("boost", name)
+            )
+        };
+        let mut streams = parser.parse(&manifest(0, "", ""), url, &config)?.streams;
+        streams.retain(|s| s.group_id.as_deref() == Some("boost"));
+        assert_eq!(streams.len(), 1);
+        let label = "<Label>Boost High</Label>";
+        let mut changed = streams.clone();
+        parser.refresh_streams(&mut changed, &manifest(1, "-new", label), url, &config)?;
+        assert_eq!(changed[0].segments_count(), usize::from(init == "separate"));
+        for (n, name) in [(1, label), (2, "")] {
+            parser.refresh_streams(&mut streams, &manifest(n, "", name), url, &config)?;
+            let p = streams[0].playlist.as_ref().ok_or("missing audio")?;
+            assert!(
+                p.media_parts[0].media_segments[0]
+                    .url
+                    .ends_with(&format!("boost-{n}.m4s"))
+            );
+            assert_eq!(streams[0].name.as_deref(), Some("Boost High"));
+        }
+        if !init.is_empty() {
+            let mut changed = streams.clone();
+            parser.refresh_streams(&mut changed, &manifest(3, "-new", label), url, &config)?;
+            assert_eq!(changed[0].group_id.as_deref(), Some("boost-new"));
+        }
+        parser.refresh_streams(
+            &mut streams,
+            &manifest(4, "", "<Label>Boost Medium</Label>"),
+            url,
+            &config,
+        )?;
+        assert_eq!(streams[0].segments_count(), 0);
+        assert_eq!(streams[0].name.as_deref(), Some("Boost High"));
+    }
+    Ok(())
+}
+
+#[test]
+fn live_segment_list_open_repeat_ends_at_last_published_url() -> Result<(), Box<dyn Error>> {
+    let manifest = r#"<MPD type="dynamic"><Period><AdaptationSet mimeType="video/mp4">
+        <Representation id="v"><SegmentList timescale="2">
+        <SegmentTimeline><S t="0" d="2" r="-1"/><S t="4" d="3" r="-1"/></SegmentTimeline>
+        <SegmentURL media="a"/><SegmentURL media="b"/><SegmentURL media="c"/><SegmentURL media="d"/>
+        </SegmentList></Representation></AdaptationSet></Period></MPD>"#;
+    let parsed = DashParser::new().parse(
+        manifest,
+        "https://example.invalid/a.mpd",
+        &ParserConfig::default(),
+    )?;
+    let p = parsed.streams[0]
+        .playlist
+        .as_ref()
+        .ok_or("missing live playlist")?;
+    assert_eq!(
+        p.sections[&0].segment_times,
+        [(0., 0.), (1., 1.), (2., 2.), (3.5, 3.5)]
+    );
+    assert_eq!(p.media_parts[0].total_duration(), 5.);
+    Ok(())
+}
+
+#[test]
 fn dash_segment_template_timeline_expands_segments() -> Result<(), Box<dyn Error>> {
     let mpd = r#"<MPD type="static" mediaPresentationDuration="PT6S" minimumUpdatePeriod="PT5S" publishTime="1997-01-01T10:00:00Z">
   <BaseURL>http://cdn.example/base/</BaseURL>
