@@ -125,12 +125,17 @@ async fn dash_auto_select_saves_both_subtitle_resources_with_matching_labels() -
         mpd.push_str(&format!(r#"<AdaptationSet mimeType="text/vtt" lang="nl"><Role value="subtitle"/><Representation id="s"><BaseURL>{label}.vtt</BaseURL></Representation></AdaptationSet>"#));
     }
     std::fs::write(&list, mpd + "</Period></MPD>")?;
-    let events = complete(
-        DownloadRequest::new(list.to_string_lossy())
-            .with_options(local_options(root)?)
-            .with_stream_selector(haki_dl::StreamSelector::Auto),
-    )
-    .await?;
+    let events =
+        complete(DownloadRequest::new(list.to_string_lossy()).with_options(local_options(root)?))
+            .await?;
+    let ids = events
+        .iter()
+        .filter_map(|event| match event {
+            ProgressEvent::StreamProgress(p) => Some(p.stream_id.as_str()),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids.len(), 2);
     let files = artifact_paths(&events)
         .map(std::fs::read_to_string)
         .collect::<std::io::Result<Vec<_>>>()?;

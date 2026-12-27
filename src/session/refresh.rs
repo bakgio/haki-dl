@@ -6,11 +6,12 @@ use crate::live::{
     recovery::Recovery,
 };
 
-type Batch = Result<(Vec<LiveDownloadedBatch>, Vec<ProgressEvent>)>;
+type Batch = Result<Vec<LiveDownloadedBatch>>;
 
 pub(super) struct Snapshot {
     pub states: Vec<LiveStreamState>,
     pub events: Vec<ProgressEvent>,
+    pub progress: tokio::sync::mpsc::Receiver<ProgressEvent>,
     // Dropping a queued snapshot aborts its workers, including nested downloads.
     pub jobs: tokio::task::JoinSet<Batch>,
 }
@@ -72,7 +73,7 @@ fn prepare(
         batches.push(LiveQueuedSegments {
             stream_index,
             timeout,
-            stream: stream.clone(),
+            stream: std::mem::take(stream),
             events: refresh_events,
         });
     }
@@ -185,7 +186,8 @@ impl Feed {
                     events.extend(parser_diagnostic_events(&config));
                     wait = compute_live_wait_seconds(&fresh, request.options.live_wait_time);
                     // Preserve the original output slots when siblings finish early.
-                    for (i, stream) in active.into_iter().zip(fresh) {
+                    for (i, mut stream) in active.into_iter().zip(fresh) {
+                        stream.id.clone_from(&streams[i].id);
                         events.extend(states[i].observe_window(
                             &stream,
                             source == LoadedSourceKind::Hls,
@@ -209,33 +211,34 @@ impl Feed {
                         &mut windows,
                     )?;
                     let mut jobs = tokio::task::JoinSet::new();
+                    // Apply backpressure to later snapshots while an older batch is being written.
+                    let (tx, progress) = tokio::sync::mpsc::channel(512);
                     if !batches.is_empty() {
+                        for batch in &mut batches {
+                            events.append(&mut batch.events);
+                        }
                         let request = request.clone();
                         let headers = config.headers.clone();
                         let client = client.clone();
                         let dirs = dirs.clone();
                         jobs.spawn(async move {
-                            let mut progress = Vec::new();
-                            for batch in &mut batches {
-                                progress.append(&mut batch.events);
-                            }
-                            let media = download_live_batches(
+                            download_live_batches(
                                 &mut batches,
                                 &request,
                                 source,
                                 &dirs,
                                 &headers,
                                 &client,
-                                &mut progress,
+                                tx,
                                 &windows,
                             )
-                            .await?;
-                            Ok((media, progress))
+                            .await
                         });
                     }
                     Ok(Snapshot {
                         states: states.clone(),
                         events,
+                        progress,
                         jobs,
                     })
                 };

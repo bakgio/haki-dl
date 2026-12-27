@@ -14,6 +14,7 @@ struct Window {
 struct Lanes {
     fresh: Arc<tokio::sync::Semaphore>,
     retry: Arc<tokio::sync::Semaphore>,
+    pacer: crate::download::Pacer,
 }
 
 #[derive(Debug, Hash, Eq, PartialEq)]
@@ -33,12 +34,19 @@ pub(crate) struct InitSlot {
     pub lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+#[derive(Default, Debug)]
+struct InitCache {
+    next: usize,
+    seen: HashSet<usize>,
+    slots: HashMap<InitKey, InitSlot>,
+}
+
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Recovery {
     // Per queued snapshot, independent of the shared latest source window.
     original: Arc<HashMap<(usize, i64), i64>>,
     windows: Arc<Mutex<Vec<Window>>>,
-    inits: Arc<Mutex<HashMap<InitKey, InitSlot>>>,
+    inits: Arc<Mutex<InitCache>>,
     lanes: Arc<Mutex<HashMap<usize, Lanes>>>,
     missing: Arc<Mutex<HashMap<usize, HashSet<i64>>>>,
 }
@@ -54,19 +62,31 @@ impl Recovery {
             processed_at: init.is_encrypted().then_some(first),
         };
         let mut inits = self.inits.lock().unwrap_or_else(|e| e.into_inner());
-        let index = inits.len();
-        let initial = !inits.keys().any(|k| k.id == id);
-        inits
-            .entry(key)
-            .or_insert_with(|| InitSlot {
-                name: if initial {
-                    "_init.mp4.tmp".into()
-                } else {
-                    format!("_init_{index}.mp4.tmp")
-                },
-                lock: Arc::default(),
-            })
-            .clone()
+        if let Some(existing) = inits.slots.get(&key) {
+            return existing.clone();
+        }
+        let initial = inits.seen.insert(id);
+        let index = inits.next;
+        inits.next += 1;
+        let slot = InitSlot {
+            name: if initial {
+                "_init.mp4.tmp".into()
+            } else {
+                format!("_init_{index}.mp4.tmp")
+            },
+            lock: Arc::default(),
+        };
+        // Processed initializations belong to exactly one batch. Keep recent
+        // reusable maps, and never evict a slot borrowed by another worker.
+        if key.processed_at.is_none() {
+            if inits.slots.len() >= 128 {
+                inits
+                    .slots
+                    .retain(|_, slot| Arc::strong_count(&slot.lock) > 1);
+            }
+            inits.slots.insert(key, slot.clone());
+        }
+        slot
     }
 
     pub(crate) fn remember(&mut self, stream: usize, output: i64, source: i64) {
@@ -105,22 +125,25 @@ impl Recovery {
                 count.clamp(1, 128) as usize
             })),
             retry: Arc::new(tokio::sync::Semaphore::new(1)),
+            pacer: Default::default(),
         });
         RetryPolicy {
             recovery: self.clone(),
             id,
             fresh: lanes.fresh.clone(),
             retry: lanes.retry.clone(),
+            pacer: lanes.pacer.clone(),
         }
     }
 
     pub(crate) fn remove_missing(&self, id: usize, stream: &mut Stream) {
-        if let Ok(missing) = self.missing.lock()
-            && let Some(skipped) = missing.get(&id)
+        if let Ok(mut missing) = self.missing.lock()
+            && let Some(skipped) = missing.get_mut(&id)
             && let Some(p) = stream.playlist.as_mut()
         {
             for part in &mut p.media_parts {
-                part.media_segments.retain(|s| !skipped.contains(&s.index));
+                // The map key remains as the session's incomplete marker.
+                part.media_segments.retain(|s| !skipped.remove(&s.index));
             }
         }
     }
@@ -136,6 +159,7 @@ pub(crate) struct RetryPolicy {
     id: usize,
     fresh: Arc<tokio::sync::Semaphore>,
     retry: Arc<tokio::sync::Semaphore>,
+    pub(crate) pacer: crate::download::Pacer,
 }
 
 impl RetryPolicy {

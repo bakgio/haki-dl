@@ -195,6 +195,20 @@ impl MssParser {
         streams: &mut Vec<Stream>,
         warnings: &mut Vec<String>,
     ) -> Result<()> {
+        // Fragment timestamps are in the track clock. Convert the presentation
+        // end once, rounding up so a fractional tick cannot hide a final chunk.
+        let timescale = parse_optional_i32(
+            attr(stream_index, "TimeScale"),
+            "StreamIndex TimeScale",
+            root_timescale,
+        )?;
+        if timescale <= 0 {
+            return Err(Error::protocol("invalid Smooth Streaming track timescale"));
+        }
+        let ticks = i128::from(root_duration) * i128::from(timescale);
+        let scale = i128::from(root_timescale);
+        let duration = i64::try_from((ticks + scale - 1) / scale)
+            .map_err(|_| Error::protocol("Smooth Streaming track duration overflow"))?;
         let stream_type = attr(stream_index, "Type").unwrap_or_default();
         let name = attr(stream_index, "Name").map(str::to_string);
         let language = attr(stream_index, "Language")
@@ -270,7 +284,7 @@ impl MssParser {
                     four_cc: four_cc.clone(),
                     codec_private_data,
                     stream_type: stream_type.to_string(),
-                    timescale: root_timescale,
+                    timescale,
                     sampling_rate: parse_optional_i32(
                         attr(quality, "SamplingRate"),
                         "Smooth Streaming SamplingRate",
@@ -291,7 +305,7 @@ impl MssParser {
                         "Smooth Streaming NALUnitLengthField",
                         4,
                     )?,
-                    duration: root_duration,
+                    duration,
                     is_protection: protection.is_some(),
                     protection_system_id: protection
                         .map(|value| value.system_id.clone())
@@ -308,8 +322,8 @@ impl MssParser {
                 base_url,
                 &pattern,
                 bitrate,
-                root_timescale,
-                root_duration,
+                timescale,
+                duration,
                 &mut stream,
             )?;
 
@@ -340,7 +354,7 @@ impl MssParser {
         pattern: &str,
         bitrate: i64,
         root_timescale: i32,
-        root_duration: i64,
+        track_duration: i64,
         stream: &mut Stream,
     ) -> Result<()> {
         let mut current_time = 0_i64;
@@ -365,7 +379,7 @@ impl MssParser {
                     .and_then(|next| attr(*next, "t"))
                     .map(|t| parse_i64(t, "Smooth Streaming chunk t"))
                     .transpose()?
-                    .unwrap_or(root_duration);
+                    .unwrap_or(track_duration);
                 if end == 0 {
                     1
                 } else {

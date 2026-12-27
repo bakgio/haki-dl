@@ -16,7 +16,7 @@ pub enum CompatibilityProfile {
     /// Preserve CLI-visible compatibility behavior.
     #[default]
     CliCompatible,
-    /// Use safer API defaults when explicitly selected by callers.
+    /// Disable background update checks and implicit terminal prompts for embedded use.
     ApiSafe,
 }
 
@@ -445,6 +445,7 @@ pub struct DownloadOptions {
     pub http_request_timeout_explicit: bool,
     /// Per-stream speed limit in bytes per second. Zero disables throttling.
     pub max_speed: Option<u64>,
+    /// Use automatic selection unless a more specific stream selector is set.
     pub auto_select: bool,
     /// Download selected streams concurrently.
     pub concurrent_download: bool,
@@ -591,6 +592,16 @@ impl Default for DownloadOptions {
 }
 
 impl DownloadOptions {
+    pub(crate) fn selector(&self) -> crate::StreamSelector {
+        if self.sub_only {
+            crate::StreamSelector::SubtitlesOnly
+        } else if self.auto_select {
+            crate::StreamSelector::Auto
+        } else {
+            crate::StreamSelector::Interactive
+        }
+    }
+
     /// Validate options shared by the library, RPC and CLI before starting I/O.
     pub fn validate(&self) -> Result<()> {
         if self.thread_count < -1 || self.thread_count == 0 {
@@ -651,7 +662,7 @@ pub(crate) fn speed_limit(value: &str, allow_gib: bool) -> Result<u64> {
         return Err(invalid());
     }
     let bytes = number.parse::<f64>().map_err(|_| invalid())? * scale;
-    if !bytes.is_finite() || bytes >= u64::MAX as f64 {
+    if (bytes > 0.0 && bytes < 1.0) || !bytes.is_finite() || bytes >= u64::MAX as f64 {
         return Err(invalid());
     }
     Ok(bytes as u64)

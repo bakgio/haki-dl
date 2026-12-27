@@ -113,9 +113,15 @@ pub(super) async fn transfer(
                     },
                 },
             };
-            record_direct_to_file(reader, request, live, stream, &staging, events, emitted).await?;
+            if let Err(error) =
+                record_direct_to_file(reader, request, live, stream, &staging, events, emitted)
+                    .await
+            {
+                staging.interrupted().await;
+                return Err(error);
+            }
             request.cancellation_token.check()?;
-            staging.finish(output_path).await
+            Ok(staging)
         };
         match request.cancellation_token.until_cancelled(attempt).await? {
             Err(Error::Http { .. }) if !live && retries < request.options.download_retry_count => {
@@ -128,17 +134,18 @@ pub(super) async fn transfer(
                 emit_new_progress_events(events, request.progress_callback.as_ref(), emitted)?;
                 sleep_for_retry(Duration::from_secs(1), Some(&request.cancellation_token)).await?;
             }
-            result => return result,
+            Ok(staging) => return staging.finish(output_path).await,
+            Err(error) => return Err(error),
         }
     }
 }
 
-pub(super) fn live_path(
+pub(super) async fn live_path(
     dir: &Path,
     name: &str,
     stream: &Stream,
     reserved: &HashSet<PathBuf>,
-) -> PathBuf {
+) -> Result<PathBuf> {
     let mut name = valid_file_name(name, "_", false);
     if name.to_ascii_lowercase().ends_with(".ts") {
         name.truncate(name.len() - 3);
@@ -146,5 +153,5 @@ pub(super) fn live_path(
     let name = crate::selection::bounded_name(&name, "", 180);
     let base = name.trim_matches([' ', '.']);
     let base = if base.is_empty() { "recording" } else { base };
-    handle_file_collision_with_reserved(&dir.join(format!("{base}.ts")), stream, reserved)
+    available_output(&dir.join(format!("{base}.ts")), stream, reserved).await
 }

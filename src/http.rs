@@ -476,20 +476,9 @@ pub(crate) async fn sleep_for_retry(
         tokio::time::sleep(duration).await;
         return Ok(());
     };
-    let started = std::time::Instant::now();
-    loop {
-        cancellation_token.check()?;
-        let elapsed = started.elapsed();
-        if elapsed >= duration {
-            return Ok(());
-        }
-        tokio::time::sleep(
-            duration
-                .saturating_sub(elapsed)
-                .min(Duration::from_millis(50)),
-        )
-        .await;
-    }
+    cancellation_token
+        .until_cancelled(tokio::time::sleep(duration))
+        .await
 }
 
 pub(crate) fn apply_request_headers(

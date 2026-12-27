@@ -23,7 +23,7 @@ pub(crate) fn length(response: &Response) -> Option<u64> {
         .and_then(|v| v.to_str().ok()?.parse().ok())
 }
 
-fn extent(response: &Response) -> Option<(u64, u64, u64)> {
+pub(crate) fn extent(response: &Response) -> Option<(u64, u64, u64)> {
     let len = length(response)?.checked_sub(1)?;
     if response.status() == 200 {
         return Some((0, len, len + 1));
@@ -99,7 +99,7 @@ pub(crate) fn check_response(
     }
 }
 
-fn strong_tag(response: &Response) -> Option<&str> {
+pub(crate) fn strong_tag(response: &Response) -> Option<&str> {
     let tag = response.headers().get(header::ETAG)?.to_str().ok()?;
     (tag.len() >= 2
         && tag.starts_with('"')
@@ -188,16 +188,33 @@ impl Transfer {
         Ok(crate::file_path::publish(file, dest).await?)
     }
 }
+impl Transfer {
+    // An ordinary failure must finish saving the prefix before a retry
+    // starts. Dropped futures use the same path without blocking a worker.
+    fn save_prefix(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let file = self.file.take()?;
+        let checkpoint = self.checkpoint.take().zip(self.total);
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn_blocking(move || {
+            if let Some((dest, total)) = checkpoint
+                && file
+                    .metadata()
+                    .is_ok_and(|m| m.len() > 0 && m.len() < total)
+            {
+                let _ = file.persist_noclobber(dest);
+            }
+        }))
+    }
+
+    pub(crate) async fn interrupted(mut self) {
+        if let Some(saved) = self.save_prefix() {
+            let _ = saved.await;
+        }
+    }
+}
 
 impl Drop for Transfer {
     fn drop(&mut self) {
-        if let (Some(file), Some(dest), Some(total)) =
-            (self.file.take(), self.checkpoint.take(), self.total)
-            && file
-                .metadata()
-                .is_ok_and(|m| m.len() > 0 && m.len() < total)
-        {
-            let _ = file.persist_noclobber(dest);
-        }
+        drop(self.save_prefix());
     }
 }

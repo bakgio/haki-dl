@@ -363,6 +363,7 @@ pub(crate) async fn prompt(
     if groups.len() < 2 && request.options.vod_select_parts != Some(true) {
         return Ok(Vec::new());
     }
+    let token = request.cancellation_token.clone();
     tokio::task::spawn_blocking(move || {
         for (i, group) in groups.iter().enumerate() {
             eprintln!(
@@ -375,10 +376,18 @@ pub(crate) async fn prompt(
         }
         eprint!("Exclude part IDs, 'drop 1,3' or 'keep 2' for groups (Enter keeps all) > ");
         std::io::stderr().flush()?;
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
+        let line = read_parts(&token)?;
         groups::selection(&groups, line.trim())
     })
     .await
     .map_err(|_| Error::config("VOD selection interrupted"))?
+}
+
+#[cfg(feature = "cli")]
+use crate::interactive_prompt::read_parts;
+
+#[cfg(not(feature = "cli"))]
+fn read_parts(token: &crate::CancellationToken) -> Result<String> {
+    token.check()?;
+    Err(Error::config("VOD prompting requires the cli feature"))
 }

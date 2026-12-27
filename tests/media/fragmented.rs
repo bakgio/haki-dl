@@ -3,6 +3,15 @@ use std::{fs, io, path::PathBuf};
 #[path = "../../src/fragment.rs"]
 mod fragment;
 
+async fn combine(
+    files: &[PathBuf],
+    out: &std::path::Path,
+    edits: &[fragment::Edit],
+) -> io::Result<()> {
+    let staged = fragment::stage(files, out, edits).await?;
+    crate::file_path::publish(staged, out).await
+}
+
 fn binary_plan(files: &[PathBuf], gaps: &[Option<u64>]) -> io::Result<Option<Vec<fragment::Edit>>> {
     match fragment::plan(files, gaps, false, false)? {
         fragment::Plan::Binary(edits) => Ok(edits),
@@ -98,7 +107,7 @@ async fn repeated_maps_are_removed_without_losing_changed_tracks() -> io::Result
     let files = write_inputs(&dir, &inputs)?;
     let edits = binary_plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
     let out = dir.path().join("joined.mp4");
-    fragment::combine(&files, &out, &edits).await?;
+    combine(&files, &out, &edits).await?;
     let expected = inputs
         .iter()
         .enumerate()
@@ -136,7 +145,7 @@ async fn repeated_maps_advance_decode_time_by_sample_durations() -> io::Result<(
     )?;
     let edits = binary_plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
     let output = dir.path().join("joined.m4a");
-    fragment::combine(&files, &output, &edits).await?;
+    combine(&files, &output, &edits).await?;
     assert_eq!(
         fs::read(output)?,
         [header, first, make_run(2, 32 * 1536)].concat()
@@ -153,7 +162,7 @@ async fn self_contained_fragments_ignore_creation_dates_and_continue_sequence_nu
     let files = write_inputs(&dir, &[first.clone(), second.clone()])?;
     let edits = binary_plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
     let out = dir.path().join("out");
-    fragment::combine(&files, &out, &edits).await?;
+    combine(&files, &out, &edits).await?;
     assert_eq!(fs::read(out)?, [first, media(2, 1000, true)].concat());
     assert_eq!(fs::read(&files[1])?, second);
     Ok(())
@@ -175,7 +184,7 @@ async fn multi_fragment_segments_keep_the_first_decode_time_and_repair_each_sequ
     assert_eq!(fragment::decode_anchor(&files[0], &files[1]), Some(10_000));
     let edits = binary_plan(&files, &[])?.ok_or(io::ErrorKind::InvalidData)?;
     let out = dir.path().join("joined.mp4");
-    fragment::combine(&files, &out, &edits).await?;
+    combine(&files, &out, &edits).await?;
     assert_eq!(
         fs::read(out)?,
         [
@@ -243,7 +252,7 @@ async fn cuts_compact_decode_gaps_only_when_other_tracks_do_not_span_them() -> i
     assert!(binary_plan(&files, &[None, None, Some(2000)])?.is_none());
     let edits = binary_plan(&files, &[None, None, Some(0)])?.ok_or(io::ErrorKind::InvalidData)?;
     let out = dir.path().join("joined");
-    fragment::combine(&files, &out, &edits).await?;
+    combine(&files, &out, &edits).await?;
     assert_eq!(
         fs::read(out)?,
         [header.clone(), make(1, 0), make(3, 96000)].concat()
@@ -254,7 +263,7 @@ async fn cuts_compact_decode_gaps_only_when_other_tracks_do_not_span_them() -> i
         return Err(io::Error::other("missing HLS start adjustment"));
     };
     let out = dir.path().join("tail");
-    fragment::combine(&tail, &out, &edits).await?;
+    combine(&tail, &out, &edits).await?;
     assert_eq!(fs::read(out)?, [header, make(3, 0)].concat());
     assert_eq!(fs::read(&tail[1])?, make(3, 192000));
     Ok(())

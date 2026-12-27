@@ -66,11 +66,70 @@ c.m4s"#,
             "{parts:?}"
         );
     }
-    let subs = listings(
-        complete(request.with_stream_selector(haki_dl::StreamSelector::SubtitlesOnly)).await?,
-    );
+    let mut request = request;
+    request.options.sub_only = true;
+    let subs = listings(complete(request).await?);
     assert_eq!(subs.len(), 2);
     assert!(subs[0].contains("60.000 s") && subs[1].contains("6.000 s"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_captions_keep_earlier_batches_and_number_once() -> Result<()> {
+    for format in [haki_dl::SubtitleFormat::Srt, haki_dl::SubtitleFormat::Vtt] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let master = hls_caption_master(root, "", "")?;
+        let playlist = root.join("captions.m3u8");
+        let initial = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.vtt\n";
+        std::fs::write(&playlist, initial)?;
+        for (i, label) in ["a", "b"].iter().enumerate() {
+            std::fs::write(
+                root.join(format!("{label}.vtt")),
+                format!(
+                    "WEBVTT\n\n00:00:0{i}.000 --> 00:00:0{}.000\nline-{label}\n\n",
+                    i + 1
+                ),
+            )?;
+        }
+        let request = DownloadRequest::new(master.to_string_lossy())
+            .with_options(DownloadOptions {
+                live_real_time_merge: true,
+                live_wait_time: Some(1),
+                sub_only: true,
+                sub_format: format,
+                ..local_options(root)?
+            })
+            .with_progress_callback(ProgressCallback::new(move |event| {
+                if matches!(
+                    event,
+                    ProgressEvent::SegmentFinished {
+                        segment_index: 0,
+                        ..
+                    }
+                ) {
+                    std::fs::write(
+                        &playlist,
+                        format!("{initial}#EXTINF:1,\nb.vtt\n#EXT-X-ENDLIST\n"),
+                    )?;
+                }
+                Ok(())
+            }));
+        let events = complete(request).await?;
+        let output = artifact_paths(&events)
+            .last()
+            .ok_or_else(|| Error::config("missing captions"))?;
+        let text = std::fs::read_to_string(output)?.replace("\r\n", "\n");
+        assert_eq!(text.matches("line-a").count(), 1, "{text}");
+        assert_eq!(text.matches("line-b").count(), 1, "{text}");
+        if format == haki_dl::SubtitleFormat::Srt {
+            assert!(text.contains("line-a\n\n2\n00:"), "{text}");
+        } else {
+            assert_eq!(text.matches("WEBVTT").count(), 1);
+            assert!(text.contains("line-a\n\n00:"), "{text}");
+        }
+        assert!(text.ends_with("line-b\n\n\n"), "{text}");
+    }
     Ok(())
 }
 

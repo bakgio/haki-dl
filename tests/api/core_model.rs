@@ -8,6 +8,27 @@ async fn preparing_a_local_playlist_defers_io_until_start() -> haki_dl::Result<(
     let session = DownloadClient::new().prepare(request)?;
     assert_eq!(session.state(), SessionState::Planned);
     assert_eq!(session.request().stream_selector, StreamSelector::Auto);
+    let safe = DownloadRequest::new("playlist.m3u8").with_options(haki_dl::DownloadOptions {
+        compatibility_profile: haki_dl::CompatibilityProfile::ApiSafe,
+        sub_only: true,
+        auto_select: true,
+        ..Default::default()
+    });
+    let planned = DownloadClient::new().prepare(safe.clone())?;
+    assert_eq!(
+        planned.request().stream_selector,
+        StreamSelector::SubtitlesOnly
+    );
+    assert_eq!(planned.request().options.vod_select_parts, Some(false));
+    assert!(planned.request().options.disable_update_check);
+    let explicit = safe.with_stream_selector(StreamSelector::ExplicitIds(vec!["v".into()]));
+    assert_eq!(
+        DownloadClient::new()
+            .prepare(explicit.clone())?
+            .request()
+            .stream_selector,
+        explicit.stream_selector
+    );
 
     struct RejectPlanning;
     impl haki_dl::traits::ProgressSink for RejectPlanning {

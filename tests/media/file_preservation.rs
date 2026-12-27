@@ -14,6 +14,13 @@ async fn failed_tool_output_never_replaces_the_source() -> Result<(), Box<dyn Er
     fs::write(&original, b"original")?;
     fs::write(&neighbor, b"user")?;
     assert!(
+        output::publish_subtitle(&neighbor, b"replacement")
+            .await
+            .is_err()
+    );
+    assert!(output::publish_subtitle(&dest, b"").await.is_err());
+    assert!(!dest.exists());
+    assert!(
         output::install_processed_file(&dest, &original)
             .await
             .is_err()

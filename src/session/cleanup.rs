@@ -21,14 +21,20 @@ pub(super) async fn reserve(preferred: &Path) -> Result<PathBuf> {
 #[derive(Default)]
 pub(super) struct OwnedFiles {
     pub sidecars: Vec<PathBuf>,
-    media: HashSet<PathBuf>,
-    dirs: HashSet<PathBuf>,
+    // Store the directory once even for multi-hour recordings.
+    media: std::collections::BTreeMap<PathBuf, HashSet<std::ffi::OsString>>,
 }
 
 impl OwnedFiles {
     pub fn track(&mut self, result: &StreamDownloadResult) {
-        self.media.extend(result.files.iter().cloned());
-        self.dirs.insert(result.temp_dir.clone());
+        for path in &result.files {
+            if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+                self.media
+                    .entry(dir.to_owned())
+                    .or_default()
+                    .insert(name.to_owned());
+            }
+        }
     }
 
     pub async fn finish(self, root: &Path, events: &mut Vec<ProgressEvent>) -> Result<()> {
@@ -48,7 +54,25 @@ impl OwnedFiles {
         if !published {
             return Ok(());
         }
-        for file in self.media.into_iter().chain(self.sidecars) {
+        let mut dirs = Vec::new();
+        let keep_images = std::env::var(super::KEEP_IMAGE_SEGMENTS_ENV)
+            .ok()
+            .as_deref()
+            == Some("1");
+        for (dir, names) in self.media {
+            if !dir.starts_with(root) || (keep_images && fs::try_exists(dir.join("0.png")).await?) {
+                continue;
+            }
+            for name in names {
+                match fs::remove_file(dir.join(name)).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            dirs.push(dir);
+        }
+        for file in self.sidecars {
             if file.starts_with(root) {
                 match fs::remove_file(&file).await {
                     Ok(()) => {}
@@ -57,7 +81,7 @@ impl OwnedFiles {
                 }
             }
         }
-        for path in self.dirs.into_iter().chain([root.to_owned()]) {
+        for path in dirs.into_iter().chain([root.to_owned()]) {
             if !path.starts_with(root) {
                 continue;
             }

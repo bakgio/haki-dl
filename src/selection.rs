@@ -36,10 +36,9 @@ pub fn auto_select_for_extractor(
     let mut basic_streams = streams
         .iter()
         .filter(|stream| media_is_video(stream))
-        .cloned()
         .collect::<Vec<_>>();
-    order_streams(&mut basic_streams);
-    if let Some(stream) = basic_streams.first() {
+    basic_streams.sort_by(|a, b| compare_streams_compatible(a, b));
+    if let Some(&stream) = basic_streams.first() {
         selected.push(stream.clone());
     }
 
@@ -47,7 +46,6 @@ pub fn auto_select_for_extractor(
     let mut audios = streams
         .iter()
         .filter(|stream| stream.media_type == Some(MediaType::Audio))
-        .cloned()
         .collect::<Vec<_>>();
     let linked_group = basic_streams
         .first()
@@ -71,7 +69,7 @@ pub fn auto_select_for_extractor(
             stream.language.clone().unwrap_or_default()
         };
         if audio_languages.insert(language) {
-            selected.push(stream);
+            selected.push(stream.clone());
         }
     }
 
@@ -467,20 +465,18 @@ pub fn save_name_from_input(input: &str, add_suffix: bool) -> String {
 
 /// Derives a save name using an explicit suffix for deterministic planning and tests.
 pub fn save_name_from_input_with_suffix(input: &str, suffix: String, add_suffix: bool) -> String {
-    let base = if Path::new(input).exists() {
-        Path::new(input)
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_string()
+    // Local file names can contain literal percent escapes and fragment markers.
+    let decoded;
+    let path = if input.contains("://") {
+        decoded = uri_local_path(input);
+        &decoded
     } else {
-        let path = uri_local_path(input);
-        Path::new(&path)
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_string()
+        input
     };
+    let base = Path::new(path)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
     if add_suffix {
         let name = valid_file_name(&format!("{base}_{suffix}"), "_", false);
         let suffix = format!("_{suffix}");
@@ -622,10 +618,28 @@ pub fn handle_file_collision_with_reserved(
     stream: &Stream,
     reserved: &HashSet<PathBuf>,
 ) -> PathBuf {
-    let available = |path: &Path| !reserved.contains(path) && !path.exists();
-    if original_path.file_name().is_none_or(|n| n.len() <= 240) && available(original_path) {
-        return original_path.to_path_buf();
+    output_candidates(original_path, stream)
+        .find(|path| !reserved.contains(path) && !path.exists())
+        .unwrap_or_else(|| original_path.to_owned())
+}
+
+pub(crate) async fn available_output(
+    original: &Path,
+    stream: &Stream,
+    reserved: &HashSet<PathBuf>,
+) -> Result<PathBuf> {
+    for path in output_candidates(original, stream) {
+        if !reserved.contains(&path) && !tokio::fs::try_exists(&path).await? {
+            return Ok(path);
+        }
     }
+    Err(Error::config("no available output name"))
+}
+
+fn output_candidates<'a>(
+    original_path: &'a Path,
+    stream: &'a Stream,
+) -> impl Iterator<Item = PathBuf> + 'a {
     let dir = original_path.parent().unwrap_or_else(|| Path::new(""));
     let name = original_path
         .file_stem()
@@ -636,7 +650,8 @@ pub fn handle_file_collision_with_reserved(
         .and_then(|value| value.to_str())
         .map(|value| format!(".{value}"))
         .unwrap_or_default();
-    let candidate = |stem: &str| {
+    let extension = ext.clone();
+    let candidate = move |stem: &str| {
         let file = if ext.len() > 200 {
             bounded_name(stem, &ext, 240)
         } else {
@@ -644,18 +659,15 @@ pub fn handle_file_collision_with_reserved(
         };
         dir.join(file)
     };
-    let first = candidate(name);
-    if available(&first) {
-        return first;
-    }
-    for attempt in collision_attempts(name, stream) {
-        let path = candidate(&valid_file_name(&attempt, "_", true));
-        if available(&path) {
-            return path;
-        }
-    }
-    let mut count = 1usize;
-    loop {
+    let first = if original_path.file_name().is_none_or(|n| n.len() <= 240) {
+        original_path.to_path_buf()
+    } else {
+        candidate(name)
+    };
+    let variants = std::iter::once_with(move || collision_attempts(name, stream))
+        .flatten()
+        .map(move |stem| candidate(&valid_file_name(&stem, "_", true)));
+    let copies = (1usize..).map(move |count| {
         // Preserve repeated copy suffixes while they fit. Bound the suffix
         // itself even if a large batch reserves the same output name.
         let suffix = if count <= 240 / ".copy".len() {
@@ -663,12 +675,9 @@ pub fn handle_file_collision_with_reserved(
         } else {
             format!(".copy{count}")
         };
-        let path = dir.join(bounded_name(name, &format!("{suffix}{ext}"), 240));
-        if available(&path) {
-            return path;
-        }
-        count += 1;
-    }
+        dir.join(bounded_name(name, &format!("{suffix}{extension}"), 240))
+    });
+    std::iter::once(first).chain(variants).chain(copies)
 }
 
 pub(crate) fn apply_keep_filters_to_group(

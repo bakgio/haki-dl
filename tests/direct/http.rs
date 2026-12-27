@@ -428,6 +428,56 @@ async fn cleanup_preserves_preexisting_and_concurrently_created_files() -> Resul
 }
 
 #[tokio::test]
+async fn waiting_is_reported_before_sleep_and_can_be_cancelled() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let token = CancellationToken::new();
+    let request = DownloadRequest::new("unused.mpd")
+        .with_options(DownloadOptions {
+            task_start_at: Some(haki_dl::TaskStartAt::new("20991201000000".into())),
+            ..local_options(dir.path())?
+        })
+        .with_cancellation_token(token.clone())
+        .with_progress_callback(ProgressCallback::new(move |event| {
+            if matches!(event, ProgressEvent::TaskStartDelay { .. }) {
+                token.cancel();
+            }
+            Ok(())
+        }));
+    assert!(matches!(complete(request).await, Err(Error::UserCancelled)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn changing_split_entities_are_rejected_before_publication() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/seg", listener.local_addr()?);
+    let list = temp.path().join("stream.m3u8");
+    std::fs::write(
+        &list,
+        format!("#EXTM3U\n#EXTINF:1,\n{url}\n#EXT-X-ENDLIST\n"),
+    )?;
+    let server = tokio::spawn(async move {
+        let (mut probe, head) = accept(&listener).await?;
+        assert!(head.starts_with("head "));
+        probe.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10485770\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").await?;
+        let (mut part, get) = accept(&listener).await?;
+        assert!(get.contains("if-range: \"v1\""));
+        part.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 10485760\r\nContent-Range: bytes 0-10485759/10485770\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n").await
+    });
+    let result = complete(
+        DownloadRequest::new(list.to_string_lossy()).with_options(local_options(temp.path())?),
+    )
+    .await;
+    assert!(
+        matches!(result,Err(Error::Http{ref message}) if message.contains("split resource changed")),
+        "{result:?}"
+    );
+    server.await.map_err(|_| Error::http("split server"))??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn ranged_segments_require_the_declared_extent_before_publication() -> Result<()> {
     use haki_dl::{MediaSegment, SegmentDownloader, SpeedState};
     use std::sync::{Arc, Mutex};
@@ -447,6 +497,8 @@ async fn ranged_segments_require_the_declared_extent_before_publication() -> Res
         ("bytes 2-4/5", "abcd", false),
         ("bytes 2-4/5", "abc", true),
     ] {
+        let limited = Arc::new(Mutex::new(SpeedState::new(Some(2))));
+        let speed = if valid { &limited } else { &speed };
         let serve = async {
             let (mut socket, request) = accept(&listener).await?;
             assert!(request.contains("range: bytes=2-4"));
@@ -463,7 +515,7 @@ async fn ranged_segments_require_the_declared_extent_before_publication() -> Res
                 .download_segment(
                     &segment,
                     &output,
-                    &speed,
+                    speed,
                     &Default::default(),
                     &local_options(temp.path())?,
                     &mut events,
@@ -471,7 +523,11 @@ async fn ranged_segments_require_the_declared_extent_before_publication() -> Res
                 )
                 .await
         };
+        let started = std::time::Instant::now();
         let (served, result) = tokio::join!(serve, fetch);
+        if valid {
+            assert!(started.elapsed() >= Duration::from_millis(1450));
+        }
         served?;
         assert_eq!(result.is_ok(), valid);
         assert_eq!(temp.path().join("part.ts").exists(), valid);

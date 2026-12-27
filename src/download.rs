@@ -41,6 +41,8 @@ pub(crate) struct DownloadEventEmitter {
     callback: Option<ProgressCallback>,
     shared_events: Option<Arc<Mutex<Vec<ProgressEvent>>>>,
     retry_attempt: u32,
+    live_events: Option<tokio::sync::mpsc::Sender<ProgressEvent>>,
+    split: Option<Arc<SplitPlan>>,
 }
 
 impl DownloadEventEmitter {
@@ -51,6 +53,8 @@ impl DownloadEventEmitter {
             recovery: None,
             shared_events: None,
             retry_attempt: 0,
+            live_events: None,
+            split: None,
         }
     }
 
@@ -65,7 +69,9 @@ impl DownloadEventEmitter {
             live_timeout: self.live_timeout,
             recovery: self.recovery.clone(),
             shared_events: Some(shared_events),
+            live_events: self.live_events.clone(),
             retry_attempt: self.retry_attempt,
+            split: self.split.clone(),
         }
     }
 
@@ -73,7 +79,21 @@ impl DownloadEventEmitter {
         self.shared_events.is_some()
     }
 
-    fn push(&self, events: &mut Vec<ProgressEvent>, event: ProgressEvent) -> Result<()> {
+    pub(crate) fn queued(
+        timeout: Duration,
+        sender: tokio::sync::mpsc::Sender<ProgressEvent>,
+    ) -> Self {
+        Self {
+            live_timeout: Some(timeout),
+            live_events: Some(sender),
+            ..Self::default()
+        }
+    }
+
+    async fn push(&self, events: &mut Vec<ProgressEvent>, event: ProgressEvent) -> Result<()> {
+        if let Some(tx) = &self.live_events {
+            return tx.send(event).await.map_err(|_| Error::UserCancelled);
+        }
         if let Some(callback) = &self.callback {
             callback.emit(&event)?;
             if !matches!(event, ProgressEvent::ExtraLog { .. }) {
@@ -186,9 +206,45 @@ enum ThreadMode {
     Concurrent(usize),
 }
 
+/// One cumulative byte budget per stream, including overlapping live refreshes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Pacer(Arc<Mutex<Option<tokio::time::Instant>>>);
+
+impl Pacer {
+    pub(crate) async fn wait(&self, bytes: usize, rate: u64) -> Result<()> {
+        if rate == 0 || rate == u64::MAX {
+            return Ok(());
+        }
+        let cost = Duration::try_from_secs_f64(bytes as f64 / rate as f64)
+            .map_err(|_| Error::config("invalid speed limit"))?;
+        let deadline = {
+            let mut next = self
+                .0
+                .lock()
+                .map_err(|_| Error::http("speed budget interrupted"))?;
+            let now = tokio::time::Instant::now();
+            // Absorb timer rounding between adjacent chunks without granting
+            // a burst of saved bandwidth after a long idle period.
+            let start = next
+                .filter(|&t| now.saturating_duration_since(t) < Duration::from_millis(5))
+                .unwrap_or(now);
+            let at = start
+                .checked_add(cost)
+                .ok_or_else(|| Error::config("speed budget overflow"))?;
+            *next = Some(at);
+            at
+        };
+        if deadline > tokio::time::Instant::now() {
+            tokio::time::sleep_until(deadline).await;
+        }
+        Ok(())
+    }
+}
+
 /// Compatibility speed and low-speed state.
 #[derive(Debug)]
 pub struct SpeedState {
+    pacer: Pacer,
     speed_limit: u64,
     downloaded_window: u64,
     total_downloaded: u64,
@@ -200,6 +256,7 @@ pub struct SpeedState {
 impl Default for SpeedState {
     fn default() -> Self {
         Self {
+            pacer: Pacer::default(),
             speed_limit: u64::MAX,
             downloaded_window: 0,
             total_downloaded: 0,
@@ -329,13 +386,15 @@ impl SegmentDownloader {
         emitter: &DownloadEventEmitter,
     ) -> Result<SegmentDownloadResult> {
         let segment_index = u64_from_i64(segment.index);
-        emitter.push(
-            events,
-            ProgressEvent::SegmentStarted {
-                stream_id: stream_id.to_string(),
-                segment_index,
-            },
-        )?;
+        emitter
+            .push(
+                events,
+                ProgressEvent::SegmentStarted {
+                    stream_id: stream_id.to_string(),
+                    segment_index,
+                },
+            )
+            .await?;
         let final_path = remove_tmp_extension(save_path);
         if let Ok(metadata) = tokio::fs::metadata(&final_path).await
             && metadata.is_file()
@@ -350,13 +409,15 @@ impl SegmentDownloader {
                 gzip_header: false,
                 skipped_existing: true,
             };
-            emitter.push(
-                events,
-                ProgressEvent::SegmentFinished {
-                    stream_id: stream_id.to_string(),
-                    segment_index,
-                },
-            )?;
+            emitter
+                .push(
+                    events,
+                    ProgressEvent::SegmentFinished {
+                        stream_id: stream_id.to_string(),
+                        segment_index,
+                    },
+                )
+                .await?;
             return Ok(result);
         }
         let dec_path = decrypted_path(&final_path);
@@ -373,13 +434,15 @@ impl SegmentDownloader {
                 gzip_header: false,
                 skipped_existing: true,
             };
-            emitter.push(
-                events,
-                ProgressEvent::SegmentFinished {
-                    stream_id: stream_id.to_string(),
-                    segment_index,
-                },
-            )?;
+            emitter
+                .push(
+                    events,
+                    ProgressEvent::SegmentFinished {
+                        stream_id: stream_id.to_string(),
+                        segment_index,
+                    },
+                )
+                .await?;
             return Ok(result);
         }
 
@@ -447,13 +510,15 @@ impl SegmentDownloader {
                     if result.actual_file_path != final_path {
                         finalize_segment_file(&mut result, &final_path).await?;
                     }
-                    emitter.push(
-                        events,
-                        ProgressEvent::SegmentFinished {
-                            stream_id: stream_id.to_string(),
-                            segment_index,
-                        },
-                    )?;
+                    emitter
+                        .push(
+                            events,
+                            ProgressEvent::SegmentFinished {
+                                stream_id: stream_id.to_string(),
+                                segment_index,
+                            },
+                        )
+                        .await?;
                     return Ok(result);
                 }
                 Err(Error::UserCancelled) => return Err(Error::UserCancelled),
@@ -465,34 +530,41 @@ impl SegmentDownloader {
                         &error,
                         &segment.url,
                         false,
-                    )?;
-                    emitter.push(
-                        events,
-                        ProgressEvent::Log {
-                            level: LogLevel::Debug,
-                            message: format!(
-                                "{} retryCount: {remaining_retries}",
-                                redact_secrets(&download_error_message(&error))
-                            ),
-                        },
-                    )?;
-                    emitter.push(
-                        events,
-                        ProgressEvent::Log {
-                            level: LogLevel::Debug,
-                            message: redact_secrets(&format!("{} {}", segment.url, error)),
-                        },
-                    )?;
+                    )
+                    .await?;
+                    emitter
+                        .push(
+                            events,
+                            ProgressEvent::Log {
+                                level: LogLevel::Debug,
+                                message: format!(
+                                    "{} retryCount: {remaining_retries}",
+                                    redact_secrets(&download_error_message(&error))
+                                ),
+                            },
+                        )
+                        .await?;
+                    emitter
+                        .push(
+                            events,
+                            ProgressEvent::Log {
+                                level: LogLevel::Debug,
+                                message: redact_secrets(&format!("{} {}", segment.url, error)),
+                            },
+                        )
+                        .await?;
                     remaining_retries = remaining_retries.saturating_sub(1).max(0);
                     retry_attempt = retry_attempt.saturating_add(1);
-                    emitter.push(
-                        events,
-                        ProgressEvent::SegmentRetry {
-                            stream_id: stream_id.to_string(),
-                            segment_index,
-                            retry_attempt,
-                        },
-                    )?;
+                    emitter
+                        .push(
+                            events,
+                            ProgressEvent::SegmentRetry {
+                                stream_id: stream_id.to_string(),
+                                segment_index,
+                                retry_attempt,
+                            },
+                        )
+                        .await?;
                     tokio::time::sleep(Duration::from_millis(if delayed_404 { 300 } else { 1000 }))
                         .await;
                     if delayed_404
@@ -504,7 +576,7 @@ impl SegmentDownloader {
                     }
                 }
                 Err(error) => {
-                    push_retry_extra_logs(emitter, events, 0, &error, &segment.url, true)?;
+                    push_retry_extra_logs(emitter, events, 0, &error, &segment.url, true).await?;
                     return Err(error);
                 }
             }
@@ -527,13 +599,15 @@ impl SegmentDownloader {
         if let Some(parent) = save_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        emitter.push(
-            events,
-            ProgressEvent::Log {
-                level: LogLevel::Debug,
-                message: format_segment_fetch_debug_message(segment, headers)?,
-            },
-        )?;
+        emitter
+            .push(
+                events,
+                ProgressEvent::Log {
+                    level: LogLevel::Debug,
+                    message: format_segment_fetch_debug_message(segment, headers)?,
+                },
+            )
+            .await?;
         if segment.url.starts_with("file:") {
             return copy_file_uri(segment, save_path, speed, stream_id, events, emitter).await;
         }
@@ -589,6 +663,19 @@ impl SegmentDownloader {
         )
         .await
     }
+}
+
+#[derive(Clone, Copy)]
+struct GroupContext<'a> {
+    task_id: usize,
+    dir_prefix: &'a Path,
+    save_dir: &'a Path,
+    options: &'a DownloadOptions,
+    headers: &'a BTreeMap<String, String>,
+    force_first_media_probe: bool,
+    http_client: &'a ReqwestClient,
+    emitter: &'a DownloadEventEmitter,
+    hooks: &'a DownloadHooks,
 }
 
 /// Coordinates stream-level downloads.
@@ -712,7 +799,7 @@ impl DownloadScheduler {
 
         let mut results = Vec::new();
         let mut events = Vec::new();
-        if let Err(error) = emit_stream_tasks(streams, &mut events, &emitter) {
+        if let Err(error) = emit_stream_tasks(streams, &mut events, &emitter).await {
             return (Err(error), events);
         }
         for (task_id, stream) in streams.iter().enumerate() {
@@ -755,7 +842,7 @@ impl DownloadScheduler {
     ) -> Result<StreamDownloadResult> {
         let http_client = http_client(options).await?;
         let emitter = DownloadEventEmitter::default();
-        emit_stream_tasks(std::slice::from_ref(stream), events, &emitter)?;
+        emit_stream_tasks(std::slice::from_ref(stream), events, &emitter).await?;
         self.download_stream_with_http_client(
             stream,
             task_id,
@@ -835,37 +922,22 @@ impl DownloadScheduler {
             Vec::new()
         };
         let mut groups = groups.iter();
+        let context = GroupContext {
+            task_id,
+            dir_prefix,
+            save_dir,
+            options,
+            headers,
+            force_first_media_probe,
+            http_client,
+            emitter,
+            hooks,
+        };
         let mut result = self
-            .download_group(
-                groups.next().unwrap_or(stream),
-                task_id,
-                dir_prefix,
-                save_dir,
-                options,
-                headers,
-                force_first_media_probe,
-                events,
-                http_client,
-                emitter,
-                hooks,
-            )
+            .download_group(groups.next().unwrap_or(stream), context, events)
             .await?;
         for group in groups {
-            let next = self
-                .download_group(
-                    group,
-                    task_id,
-                    dir_prefix,
-                    save_dir,
-                    options,
-                    headers,
-                    force_first_media_probe,
-                    events,
-                    http_client,
-                    emitter,
-                    hooks,
-                )
-                .await?;
+            let next = self.download_group(group, context, events).await?;
             result.files.extend(next.files);
             if result.media_infos.is_empty() {
                 result.media_infos = next.media_infos;
@@ -874,30 +946,36 @@ impl DownloadScheduler {
         Ok(result)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn download_group(
         &self,
         stream: &Stream,
-        task_id: usize,
-        dir_prefix: &Path,
-        save_dir: &Path,
-        options: &DownloadOptions,
-        headers: &BTreeMap<String, String>,
-        force_first_media_probe: bool,
+        context: GroupContext<'_>,
         events: &mut Vec<ProgressEvent>,
-        http_client: &ReqwestClient,
-        emitter: &DownloadEventEmitter,
-        hooks: &DownloadHooks,
     ) -> Result<StreamDownloadResult> {
+        let GroupContext {
+            task_id,
+            dir_prefix,
+            save_dir,
+            options,
+            headers,
+            force_first_media_probe,
+            http_client,
+            emitter,
+            hooks,
+        } = context;
         let stream_id = stream_identifier(stream, task_id);
-        let speed = Arc::new(Mutex::new(SpeedState::new(options.max_speed)));
+        let mut counters = SpeedState::new(options.max_speed);
+        if let Some(recovery) = &hooks.recovery {
+            counters.pacer = recovery.for_task(task_id, options.thread_count).pacer;
+        }
+        let speed = Arc::new(Mutex::new(counters));
         let mut files = Vec::new();
         let mut segment_results = Vec::new();
         let mut media_infos = Vec::new();
         let mut media_info_read = false;
         let mut completed = 0_u64;
         let mut segments = media_segments(stream);
-        let mut large_single_file_split = false;
+        let mut plan = None;
         if segments.len() == 1
             && hooks.recovery.is_none()
             && !stream
@@ -908,34 +986,30 @@ impl DownloadScheduler {
             let segment = segments
                 .first()
                 .ok_or_else(|| Error::protocol("stream segment list is empty"))?;
-            if segment.url.starts_with("file:") {
-                emitter.push(
-                    events,
-                    ProgressEvent::Log {
-                        level: LogLevel::Debug,
-                        message: "The 'file' scheme is not supported.".to_string(),
-                    },
-                )?;
-            }
-            if let Some(split) =
+            if let Some((split, identity)) =
                 split_large_single_file_with_http_client(segment, headers, http_client).await?
             {
                 segments = split;
-                large_single_file_split = true;
-                emitter.push(
-                    events,
-                    ProgressEvent::Warning {
-                        message: "The entire file has been cut into small segments to accelerate"
-                            .to_string(),
-                    },
-                )?;
-                if options.mp4_real_time_decryption {
-                    emitter.push(
+                plan = Some(Arc::new(identity));
+                emitter
+                    .push(
                         events,
                         ProgressEvent::Warning {
-                            message: "Real-time decryption has been disabled".to_string(),
+                            message:
+                                "The entire file has been cut into small segments to accelerate"
+                                    .to_string(),
                         },
-                    )?;
+                    )
+                    .await?;
+                if options.mp4_real_time_decryption {
+                    emitter
+                        .push(
+                            events,
+                            ProgressEvent::Warning {
+                                message: "Real-time decryption has been disabled".to_string(),
+                            },
+                        )
+                        .await?;
                 }
             }
         }
@@ -944,18 +1018,20 @@ impl DownloadScheduler {
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_default();
-        emitter.push(
-            events,
-            ProgressEvent::Log {
-                level: LogLevel::Debug,
-                message: format!(
-                    "dirName: {dir_name}; tmpDir: {}; saveDir: {}; saveName: {}",
-                    temp_dir.display(),
-                    save_dir.display(),
-                    options.save_name.as_deref().unwrap_or_default()
-                ),
-            },
-        )?;
+        emitter
+            .push(
+                events,
+                ProgressEvent::Log {
+                    level: LogLevel::Debug,
+                    message: format!(
+                        "dirName: {dir_name}; tmpDir: {}; saveDir: {}; saveName: {}",
+                        temp_dir.display(),
+                        save_dir.display(),
+                        options.save_name.as_deref().unwrap_or_default()
+                    ),
+                },
+            )
+            .await?;
         tokio::fs::create_dir_all(&temp_dir).await?;
         tokio::fs::create_dir_all(save_dir).await?;
         let total_segments = segments.len().saturating_add(usize::from(
@@ -970,7 +1046,7 @@ impl DownloadScheduler {
         } else {
             total_segments
         };
-        let policy = merge_policy_for_stream(stream, large_single_file_split, false);
+        let policy = merge_policy_for_stream(stream, plan.is_some(), false);
         let hooks = if policy.disable_real_time_decryption {
             DownloadHooks {
                 recovery: hooks.recovery.clone(),
@@ -981,25 +1057,29 @@ impl DownloadScheduler {
         };
         let mut missing_later_segments = 0_usize;
         if !is_live_record_stream(stream, options) {
-            emitter.push(
-                events,
-                ProgressEvent::Log {
-                    level: LogLevel::Info,
-                    message: format!("Start downloading...{}", stream_download_label(stream)),
-                },
-            )?;
+            emitter
+                .push(
+                    events,
+                    ProgressEvent::Log {
+                        level: LogLevel::Info,
+                        message: format!("Start downloading...{}", stream_download_label(stream)),
+                    },
+                )
+                .await?;
         }
         let hook_stream = hooks
             .segment_completed
             .as_ref()
             .map(|_| Arc::new(stream.clone()));
         if let Some(message) = automatic_binary_merge_warning(stream, options) {
-            emitter.push(
-                events,
-                ProgressEvent::Warning {
-                    message: message.to_string(),
-                },
-            )?;
+            emitter
+                .push(
+                    events,
+                    ProgressEvent::Warning {
+                        message: message.to_string(),
+                    },
+                )
+                .await?;
         }
         push_stream_progress(
             events,
@@ -1008,19 +1088,22 @@ impl DownloadScheduler {
             completed,
             initial_total_segments,
             emitter,
-        )?;
+        )
+        .await?;
         if let Some(init) = stream
             .playlist
             .as_ref()
             .and_then(|playlist| playlist.media_init.as_ref())
         {
-            emitter.push(
-                events,
-                ProgressEvent::SegmentQueued {
-                    stream_id: stream_id.clone(),
-                    segment_index: 0,
-                },
-            )?;
+            emitter
+                .push(
+                    events,
+                    ProgressEvent::SegmentQueued {
+                        stream_id: stream_id.clone(),
+                        segment_index: 0,
+                    },
+                )
+                .await?;
             let slot = hooks
                 .recovery
                 .as_ref()
@@ -1065,7 +1148,8 @@ impl DownloadScheduler {
                     )
                     .await?,
                     emitter,
-                )?;
+                )
+                .await?;
             }
             probe_and_log_media_info_once(
                 &mut media_infos,
@@ -1087,7 +1171,8 @@ impl DownloadScheduler {
                 completed,
                 total_segments,
                 emitter,
-            )?;
+            )
+            .await?;
         }
         let pad_width = segments.len().to_string().len();
         let has_init = stream
@@ -1097,6 +1182,7 @@ impl DownloadScheduler {
             .is_some();
         let init_file_path = files.first().cloned().filter(|_| has_init);
         let mut media_emitter = emitter.clone();
+        media_emitter.split = plan;
         media_emitter.recovery = hooks
             .recovery
             .as_ref()
@@ -1144,7 +1230,8 @@ impl DownloadScheduler {
                     )
                     .await?,
                     emitter,
-                )?;
+                )
+                .await?;
             }
             probe_and_log_media_info_once(
                 &mut media_infos,
@@ -1166,7 +1253,8 @@ impl DownloadScheduler {
                 completed,
                 total_segments,
                 emitter,
-            )?;
+            )
+            .await?;
         }
         let mode = if live_queue {
             // Reserve room for fresh media while a failed segment sleeps.
@@ -1198,12 +1286,14 @@ impl DownloadScheduler {
                         Ok(result) => result,
                         Err(error) if should_collect_later_segment_error(&error) => {
                             missing_later_segments = missing_later_segments.saturating_add(1);
-                            emitter.push(
-                                events,
-                                ProgressEvent::Warning {
-                                    message: download_error_message(&error),
-                                },
-                            )?;
+                            emitter
+                                .push(
+                                    events,
+                                    ProgressEvent::Warning {
+                                        message: download_error_message(&error),
+                                    },
+                                )
+                                .await?;
                             continue;
                         }
                         Err(error) => return Err(error),
@@ -1225,7 +1315,8 @@ impl DownloadScheduler {
                                 )
                                 .await?,
                                 emitter,
-                            )?;
+                            )
+                            .await?;
                         }
                         files.push(result.actual_file_path.clone());
                         completed += 1;
@@ -1236,7 +1327,8 @@ impl DownloadScheduler {
                             completed,
                             total_segments,
                             emitter,
-                        )?;
+                        )
+                        .await?;
                     }
                     segment_results.push(result);
                 }
@@ -1298,8 +1390,14 @@ impl DownloadScheduler {
             events,
             handle_stream_completed(&hooks, stream_id.clone()).await?,
             emitter,
-        )?;
-        let output_path = planned_output_path(save_dir, stream, task_id, options);
+        )
+        .await?;
+        let candidate = output_candidate(save_dir, stream, task_id, options);
+        let output_path = if hooks.recovery.is_some() {
+            candidate
+        } else {
+            crate::selection::available_output(&candidate, stream, &Default::default()).await?
+        };
         Ok(StreamDownloadResult {
             stream_id,
             temp_dir,
@@ -1327,13 +1425,15 @@ impl DownloadScheduler {
         http_client: &ReqwestClient,
         emitter: &DownloadEventEmitter,
     ) -> Result<SegmentDownloadResult> {
-        emitter.push(
-            events,
-            ProgressEvent::SegmentQueued {
-                stream_id: stream_id.to_string(),
-                segment_index: u64_from_i64(segment.index),
-            },
-        )?;
+        emitter
+            .push(
+                events,
+                ProgressEvent::SegmentQueued {
+                    stream_id: stream_id.to_string(),
+                    segment_index: u64_from_i64(segment.index),
+                },
+            )
+            .await?;
         let extension = stream.extension.as_deref().unwrap_or("clip");
         let path = temp_dir.join(format!(
             "{:0width$}.{extension}.tmp",
@@ -1384,7 +1484,11 @@ impl DownloadScheduler {
         let mut downloaded = Vec::new();
         let mut missing = 0_usize;
         // Refill a freed slot immediately, preserving manifest order at merge time.
-        let stream = Arc::new(stream.clone());
+        let extension = Arc::<str>::from(stream.extension.as_deref().unwrap_or("clip"));
+        let stream = hooks
+            .segment_completed
+            .as_ref()
+            .map(|_| Arc::new(stream.clone()));
         let headers = Arc::new(headers.clone());
         let options = Arc::new(options.clone());
         let mut handles = tokio::task::JoinSet::new();
@@ -1399,6 +1503,7 @@ impl DownloadScheduler {
                 let segment = segment.clone();
                 let temp_dir = temp_dir.to_path_buf();
                 let stream = stream.clone();
+                let extension = extension.clone();
                 let speed = Arc::clone(speed);
                 let headers = Arc::clone(&headers);
                 let options = Arc::clone(&options);
@@ -1407,16 +1512,17 @@ impl DownloadScheduler {
                 let hooks = hooks.clone();
                 let init_file_path = init_file_path.map(Path::to_path_buf);
                 let stream_id = stream_id.to_string();
-                concurrent_emitter.push(
-                    events,
-                    ProgressEvent::SegmentQueued {
-                        stream_id: stream_id.clone(),
-                        segment_index: u64_from_i64(segment.index),
-                    },
-                )?;
+                concurrent_emitter
+                    .push(
+                        events,
+                        ProgressEvent::SegmentQueued {
+                            stream_id: stream_id.clone(),
+                            segment_index: u64_from_i64(segment.index),
+                        },
+                    )
+                    .await?;
                 handles.spawn(async move {
                     let mut local_events = Vec::new();
-                    let extension = stream.extension.as_deref().unwrap_or("clip");
                     let path = temp_dir.join(format!(
                         "{:0width$}.{extension}.tmp",
                         segment.index,
@@ -1435,13 +1541,15 @@ impl DownloadScheduler {
                             &emitter,
                         )
                         .await?;
-                    if result.success() && hooks.segment_completed.is_some() {
+                    if result.success()
+                        && let Some(stream) = stream
+                    {
                         emit_hook_events(
                             &mut local_events,
                             handle_segment_completed(
                                 &hooks,
                                 SegmentCompletedContext {
-                                    stream: Arc::clone(&stream),
+                                    stream,
                                     segment,
                                     actual_file_path: result.actual_file_path.clone(),
                                     init_file_path,
@@ -1451,7 +1559,8 @@ impl DownloadScheduler {
                             )
                             .await?,
                             &emitter,
-                        )?;
+                        )
+                        .await?;
                     }
                     Ok::<_, Error>((order, result))
                 });
@@ -1472,23 +1581,28 @@ impl DownloadScheduler {
                         completed,
                         total_segments,
                         &concurrent_emitter,
-                    )?;
+                    )
+                    .await?;
                 }
                 Ok(Err(Error::Live { message }))
                     if emitter.recovery.is_some() && message == EXPIRED_MEDIA =>
                 {
-                    concurrent_emitter.push(events, ProgressEvent::Warning { message })?;
+                    concurrent_emitter
+                        .push(events, ProgressEvent::Warning { message })
+                        .await?;
                 }
                 Ok(Err(error))
                     if emitter.recovery.is_none() && should_collect_later_segment_error(&error) =>
                 {
                     missing = missing.saturating_add(1);
-                    concurrent_emitter.push(
-                        events,
-                        ProgressEvent::Warning {
-                            message: download_error_message(&error),
-                        },
-                    )?;
+                    concurrent_emitter
+                        .push(
+                            events,
+                            ProgressEvent::Warning {
+                                message: download_error_message(&error),
+                            },
+                        )
+                        .await?;
                 }
                 Ok(Err(error)) => return Err(error),
                 Err(_) => return Err(Error::http("download worker failed")),
@@ -1520,7 +1634,7 @@ impl DownloadScheduler {
         let shared_events = Arc::new(Mutex::new(Vec::new()));
         let concurrent_emitter = emitter.with_shared_events(Arc::clone(&shared_events));
         let mut initial = Vec::new();
-        if let Err(error) = emit_stream_tasks(streams, &mut initial, emitter) {
+        if let Err(error) = emit_stream_tasks(streams, &mut initial, emitter).await {
             return (Err(error), Vec::new());
         }
         let mut handles = tokio::task::JoinSet::new();
@@ -1613,13 +1727,13 @@ async fn handle_stream_completed(
     }
 }
 
-fn emit_hook_events(
+async fn emit_hook_events(
     events: &mut Vec<ProgressEvent>,
     hook_events: Vec<ProgressEvent>,
     emitter: &DownloadEventEmitter,
 ) -> Result<()> {
     for event in hook_events {
-        emitter.push(events, event)?;
+        emitter.push(events, event).await?;
     }
     Ok(())
 }
@@ -1791,6 +1905,18 @@ pub fn planned_output_path(
     task_id: usize,
     options: &DownloadOptions,
 ) -> PathBuf {
+    handle_file_collision(
+        &output_candidate(save_dir, stream, task_id, options),
+        stream,
+    )
+}
+
+pub(crate) fn output_candidate(
+    save_dir: &Path,
+    stream: &Stream,
+    task_id: usize,
+    options: &DownloadOptions,
+) -> PathBuf {
     let dir_name = format!(
         "{task_id}_{}_{}_{}_{}",
         valid_file_name(stream.group_id.as_deref().unwrap_or_default(), "-", false),
@@ -1816,12 +1942,11 @@ pub fn planned_output_path(
     } else {
         dir_name
     };
-    let output = save_dir.join(format!(
+    save_dir.join(format!(
         "{}{}",
         valid_file_name(&save_name, "_", false),
         stream_output_extension(stream, options)
-    ));
-    handle_file_collision(&output, stream)
+    ))
 }
 
 /// Computes automatic binary merge and related flags from stream metadata.
@@ -1937,24 +2062,28 @@ pub async fn split_large_single_file(
     options: &DownloadOptions,
 ) -> Result<Option<Vec<MediaSegment>>> {
     let http_client = http_client(options).await?;
-    split_large_single_file_with_http_client(segment, headers, &http_client).await
+    Ok(
+        split_large_single_file_with_http_client(segment, headers, &http_client)
+            .await?
+            .map(|(parts, _)| parts),
+    )
 }
 
 async fn split_large_single_file_with_http_client(
     segment: &MediaSegment,
     headers: &BTreeMap<String, String>,
     http_client: &ReqwestClient,
-) -> Result<Option<Vec<MediaSegment>>> {
-    if segment.start_range.is_some() {
+) -> Result<Option<(Vec<MediaSegment>, SplitPlan)>> {
+    if segment.start_range.is_some()
+        || segment.expected_length.is_some()
+        || !(segment.url.starts_with("http://") || segment.url.starts_with("https://"))
+    {
         return Ok(None);
     }
-    if !(segment.url.starts_with("http://") || segment.url.starts_with("https://")) {
-        return Ok(None);
-    }
-    let Some(size) = probe_split_file_size(segment, headers, http_client).await? else {
+    let Some(plan) = probe_split_file(segment, headers, http_client).await else {
         return Ok(None);
     };
-    Ok(split_large_single_file_by_size(segment, size))
+    Ok(split_large_single_file_by_size(segment, plan.size).map(|parts| (parts, plan)))
 }
 
 /// Deletes raw files and empty directories after successful workflows.
@@ -2030,7 +2159,8 @@ async fn copy_local_file(
         expected,
         Some(expected),
         emitter,
-    )?;
+    )
+    .await?;
     let result = SegmentDownloadResult {
         actual_file_path: save_path.to_path_buf(),
         response_content_length: None,
@@ -2104,6 +2234,11 @@ async fn download_http(
         if let Some(range) = range_header(segment)? {
             request = request.header("Range", &range);
         }
+        if let Some(plan) = &emitter.split {
+            request = request
+                .header(reqwest::header::IF_RANGE, &plan.tag)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        }
         let response = if let Some(limit) = retry_header_limit.or(read_limit) {
             tokio::time::timeout(limit, request.send())
                 .await
@@ -2121,26 +2256,30 @@ async fn download_http(
         {
             let redirected = resolve_redirect(&current_url, location);
             if redirected != current_url {
-                emitter.push(
-                    events,
-                    ProgressEvent::Log {
-                        level: LogLevel::Debug,
-                        message: format_header_map(response.headers()),
-                    },
-                )?;
+                emitter
+                    .push(
+                        events,
+                        ProgressEvent::Log {
+                            level: LogLevel::Debug,
+                            message: format_header_map(response.headers()),
+                        },
+                    )
+                    .await?;
                 crate::http::redirect_headers(headers, &current_url, &redirected, &mut redirects)?;
                 current_url = redirected;
-                emitter.push(
-                    events,
-                    ProgressEvent::Log {
-                        level: LogLevel::Debug,
-                        message: format_segment_fetch_debug_message_for_url(
-                            segment,
-                            &current_url,
-                            headers,
-                        )?,
-                    },
-                )?;
+                emitter
+                    .push(
+                        events,
+                        ProgressEvent::Log {
+                            level: LogLevel::Debug,
+                            message: format_segment_fetch_debug_message_for_url(
+                                segment,
+                                &current_url,
+                                headers,
+                            )?,
+                        },
+                    )
+                    .await?;
                 continue;
             }
         }
@@ -2149,6 +2288,14 @@ async fn download_http(
                 "HTTP status {status} for {}",
                 redact_fetch_value(&current_url)
             )));
+        }
+        if let Some(plan) = &emitter.split
+            && (crate::transfer::strong_tag(&response) != Some(plan.tag.as_str())
+                || crate::transfer::extent(&response)
+                    .is_none_or(|(_, _, size)| size != plan.size as u64)
+                || response.status() != 206)
+        {
+            return Err(Error::http("split resource changed during download"));
         }
         let expected =
             crate::transfer::check_response(&response, segment.start_range, segment.stop_range())?;
@@ -2173,52 +2320,70 @@ async fn download_http(
             guard.total_downloaded = guard.total_downloaded.saturating_add(staging.offset);
             attempt.credited = staging.offset;
         }
+        let (pacer, rate) = {
+            let guard = speed
+                .lock()
+                .map_err(|_| Error::http("speed state lock failed"))?;
+            (guard.pacer.clone(), guard.speed_limit)
+        };
         let mut read_started = Instant::now();
-        loop {
-            let poll = read_limit.map_or(SEGMENT_READ_TIMEOUT, |d| {
-                d.saturating_sub(read_started.elapsed())
-                    .min(SEGMENT_READ_TIMEOUT)
-            });
-            let chunk = match tokio::time::timeout(poll, response.chunk()).await {
-                Ok(Ok(Some(chunk))) => chunk,
-                Ok(Ok(None)) => break,
-                Ok(Err(error)) => return Err(Error::http(error.without_url().to_string())),
-                Err(_) if read_limit.is_some_and(|d| read_started.elapsed() >= d) => {
-                    return Err(Error::http("live segment read stalled"));
-                }
-                Err(_) => {
-                    if should_cancel_for_low_speed(speed)? {
-                        push_low_speed_cancel_debug(events, emitter)?;
-                        return Err(Error::http("download speed too slow"));
+        let received = async {
+            loop {
+                let poll = read_limit.map_or(SEGMENT_READ_TIMEOUT, |d| {
+                    d.saturating_sub(read_started.elapsed())
+                        .min(SEGMENT_READ_TIMEOUT)
+                });
+                let chunk = match tokio::time::timeout(poll, response.chunk()).await {
+                    Ok(Ok(Some(chunk))) => chunk,
+                    Ok(Ok(None)) => break,
+                    Ok(Err(error)) => return Err(Error::http(error.without_url().to_string())),
+                    Err(_) if read_limit.is_some_and(|d| read_started.elapsed() >= d) => {
+                        return Err(Error::http("live segment read stalled"));
                     }
-                    continue;
+                    Err(_) => {
+                        if should_cancel_for_low_speed(speed)? {
+                            push_low_speed_cancel_debug(events, emitter).await?;
+                            return Err(Error::http("download speed too slow"));
+                        }
+                        continue;
+                    }
+                };
+                let size = chunk.len();
+                if size == 0 {
+                    break;
                 }
-            };
-            let size = chunk.len();
-            if size == 0 {
-                break;
+                pacer.wait(size, rate).await?;
+                output.write_all(&chunk).await?;
+                add_speed(speed, size as u64)?;
+                attempt.credited = attempt.credited.saturating_add(size as u64);
+                read_started = Instant::now();
+                if should_cancel_for_low_speed(speed)? {
+                    push_low_speed_cancel_debug(events, emitter).await?;
+                    return Err(Error::http("download speed too slow"));
+                }
+                push_segment_progress(
+                    events,
+                    stream_id,
+                    segment.index,
+                    speed,
+                    attempt.credited,
+                    response_content_length,
+                    emitter,
+                )
+                .await?;
             }
-            output.write_all(&chunk).await?;
-            add_speed(speed, size as u64)?;
-            attempt.credited = attempt.credited.saturating_add(size as u64);
-            enforce_speed_limit(speed).await?;
-            read_started = Instant::now();
-            if should_cancel_for_low_speed(speed)? {
-                push_low_speed_cancel_debug(events, emitter)?;
-                return Err(Error::http("download speed too slow"));
-            }
-            push_segment_progress(
-                events,
-                stream_id,
-                segment.index,
-                speed,
-                attempt.credited,
-                response_content_length,
-                emitter,
-            )?;
+            Ok::<(), Error>(())
         }
-        output.flush().await?;
+        .await;
+        let flushed = output.flush().await;
         drop(output);
+        if let Err(error) = received {
+            if flushed.is_ok() {
+                staging.interrupted().await;
+            }
+            return Err(error);
+        }
+        flushed?;
         let actual = tokio::fs::metadata(staging.path()?).await?.len();
         if response_content_length.is_some_and(|expected| actual != expected) {
             return Err(content_length_mismatch_error());
@@ -2245,17 +2410,19 @@ async fn download_http(
     }
 }
 
-fn push_low_speed_cancel_debug(
+async fn push_low_speed_cancel_debug(
     events: &mut Vec<ProgressEvent>,
     emitter: &DownloadEventEmitter,
 ) -> Result<()> {
-    emitter.push(
-        events,
-        ProgressEvent::Log {
-            level: LogLevel::Debug,
-            message: "Cancel...".to_string(),
-        },
-    )
+    emitter
+        .push(
+            events,
+            ProgressEvent::Log {
+                level: LogLevel::Debug,
+                message: "Cancel...".to_string(),
+            },
+        )
+        .await
 }
 
 fn content_length_mismatch_error() -> Error {
@@ -2283,7 +2450,7 @@ fn download_error_message(error: &Error) -> String {
     }
 }
 
-fn push_retry_extra_logs(
+async fn push_retry_extra_logs(
     emitter: &DownloadEventEmitter,
     events: &mut Vec<ProgressEvent>,
     retry_count: i32,
@@ -2300,7 +2467,7 @@ fn push_retry_extra_logs(
                 "Ah oh!\nRetryCount => {retry_count}\nException  => {error_message}\nUrl        => {url}",
             ),
         },
-    )?;
+    ).await?;
     if exhausted {
         emitter.push(
             events,
@@ -2309,7 +2476,7 @@ fn push_retry_extra_logs(
                     "The retry attempts have been exhausted and the download of this segment has failed.\nException  => {error_message}\nUrl        => {url}",
                 ),
             },
-        )?;
+        ).await?;
     }
     Ok(())
 }
@@ -2334,13 +2501,15 @@ async fn probe_and_log_media_info_once(
         return Ok(());
     }
     if options.log_level != LogLevel::Off {
-        emitter.push(
-            events,
-            ProgressEvent::MediaInfo {
-                stream_id: Some(stream_id.to_string()),
-                lines: infos.iter().map(media_info_console_label).collect(),
-            },
-        )?;
+        emitter
+            .push(
+                events,
+                ProgressEvent::MediaInfo {
+                    stream_id: Some(stream_id.to_string()),
+                    lines: infos.iter().map(media_info_console_label).collect(),
+                },
+            )
+            .await?;
     }
     *media_infos = infos;
     *media_info_read = true;
@@ -2359,31 +2528,37 @@ async fn push_download_protection_logs(
     bytes.truncate(size);
     let info = read_mp4_protection_info(&bytes);
     if let Some(scheme) = info.scheme {
-        emitter.push(
-            events,
-            ProgressEvent::DecryptProgress {
-                stream_id: Some(stream_id.to_string()),
-                message: format!("Type: {scheme}"),
-            },
-        )?;
+        emitter
+            .push(
+                events,
+                ProgressEvent::DecryptProgress {
+                    stream_id: Some(stream_id.to_string()),
+                    message: format!("Type: {scheme}"),
+                },
+            )
+            .await?;
     }
     for pssh in info.psshs {
-        emitter.push(
-            events,
-            ProgressEvent::DecryptProgress {
-                stream_id: Some(stream_id.to_string()),
-                message: format!("PSSH({}): {}", pssh_system_label(pssh.system), pssh.data),
-            },
-        )?;
+        emitter
+            .push(
+                events,
+                ProgressEvent::DecryptProgress {
+                    stream_id: Some(stream_id.to_string()),
+                    message: format!("PSSH({}): {}", pssh_system_label(pssh.system), pssh.data),
+                },
+            )
+            .await?;
     }
     if let Some(kid) = info.kid {
-        emitter.push(
-            events,
-            ProgressEvent::DecryptProgress {
-                stream_id: Some(stream_id.to_string()),
-                message: format!("KID: {kid}"),
-            },
-        )?;
+        emitter
+            .push(
+                events,
+                ProgressEvent::DecryptProgress {
+                    stream_id: Some(stream_id.to_string()),
+                    message: format!("KID: {kid}"),
+                },
+            )
+            .await?;
     }
     Ok(())
 }
@@ -2413,55 +2588,40 @@ async fn http_client(options: &DownloadOptions) -> Result<ReqwestClient> {
         .await
 }
 
-async fn probe_split_file_size(
+#[derive(Debug)]
+struct SplitPlan {
+    tag: String,
+    size: i64,
+}
+
+// A range-capable server without a strong validator is still usable via one GET.
+async fn probe_split_file(
     segment: &MediaSegment,
     headers: &BTreeMap<String, String>,
     client: &ReqwestClient,
-) -> Result<Option<i64>> {
-    let response = match client.head(&segment.url).send().await {
-        Ok(response) => response,
-        Err(_) => return Ok(None),
-    };
-    if !(200..=299).contains(&response.status().as_u16()) {
-        let _ = response.bytes().await;
-        return Ok(None);
-    }
-    if !response
-        .headers()
-        .get("Accept-Ranges")
-        .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"bytes"))
+) -> Option<SplitPlan> {
+    let response = apply_request_headers(client.head(&segment.url), headers)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .ok()?;
+    if response.status() != 200
+        || !response
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)?
+            .as_bytes()
+            .eq_ignore_ascii_case(b"bytes")
     {
-        let _ = response.bytes().await;
-        return Ok(None);
+        return None;
     }
-    let length = response
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|value| *value > 0);
-    let _ = response.bytes().await;
-    if let Some(length) = length {
-        return Ok(Some(length));
+    let size = i64::try_from(crate::transfer::length(&response)?).ok()?;
+    if size <= LARGE_SPLIT_SIZE {
+        return None;
     }
-    let mut request = client.head(&segment.url);
-    request = apply_request_headers(request, headers);
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(_) => return Ok(None),
-    };
-    if !(200..=299).contains(&response.status().as_u16()) {
-        let _ = response.bytes().await;
-        return Ok(None);
-    };
-    let length = response
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|value| *value > 0);
-    let _ = response.bytes().await;
-    Ok(length)
+    Some(SplitPlan {
+        tag: crate::transfer::strong_tag(&response)?.to_owned(),
+        size,
+    })
 }
 
 async fn repair_downloaded_file(result: &mut SegmentDownloadResult) -> Result<()> {
@@ -2499,7 +2659,7 @@ async fn finalize_segment_file(
     Ok(())
 }
 
-fn push_stream_progress(
+async fn push_stream_progress(
     events: &mut Vec<ProgressEvent>,
     stream_id: &str,
     speed: &Arc<Mutex<SpeedState>>,
@@ -2507,37 +2667,44 @@ fn push_stream_progress(
     total: usize,
     emitter: &DownloadEventEmitter,
 ) -> Result<()> {
-    let guard = speed
-        .lock()
-        .map_err(|_| Error::http("speed state lock failed"))?;
-    let downloaded = guard.total_downloaded();
-    let bytes_per_second = guard.display_bytes_per_second();
-    let low_speed_count = guard.low_speed_count();
-    drop(guard);
-    emitter.push(
-        events,
-        ProgressEvent::StreamProgress(StreamProgress {
-            stream_id: stream_id.to_string(),
-            downloaded_bytes: downloaded,
-            total_bytes: None,
-            bytes_per_second,
-            low_speed_count,
-            completed_segments: completed,
-            total_segments: Some(u64_from_usize(total)),
-        }),
-    )?;
-    emitter.push(
-        events,
-        ProgressEvent::AggregateProgress(AggregateProgress {
-            downloaded_bytes: downloaded,
-            total_bytes: None,
-            bytes_per_second,
-        }),
-    )?;
+    let (downloaded, bytes_per_second, low_speed_count) = {
+        let guard = speed
+            .lock()
+            .map_err(|_| Error::http("speed state lock failed"))?;
+        (
+            guard.total_downloaded(),
+            guard.display_bytes_per_second(),
+            guard.low_speed_count(),
+        )
+    };
+    emitter
+        .push(
+            events,
+            ProgressEvent::StreamProgress(StreamProgress {
+                stream_id: stream_id.to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes: None,
+                bytes_per_second,
+                low_speed_count,
+                completed_segments: completed,
+                total_segments: Some(u64_from_usize(total)),
+            }),
+        )
+        .await?;
+    emitter
+        .push(
+            events,
+            ProgressEvent::AggregateProgress(AggregateProgress {
+                downloaded_bytes: downloaded,
+                total_bytes: None,
+                bytes_per_second,
+            }),
+        )
+        .await?;
     Ok(())
 }
 
-fn push_segment_progress(
+async fn push_segment_progress(
     events: &mut Vec<ProgressEvent>,
     stream_id: &str,
     segment_index: i64,
@@ -2546,25 +2713,27 @@ fn push_segment_progress(
     total_bytes: Option<u64>,
     emitter: &DownloadEventEmitter,
 ) -> Result<()> {
-    let mut guard = speed
-        .lock()
-        .map_err(|_| Error::http("speed state lock failed"))?;
-    guard.record_progress_tick();
-    let bytes_per_second = guard.display_bytes_per_second();
-    let low_speed_count = guard.low_speed_count();
-    drop(guard);
-    emitter.push(
-        events,
-        ProgressEvent::SegmentProgress(SegmentProgress {
-            stream_id: stream_id.to_string(),
-            segment_index: u64_from_i64(segment_index),
-            downloaded_bytes: downloaded,
-            total_bytes,
-            bytes_per_second,
-            low_speed_count,
-            retry_attempt: emitter.retry_attempt,
-        }),
-    )?;
+    let (bytes_per_second, low_speed_count) = {
+        let mut guard = speed
+            .lock()
+            .map_err(|_| Error::http("speed state lock failed"))?;
+        guard.record_progress_tick();
+        (guard.display_bytes_per_second(), guard.low_speed_count())
+    };
+    emitter
+        .push(
+            events,
+            ProgressEvent::SegmentProgress(SegmentProgress {
+                stream_id: stream_id.to_string(),
+                segment_index: u64_from_i64(segment_index),
+                downloaded_bytes: downloaded,
+                total_bytes,
+                bytes_per_second,
+                low_speed_count,
+                retry_attempt: emitter.retry_attempt,
+            }),
+        )
+        .await?;
     Ok(())
 }
 
@@ -2588,35 +2757,21 @@ fn should_cancel_for_low_speed(speed: &Arc<Mutex<SpeedState>>) -> Result<bool> {
     Ok(false)
 }
 
-async fn enforce_speed_limit(speed: &Arc<Mutex<SpeedState>>) -> Result<()> {
-    loop {
-        let wait = {
-            let mut guard = speed
-                .lock()
-                .map_err(|_| Error::http("speed state lock failed"))?;
-            guard.record_progress_tick();
-            if guard.downloaded_window <= guard.speed_limit {
-                return Ok(());
-            }
-            Duration::from_secs(1).saturating_sub(guard.last_reset.elapsed())
-        };
-        tokio::time::sleep(wait).await;
-    }
-}
-
-fn emit_stream_tasks(
+async fn emit_stream_tasks(
     streams: &[Stream],
     events: &mut Vec<ProgressEvent>,
     emitter: &DownloadEventEmitter,
 ) -> Result<()> {
     for (task_id, stream) in streams.iter().enumerate() {
-        emitter.push(
-            events,
-            ProgressEvent::StreamTaskCreated {
-                stream_id: stream_identifier(stream, task_id),
-                label: stream_short_label(stream),
-            },
-        )?;
+        emitter
+            .push(
+                events,
+                ProgressEvent::StreamTaskCreated {
+                    stream_id: stream_identifier(stream, task_id),
+                    label: stream_short_label(stream),
+                },
+            )
+            .await?;
     }
     Ok(())
 }
@@ -2773,45 +2928,53 @@ fn is_image_header(bytes: &[u8]) -> bool {
 }
 
 fn process_image_header(path: &Path) -> Result<()> {
-    let mut data = std::fs::read(path)?;
-    if data.len() >= 4 && data[0..4] == [137, 80, 78, 71] {
-        data = strip_png_disguise(data);
-    } else if data.len() >= 4 && data[0..4] == [0x47, 0x49, 0x46, 0x38] {
-        if data.len() < 42 {
-            return Err(Error::http("image header repair failed"));
-        }
-        data = data.split_off(42);
-    } else if data.len() >= 2 && data[0] == 0x42 && data[1] == 0x4d {
-        if data.len() < 9 {
-            return Err(Error::http("image header repair failed"));
-        }
-        if data[5] == 0 && data[6] == 0 && data[7] == 0 && data[8] == 0 {
-            if data.len() < 0x3e {
-                return Err(Error::http("image header repair failed"));
+    use std::io::{Read, Seek};
+    let mut input = File::open(path)?;
+    let len = input.metadata()?.len();
+    let mut buffer = vec![0; BUFFER_SIZE];
+    let mut n = len.min(BUFFER_SIZE as u64) as usize;
+    input.read_exact(&mut buffer[..n])?;
+    let header = &buffer[..n];
+    let fixed = if header.starts_with(b"GIF8") {
+        Some(42)
+    } else if header.starts_with(b"BM") {
+        Some(62)
+    } else if header.starts_with(b"\x89PNG") {
+        [120, 6102, 69, 771]
+            .into_iter()
+            .find(|&length| n > length && header[length - 2..length] == [96, 130])
+    } else {
+        None
+    };
+    let skip = if let Some(fixed) = fixed {
+        fixed as u64
+    } else {
+        let mut start = 0u64;
+        loop {
+            if let Some(index) = find_ts_sync_offset(&buffer[..n]) {
+                break start + index as u64;
             }
-            data = data.split_off(0x3e);
+            if start + n as u64 >= len {
+                return Ok(());
+            }
+            // Overlap two full transport packets at each buffer boundary.
+            start += (n - 2 * 188 - 8) as u64;
+            input.seek(SeekFrom::Start(start))?;
+            n = (len - start).min(BUFFER_SIZE as u64) as usize;
+            input.read_exact(&mut buffer[..n])?;
         }
-    } else if data.len() >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
-        let skip = find_ts_sync_offset(&data).unwrap_or(0);
-        data = data.split_off(skip);
+    };
+    if skip >= len {
+        return Err(Error::http("image header repair failed"));
     }
-    std::fs::write(path, data)?;
+    input.seek(SeekFrom::Start(skip))?;
+    let mut repaired = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    if std::io::copy(&mut input, &mut repaired)? != len - skip {
+        return Err(content_length_mismatch_error());
+    }
+    drop(input);
+    repaired.persist(path).map_err(|e| e.error)?;
     Ok(())
-}
-
-fn strip_png_disguise(mut data: Vec<u8>) -> Vec<u8> {
-    for (length, a, b) in [
-        (120, 118, 119),
-        (6102, 6100, 6101),
-        (69, 67, 68),
-        (771, 769, 770),
-    ] {
-        if data.len() > length && data.get(a) == Some(&96) && data.get(b) == Some(&130) {
-            return data.split_off(length);
-        }
-    }
-    let skip = find_ts_sync_offset(&data).unwrap_or(0);
-    data.split_off(skip)
 }
 
 fn find_ts_sync_offset(data: &[u8]) -> Option<usize> {

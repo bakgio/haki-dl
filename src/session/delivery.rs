@@ -27,6 +27,9 @@ impl Delivery {
                 }
                 p.downloaded_bytes = p.downloaded_bytes.saturating_add(*base);
                 *last = p.clone();
+                if p.total_segments == Some(p.completed_segments) {
+                    last.bytes_per_second = 0;
+                }
             }
             ProgressEvent::AggregateProgress(total) if !self.streams.is_empty() => {
                 *total = self.streams.values().fold(

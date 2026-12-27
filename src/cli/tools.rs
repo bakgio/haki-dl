@@ -63,7 +63,15 @@ pub(super) async fn dispatch(tokens: &[String]) -> Option<Result<ExitCode>> {
     Some(if name == "doctor" {
         doctor::run(&args).await
     } else {
-        process(name, &args).await.map(|()| ExitCode::SUCCESS)
+        let token = crate::CancellationToken::new();
+        let renderer = std::sync::Arc::new(std::sync::Mutex::new(super::ConsoleRenderer::new(
+            &Default::default(),
+        )));
+        let _signals = super::install_console_cancel_handler(&token, renderer);
+        match process(name, &args, &token).await {
+            Err(Error::UserCancelled) => Ok(ExitCode::from(130)),
+            result => result.map(|()| ExitCode::SUCCESS),
+        }
     })
 }
 
@@ -226,7 +234,7 @@ fn tag_video(cmd: &mut Command, infos: &[crate::mux::MediaInfo], ext: &str) {
     }
 }
 
-async fn process(name: &str, args: &[String]) -> Result<()> {
+async fn process(name: &str, args: &[String], token: &crate::CancellationToken) -> Result<()> {
     let mut args = args.iter();
     let mut files = Vec::new();
     let mut metadata = std::collections::BTreeMap::new();
@@ -506,7 +514,7 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         run_media_process(
             cmd,
             (!mkv && ext == "mkv").then_some(target.as_path()),
-            &crate::CancellationToken::new(),
+            token,
             |bytes| {
                 if !bytes.is_empty() {
                     let mut message = String::from_utf8_lossy(bytes).into_owned();

@@ -453,7 +453,11 @@ pub(crate) fn plan(
 }
 
 /// Apply only header changes, copying media data in bounded chunks.
-pub(crate) async fn combine(files: &[PathBuf], output: &Path, edits: &[Edit]) -> io::Result<()> {
+pub(crate) async fn stage(
+    files: &[PathBuf],
+    output: &Path,
+    edits: &[Edit],
+) -> io::Result<tempfile::TempPath> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
     if files.len() != edits.len() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -484,5 +488,5 @@ pub(crate) async fn combine(files: &[PathBuf], output: &Path, edits: &[Edit]) ->
     }
     dst.flush().await?;
     drop(dst);
-    crate::file_path::publish(staging, output).await
+    Ok(staging)
 }

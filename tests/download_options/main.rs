@@ -130,6 +130,7 @@ async fn invalid_options_and_conflicts_are_rejected_before_io() {
     for pair in [
         ["--max-speed", "-1M"],
         ["--max-speed", "bad2Mxyz"],
+        ["--max-speed", "0.0001K"],
         ["--http-request-timeout", "1e20"],
         ["--thread-count", "0"],
         ["--download-retry-count", "-2"],

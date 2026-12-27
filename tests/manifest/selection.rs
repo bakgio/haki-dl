@@ -482,6 +482,10 @@ fn long_file_names_preserve_suffixes_and_distinguish_collisions() -> Result<(), 
         true,
     );
     assert!(dated.len() <= 200 && dated.ends_with("_date"));
+    assert_eq!(
+        save_name_from_input_with_suffix("part#1%20a.mpd", String::new(), false),
+        "part#1%20a_"
+    );
     let mut reserved = HashSet::new();
     for lang in ["fr", "en"] {
         let stream = Stream {

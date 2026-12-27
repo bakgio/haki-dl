@@ -1,4 +1,8 @@
-//! Async-ready component traits.
+//! Component contracts for callers implementing their own pipelines.
+//!
+//! The built-in session accepts [`ProgressSink`] through
+//! [`crate::DownloadRequest::with_progress_sink`]. The other traits can be
+//! used independently and do not replace the built-in session components.
 
 use std::future::Future;
 use std::path::Path;

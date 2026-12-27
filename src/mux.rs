@@ -295,6 +295,14 @@ pub async fn combine_files(files: &[PathBuf], output_path: &Path) -> Result<()> 
     if files.is_empty() {
         return Ok(());
     }
+    let staging = stage_files(files, output_path).await?;
+    Ok(crate::file_path::publish(staging, output_path).await?)
+}
+
+pub(crate) async fn stage_files(
+    files: &[PathBuf],
+    output_path: &Path,
+) -> Result<tempfile::TempPath> {
     use tokio::io::AsyncWriteExt;
     let parent = output_path
         .parent()
@@ -312,7 +320,7 @@ pub async fn combine_files(files: &[PathBuf], output_path: &Path) -> Result<()> 
     }
     output.flush().await?;
     drop(output);
-    Ok(crate::file_path::publish(staging, output_path).await?)
+    Ok(staging)
 }
 
 /// Partially combines large file lists into grouped temporary TS files and deletes grouped inputs.

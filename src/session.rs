@@ -5,8 +5,11 @@ mod delivery;
 mod direct;
 mod key_resolution;
 mod output;
+mod planning;
 mod refresh;
-use output::{cleanup_mux_inputs, finalize_mux_output_path, install_processed_file};
+use output::{
+    cleanup_mux_inputs, finalize_mux_output_path, install_processed_file, publish_subtitle,
+};
 
 use key_resolution::{
     preferred_decrypt_kid, select_supplied_decrypt_key, stream_encryption_segments,
@@ -38,7 +41,7 @@ use crate::decrypt::{
 };
 use crate::download::{
     DownloadEventEmitter, DownloadHooks, DownloadScheduler, SegmentCompletedHook,
-    StreamCompletedHook, StreamDownloadResult, planned_output_path,
+    StreamCompletedHook, StreamDownloadResult, output_candidate,
 };
 use crate::error::{Error, Result};
 use crate::event::ProgressEvent;
@@ -71,10 +74,9 @@ use crate::observability::{
 use crate::processor::ParserConfig;
 use crate::progress::AggregateProgress;
 use crate::selection::{
-    apply_custom_range, auto_select_for_extractor, clean_ad_segments, filter_drop,
-    format_save_pattern, handle_file_collision, handle_file_collision_with_reserved,
-    interactive_default_streams, order_streams, save_name_from_input, subtitle_only_streams,
-    valid_file_name,
+    apply_custom_range, auto_select_for_extractor, available_output, clean_ad_segments,
+    filter_drop, format_save_pattern, interactive_default_streams, order_streams,
+    save_name_from_input, subtitle_only_streams, valid_file_name,
 };
 use crate::source::{
     HTTP_LIVE_TS_MARKER, LoadedSource, LoadedSourceKind, SourceLoader, write_raw_files,
@@ -159,14 +161,21 @@ fn live_pipe_environment_from(
 
 impl DownloadSession {
     /// Creates a new planned session.
-    pub fn new(request: DownloadRequest) -> Self {
+    pub fn new(mut request: DownloadRequest) -> Self {
+        if request.stream_selector == StreamSelector::Interactive {
+            request.stream_selector = request.options.selector();
+        }
+        if request.options.compatibility_profile == crate::CompatibilityProfile::ApiSafe {
+            request.options.disable_update_check = true;
+            request.options.vod_select_parts.get_or_insert(false);
+        }
         Self {
             request,
             state: tokio::sync::watch::Sender::new(SessionState::Planned),
         }
     }
 
-    /// Returns the original request.
+    /// Returns the request with effective selection and profile settings.
     pub fn request(&self) -> &DownloadRequest {
         &self.request
     }
@@ -233,18 +242,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         progress_callback.as_ref(),
         &mut emitted_event_count,
     )?;
-    wait_for_task_start(
-        &request.options,
-        &request.cancellation_token,
-        &mut events,
-        &log_plan,
-    )
-    .await?;
-    emit_new_progress_events(
-        &events,
-        progress_callback.as_ref(),
-        &mut emitted_event_count,
-    )?;
+    wait_for_task_start(&request, &mut events, &mut emitted_event_count, &log_plan).await?;
     push_session_log(
         &mut events,
         &log_plan,
@@ -415,7 +413,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     let mut manifest = request
         .cancellation_token
         .until_cancelled(parse_loaded_manifest(
-            &loaded.text,
+            loaded.text,
             loaded.kind,
             &loaded.final_url,
             &config,
@@ -458,153 +456,22 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         progress_callback.as_ref(),
         &mut emitted_event_count,
     )?;
-    // Resolve exclusions against the whole presentation, including periods
-    // whose codecs prevent them from sharing a track with the main program.
-    let dash_vod = loaded.kind == LoadedSourceKind::Dash
-        && !manifest.streams.iter().any(stream_is_live)
-        && !request.options.vod_list_parts;
-    let prompt_parts = request.options.vod_select_parts.unwrap_or_else(|| {
-        request.stream_selector == StreamSelector::Interactive
-            && !request.options.auto_select
-            && !has_keep_filters(&request.options)
-            && request.options.vod_drop_parts.is_empty()
-            && std::io::stdin().is_terminal()
-            && std::io::stdout().is_terminal()
-    });
-    let dash_range = dash_vod
-        && request.options.custom_range.is_some()
-        && crate::vod::list_parts(&manifest.streams)?.len() > 1;
-    // A single-file representation is a placeholder until its index is
-    // resolved. Read it before count/duration filters, even for one period.
-    // Without those filters a single period can probe just the final choices.
-    let o = &request.options;
-    let preindex = dash_range
-        || (dash_vod
-            && o.custom_range.is_some()
-            && [
-                &o.select_video,
-                &o.select_audio,
-                &o.select_subtitle,
-                &o.drop_video,
-                &o.drop_audio,
-                &o.drop_subtitle,
-            ]
-            .into_iter()
-            .flatten()
-            .any(needs_segment_metadata));
-    let mut labels = crate::dash::TrackContext::default();
-    let explicit_filters = request.stream_selector == StreamSelector::Interactive
-        && has_keep_filters(&request.options);
-    if dash_vod {
-        // A removed alternative still makes an unlabelled continuation ambiguous.
-        labels = crate::dash::TrackContext::new(&manifest.streams);
-        if preindex || !request.options.ad_keywords.is_empty() {
-            let previous = crate::dash::period_predecessors(&manifest.streams, &labels);
-            if preindex {
-                request
-                    .cancellation_token
-                    .until_cancelled(resolve_dash_period_indexes(
-                        &mut manifest.streams,
-                        &previous,
-                        &request,
-                        &transport,
-                        &config,
-                    ))
-                    .await??;
-            }
-            crate::dash::index_periods(&mut manifest.streams, &previous);
-        }
-        crate::vod::drop_parts(&mut manifest.streams, &request.options.vod_drop_parts)?;
-        if !request.options.ad_keywords.is_empty() {
-            clean_ad_segments_with_logs(
-                &mut manifest.streams,
-                &request.options.ad_keywords,
-                &mut events,
-                &log_plan,
-                request.options.log_level,
-            )
-            .await?;
-            manifest.streams.retain(|s| s.segments_count() > 0);
-        }
-        manifest.streams = exclude_dash_tracks(manifest.streams, &request)?;
-        if prompt_parts {
-            let drop = crate::vod::prompt(&manifest.streams, &request, &transport, &config).await?;
-            crate::vod::drop_parts(&mut manifest.streams, &drop)?;
-            request.options.vod_drop_parts.extend(drop);
-        }
-        let range = request.options.custom_range.as_ref().filter(|_| dash_range);
-        manifest.streams = plan_dash_vod(manifest.streams, &request, &labels, range)?;
-        if request.stream_selector == StreamSelector::Auto
-            || (request.stream_selector == StreamSelector::Interactive
-                && request.options.auto_select
-                && !has_keep_filters(&request.options))
-        {
-            crate::vod::prefer_complete_tracks(&mut manifest.streams, &labels);
-        }
-    }
-    // Static DASH lists the whole presentation. HLS must resolve selection
-    // first so an excluded rendition never triggers a playlist request.
-    let mut selected = if request.options.vod_list_parts
-        && loaded.kind == LoadedSourceKind::Dash
-        && !manifest.is_live
-    {
-        manifest.streams.clone()
-    } else {
-        select_streams(&manifest, &request).await?
-    };
-    if loaded.kind == LoadedSourceKind::Hls {
-        // Several selected variants can refer to the same media playlist.
-        let mut urls = std::collections::BTreeSet::new();
-        selected.retain(|stream| urls.insert(stream.url.clone()));
-    }
-    if request.options.vod_list_parts && selected.is_empty() {
-        return Err(Error::compatibility("no streams were selected"));
-    }
-    if selected_requires_playlist_fetch(loaded.kind, &selected) {
-        push_session_log(
-            &mut events,
-            &log_plan,
-            request.options.log_level,
-            LogLevel::Info,
-            "Parsing streams...",
-        )
-        .await;
-        match loaded.kind {
-            LoadedSourceKind::Hls => {
-                request
-                    .cancellation_token
-                    .until_cancelled(
-                        hls_parser_for_transport(&transport)
-                            .fetch_playlists(&mut selected, &mut config),
-                    )
-                    .await??;
-            }
-            LoadedSourceKind::Dash => {
-                DashParser::new().process_stream_urls(&mut selected, &config)?;
-            }
-            LoadedSourceKind::Mss => {
-                MssParser::new().process_stream_urls(&mut selected, &config)?;
-            }
-            LoadedSourceKind::BinaryData => {}
-            _ => {}
-        }
-        push_parser_diagnostics(&mut events, &log_plan, request.options.log_level, &config).await;
-    }
-    if loaded.kind == LoadedSourceKind::Dash
-        && !preindex
-        && !request.options.vod_list_parts
-        && request.options.custom_range.is_some()
-    {
-        request
-            .cancellation_token
-            .until_cancelled(DashParser::new().resolve_segment_indexes(
-                &mut selected,
-                &transport,
-                &config,
-            ))
-            .await??;
-        push_parser_diagnostics(&mut events, &log_plan, request.options.log_level, &config).await;
-    }
+    let planning::Selection {
+        streams: mut selected,
+        prompt_parts,
+        dash_vod,
+        dash_range,
+        coverage,
+    } = planning::resolve(
+        loaded.kind,
+        &mut manifest,
+        &mut request,
+        &transport,
+        &mut config,
+        &mut events,
+        &log_plan,
+    )
+    .await?;
     let selected_is_live = selected.iter().any(stream_is_live);
     let mut live_states = Vec::new();
     if selected_is_live && !request.options.live_perform_as_vod {
@@ -660,7 +527,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             crate::vod::drop_parts(&mut selected, &drop)?;
             request.options.vod_drop_parts.extend(drop);
         }
-    } else if !explicit_filters {
+    } else if let Some(labels) = coverage {
         crate::vod::check_dash_coverage(&manifest.streams, &selected, &labels)?;
     }
     let mut live_record_limit_reached_logged = false;
@@ -767,6 +634,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     }
     validate_mp4forge_decrypt_before_download(&selected, &request.options)?;
     validate_explicit_mp4forge_before_download(&selected, &request.options)?;
+    assign_progress_ids(&mut selected);
     for stream in &selected {
         crate::validate_resource_limits(
             std::slice::from_ref(stream),
@@ -2138,21 +2006,26 @@ fn custom_range_input(range: &CustomRange) -> &str {
 }
 
 async fn wait_for_task_start(
-    options: &DownloadOptions,
-    cancellation_token: &crate::cancellation::CancellationToken,
+    request: &DownloadRequest,
     events: &mut Vec<ProgressEvent>,
+    emitted: &mut usize,
     log_plan: &LogFilePlan,
 ) -> Result<()> {
+    let options = &request.options;
     let Some(task_start_at) = &options.task_start_at else {
         return Ok(());
     };
     let Some(remaining) = task_start_at.duration_until_now()? else {
         return Ok(());
     };
+    let deadline = Instant::now()
+        .checked_add(remaining)
+        .ok_or_else(|| Error::config("task start delay is too large"))?;
     events.push(ProgressEvent::TaskStartDelay {
         until: task_start_at.as_str().to_string(),
         remaining,
     });
+    emit_new_progress_events(events, request.progress_callback.as_ref(), emitted)?;
     if should_log(options.log_level, LogLevel::Info) {
         append_session_log_file(
             log_plan,
@@ -2161,18 +2034,10 @@ async fn wait_for_task_start(
         )
         .await;
     }
-    let deadline = Instant::now()
-        .checked_add(remaining)
-        .ok_or_else(|| Error::config("task start delay is too large"))?;
-    loop {
-        cancellation_token.check()?;
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(());
-        }
-        let sleep_for = (deadline - now).min(Duration::from_secs(1));
-        tokio::time::sleep(sleep_for).await;
-    }
+    request
+        .cancellation_token
+        .until_cancelled(tokio::time::sleep_until(deadline.into()))
+        .await
 }
 
 fn default_log_dir() -> PathBuf {
@@ -2604,19 +2469,22 @@ async fn apply_media_info_decisions(
             events,
         );
         result.media_infos = media_infos;
-        result.output_path = planned_output_path(save_dir, stream, index, options);
+        result.output_path = output_candidate(save_dir, stream, index, options);
     }
-    reserve_unique_output_paths(streams, results);
+    reserve_unique_output_paths(streams, results).await?;
     Ok(())
 }
 
-fn reserve_unique_output_paths(streams: &[Stream], results: &mut [StreamDownloadResult]) {
+async fn reserve_unique_output_paths(
+    streams: &[Stream],
+    results: &mut [StreamDownloadResult],
+) -> Result<()> {
     let mut reserved = HashSet::new();
     for (stream, result) in streams.iter().zip(results.iter_mut()) {
-        result.output_path =
-            handle_file_collision_with_reserved(&result.output_path, stream, &reserved);
+        result.output_path = available_output(&result.output_path, stream, &reserved).await?;
         reserved.insert(result.output_path.clone());
     }
+    Ok(())
 }
 
 async fn probe_download_media_info(
@@ -2733,6 +2601,16 @@ async fn download_live_refreshes(
         .map(|result| result.output_path.clone())
         .collect::<Vec<_>>();
     let pipe_indexes = live_pipe_indexes(base_streams);
+    let mut captions = Vec::with_capacity(initial_results.len());
+    for result in initial_results {
+        let published = events
+            .iter()
+            .any(|e| matches!(e, ProgressEvent::OutputArtifact(a) if a.path == result.output_path));
+        captions.push(LiveCaptions {
+            published,
+            ..Default::default()
+        });
+    }
     let mut live_pipe_session = live_pipe_session;
     emit_new_progress_events(events, request.progress_callback.as_ref(), emitted)?;
     let checkpoint = events.len();
@@ -2760,29 +2638,11 @@ async fn download_live_refreshes(
         let mut next = next;
         events.truncate(checkpoint);
         *emitted = checkpoint;
-        events.append(&mut next.events);
-        emit_new_progress_events(events, request.progress_callback.as_ref(), emitted)?;
         for (state, updated) in states.iter_mut().zip(next.states) {
             state.advance_window(updated);
         }
-        if next.jobs.is_empty() {
-            continue;
-        }
-        let download = request
-            .cancellation_token
-            .until_cancelled(next.jobs.join_next());
-        let job = if let Some(limit) = remaining() {
-            tokio::time::timeout(limit, download)
-                .await
-                .map_err(|_| Error::live("live idle timeout while downloading media"))??
-        } else {
-            download.await?
-        };
-        let (mut downloaded, mut progress) = job
-            .ok_or_else(|| Error::live("missing live media batch"))?
-            .map_err(|_| Error::live("live media batch stopped"))??;
         // Snapshots may have been queued before a previous batch was written.
-        for event in &mut progress {
+        for event in &mut next.events {
             if let ProgressEvent::LiveRefresh {
                 stream_id: Some(id),
                 recorded_duration,
@@ -2790,17 +2650,38 @@ async fn download_live_refreshes(
                 total_segments,
                 ..
             } = event
-                && let Some(item) = downloaded
-                    .iter()
-                    .find(|item| live_stream_task_id(&item.stream, item.stream_index) == *id)
-                && let Some(state) = states.get(item.stream_index)
+                && let Some((index, stream)) =
+                    base_streams.iter().enumerate().find(|(_, s)| s.id == *id)
+                && let Some(state) = states.get(index)
             {
                 *recorded_duration = state.recorded_duration();
-                (*recorded_segments, *total_segments) =
-                    live_display_segment_counts(&item.stream, state);
+                (*recorded_segments, *total_segments) = live_display_segment_counts(stream, state);
             }
         }
-        events.append(&mut progress);
+        events.append(&mut next.events);
+        emit_new_progress_events(events, request.progress_callback.as_ref(), emitted)?;
+        if next.jobs.is_empty() {
+            continue;
+        }
+        let download = request.cancellation_token.until_cancelled(async {
+            while let Some(event) = next.progress.recv().await {
+                if let Some(callback) = request.progress_callback.as_ref() {
+                    callback.emit(&event)?;
+                }
+            }
+            next.jobs
+                .join_next()
+                .await
+                .ok_or_else(|| Error::live("missing live media batch"))?
+                .map_err(|_| Error::live("live media batch stopped"))?
+        });
+        let mut downloaded = if let Some(limit) = remaining() {
+            tokio::time::timeout(limit, download)
+                .await
+                .map_err(|_| Error::live("live idle timeout while downloading media"))???
+        } else {
+            download.await??
+        };
         for batch in &mut downloaded {
             if let Some(path) = output_paths.get(batch.stream_index) {
                 batch.result.output_path = path.clone();
@@ -2810,7 +2691,7 @@ async fn download_live_refreshes(
             stream_indexed_downloads_to_live_pipe(
                 &downloaded,
                 &request.options,
-                true,
+                &mut captions,
                 live_audio_start_ms,
                 events,
                 session,
@@ -2823,6 +2704,7 @@ async fn download_live_refreshes(
                 &downloaded,
                 &request.options,
                 live_audio_start_ms,
+                &mut captions,
                 events,
                 &request.cancellation_token,
             )
@@ -2864,14 +2746,13 @@ async fn download_live_batches(
     dirs: &WorkDirectories,
     headers: &BTreeMap<String, String>,
     http_client: &reqwest::Client,
-    events: &mut Vec<ProgressEvent>,
+    progress: tokio::sync::mpsc::Sender<ProgressEvent>,
     recovery: &crate::live::recovery::Recovery,
 ) -> Result<Vec<LiveDownloadedBatch>> {
-    let shared_events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut realtime_hooks = realtime_decrypt_hooks(&request.options, &request.cancellation_token);
     realtime_hooks.recovery = Some(recovery.clone());
     let mut handles = tokio::task::JoinSet::new();
-    let mut queue = batches.iter();
+    let mut queue = batches.iter_mut();
     let mut downloaded = Vec::new();
     loop {
         while handles.len() < crate::ResourceLimits::default().max_concurrent_streams {
@@ -2879,14 +2760,13 @@ async fn download_live_batches(
                 break;
             };
             let scheduler = DownloadScheduler::new();
-            let stream = batch.stream.clone();
+            let stream = std::mem::take(&mut batch.stream);
             let stream_index = batch.stream_index;
             let dirs = dirs.clone();
             let options = request.options.clone();
             let headers = headers.clone();
             let http_client = http_client.clone();
-            let events = Arc::clone(&shared_events);
-            let emitter = DownloadEventEmitter::default().with_live_timeout(batch.timeout);
+            let emitter = DownloadEventEmitter::queued(batch.timeout, progress.clone());
             let hooks = realtime_hooks.clone();
             handles.spawn(async move {
                 let mut local_events = Vec::new();
@@ -2905,9 +2785,6 @@ async fn download_live_batches(
                         &hooks,
                     )
                     .await;
-                if let Ok(mut guard) = events.lock() {
-                    guard.extend(local_events);
-                }
                 result.map(|result| LiveDownloadedBatch {
                     stream_index,
                     stream,
@@ -2926,9 +2803,6 @@ async fn download_live_batches(
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err(Error::http("live download worker failed")),
         }
-    }
-    if let Ok(mut guard) = shared_events.lock() {
-        events.append(&mut guard);
     }
     downloaded.sort_by_key(|batch| batch.stream_index);
     Ok(downloaded)
@@ -2960,7 +2834,7 @@ fn record_live_downloaded_indexed(
 }
 
 async fn refresh_live_streams(
-    streams: &mut [Stream],
+    streams: &mut Vec<Stream>,
     source_kind: LoadedSourceKind,
     request: &DownloadRequest,
     config: &mut ParserConfig,
@@ -2972,15 +2846,31 @@ async fn refresh_live_streams(
             .refresh_live_playlists(streams, config, limit)
             .await
             .map(|_| ()),
-        LoadedSourceKind::Dash => {
+        LoadedSourceKind::Dash | LoadedSourceKind::Mss => {
             let loaded =
                 reload_live_manifest(source_kind, request, config, transport, limit).await?;
-            DashParser::new().refresh_streams(streams, &loaded.text, &loaded.final_url, config)
-        }
-        LoadedSourceKind::Mss => {
-            let loaded =
-                reload_live_manifest(source_kind, request, config, transport, limit).await?;
-            MssParser::new().refresh_streams(streams, &loaded.text, &loaded.final_url, config)
+            let config = config.clone();
+            let mut tracks = std::mem::take(streams);
+            *streams = parse_xml(move || {
+                if source_kind == LoadedSourceKind::Dash {
+                    DashParser::new().refresh_streams(
+                        &mut tracks,
+                        &loaded.text,
+                        &loaded.final_url,
+                        &config,
+                    )?;
+                } else {
+                    MssParser::new().refresh_streams(
+                        &mut tracks,
+                        &loaded.text,
+                        &loaded.final_url,
+                        &config,
+                    )?;
+                }
+                Ok(tracks)
+            })
+            .await?;
+            Ok(())
         }
         LoadedSourceKind::Iptv | LoadedSourceKind::HttpLiveTs => Ok(()),
         LoadedSourceKind::BinaryData => Ok(()),
@@ -3049,6 +2939,7 @@ async fn append_live_refresh_downloads(
     batches: &[LiveDownloadedBatch],
     options: &DownloadOptions,
     live_audio_start_ms: Option<i64>,
+    captions: &mut [LiveCaptions],
     events: &mut Vec<ProgressEvent>,
     cancellation_token: &CancellationToken,
 ) -> Result<()> {
@@ -3085,6 +2976,7 @@ async fn append_live_refresh_downloads(
                     hls: None,
                     timeline: None,
                 },
+                &mut captions[batch.stream_index],
                 events,
             )
             .await?;
@@ -3153,7 +3045,6 @@ async fn execute_iptv(
             .filter(|s| ids.iter().any(|id| stream_matches_id(s, id)))
             .collect(),
         StreamSelector::Auto => available.into_iter().take(1).collect(),
-        _ if opts.auto_select => available.into_iter().take(1).collect(),
         _ if !opts.select_video.is_empty() => {
             crate::selection::apply_keep_filters_to_group(&available, &opts.select_video)?
         }
@@ -3231,7 +3122,7 @@ async fn execute_iptv(
                     _ => format!("channel-{}", i + 1),
                 }
             };
-            let output = direct::live_path(&dirs.save_dir, &name, &stream, &reserved);
+            let output = direct::live_path(&dirs.save_dir, &name, &stream, &reserved).await?;
             reserved.insert(output.clone());
             let dirs = dirs.clone();
             let log = log_plan.clone();
@@ -3393,14 +3284,14 @@ async fn record_http_stream(
         )
         .await;
     }
-    let output_path = planned.unwrap_or_else(|| {
-        if live {
-            let name = direct_http_live_save_name(&request.options, &stream, final_url, 0);
-            direct::live_path(&dirs.save_dir, &name, &stream, &HashSet::new())
-        } else {
-            direct_output_path(response, &dirs.save_dir, &request.options, kind)
-        }
-    });
+    let output_path = if let Some(path) = planned {
+        path
+    } else if live {
+        let name = direct_http_live_save_name(&request.options, &stream, final_url, 0);
+        direct::live_path(&dirs.save_dir, &name, &stream, &HashSet::new()).await?
+    } else {
+        direct_output_path(response, &dirs.save_dir, &request.options, kind)
+    };
     if tokio::fs::try_exists(&output_path).await? {
         if !tokio::fs::metadata(&output_path).await?.is_file() {
             return Err(Error::config("direct output must be a file"));
@@ -3513,7 +3404,10 @@ async fn record_direct_to_file(
         recording_size_bytes: staging.offset,
         ..Default::default()
     };
+    let pacer = crate::download::Pacer::default();
     let mut info_buffer = Vec::new();
+    let mut service_info = HttpLiveTsServiceInfo::default();
+    let mut inspected = 0;
     let mut service_info_emitted = false;
     loop {
         cancellation_token.check()?;
@@ -3529,10 +3423,15 @@ async fn record_direct_to_file(
             break;
         };
         let size = chunk.len();
-        if live && !service_info_emitted && info_buffer.len() < 188 * 5000 {
-            let remaining = (188 * 5000_usize).saturating_sub(info_buffer.len());
-            info_buffer.extend_from_slice(&chunk[..size.min(remaining)]);
-            if let Some(info) = parse_http_live_ts_service_info(&info_buffer) {
+        if live && !service_info_emitted && inspected < 188 * 5000 {
+            let take = size.min(188 * 5000 - inspected);
+            inspected += take;
+            info_buffer.extend_from_slice(&chunk[..take]);
+            let found = parse_http_live_ts_service_info(&info_buffer, &mut service_info).is_some();
+            let scanned = info_buffer.len().saturating_sub(188);
+            info_buffer.drain(..scanned);
+            if found {
+                let info = std::mem::take(&mut service_info);
                 events.push(ProgressEvent::LiveServiceInfo {
                     program_id: info.program_id,
                     service_provider: non_empty_string(info.service_provider),
@@ -3541,17 +3440,20 @@ async fn record_direct_to_file(
                 service_info_emitted = true;
             }
         }
+        if let Some(rate) = request.options.max_speed {
+            let wait = pacer.wait(size, rate);
+            if let Some(duration) = limit {
+                match tokio::time::timeout(duration.saturating_sub(started.elapsed()), wait).await {
+                    Ok(result) => result?,
+                    Err(_) => break,
+                }
+            } else {
+                wait.await?;
+            }
+        }
         tokio::io::AsyncWriteExt::write_all(&mut output, &chunk).await?;
         let elapsed = started.elapsed();
         update_http_live_ts_state(&mut state, size, elapsed, limit);
-        if !live && let Some(rate) = request.options.max_speed.filter(|v| *v > 0) {
-            let sent = state.recording_size_bytes.saturating_sub(staging.offset);
-            let budget = Duration::try_from_secs_f64(sent as f64 / rate as f64)
-                .map_err(|_| Error::config("invalid speed limit"))?;
-            if budget > elapsed {
-                tokio::time::sleep(budget - elapsed).await;
-            }
-        }
         emit_direct_progress(
             stream,
             events,
@@ -3593,8 +3495,7 @@ struct HttpLiveTsServiceInfo {
     service_name: String,
 }
 
-fn parse_http_live_ts_service_info(data: &[u8]) -> Option<HttpLiveTsServiceInfo> {
-    let mut info = HttpLiveTsServiceInfo::default();
+fn parse_http_live_ts_service_info(data: &[u8], info: &mut HttpLiveTsServiceInfo) -> Option<()> {
     for offset in 0..data.len().saturating_sub(188) {
         if data.get(offset) != Some(&0x47) || data.get(offset + 188) != Some(&0x47) {
             continue;
@@ -3632,7 +3533,7 @@ fn parse_http_live_ts_service_info(data: &[u8]) -> Option<HttpLiveTsServiceInfo>
         if !info.program_id.is_empty()
             && (!info.service_name.is_empty() || !info.service_provider.is_empty())
         {
-            return Some(info);
+            return Some(());
         }
     }
     None
@@ -3892,6 +3793,28 @@ fn annotate_live_refresh_events(
     }
 }
 
+// Distinct renditions may share a representation index, or the same URL
+// after redaction. Resolve collisions only after source-side filtering.
+fn assign_progress_ids(streams: &mut [Stream]) {
+    let mut used = HashSet::new();
+    for (index, stream) in streams.iter_mut().enumerate() {
+        let id = live_stream_task_id(stream, index);
+        if used.insert(redact_secrets(&id)) {
+            stream.id = id;
+        } else {
+            let mut slot = index;
+            loop {
+                let candidate = format!("stream-{slot}");
+                if used.insert(candidate.clone()) {
+                    stream.id = candidate;
+                    break;
+                }
+                slot += 1;
+            }
+        }
+    }
+}
+
 fn live_stream_task_id(stream: &Stream, task_id: usize) -> String {
     if !stream.id.is_empty() {
         return stream.id.clone();
@@ -3937,8 +3860,25 @@ fn prepare_work_directories(options: &DownloadOptions) -> Result<WorkDirectories
     })
 }
 
+// Hold the permit on the worker so cancelling a waiter cannot overbook the pool.
+async fn parse_xml<T: Send + 'static>(
+    parse: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = SLOTS
+        .acquire()
+        .await
+        .map_err(|_| Error::protocol("parser shutdown"))?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = permit;
+        parse()
+    })
+    .await
+    .map_err(|_| Error::protocol("manifest parser interrupted"))?
+}
+
 async fn parse_loaded_manifest(
-    text: &str,
+    text: String,
     kind: LoadedSourceKind,
     final_url: &str,
     config: &ParserConfig,
@@ -3954,7 +3894,7 @@ async fn parse_loaded_manifest(
                 && o.drop_audio.is_empty()
                 && o.drop_subtitle.is_empty();
             let parsed = hls_parser_for_transport(transport)
-                .parse_for_selection(text, final_url, config, prefer_first_audio_format)
+                .parse_for_selection(&text, final_url, config, prefer_first_audio_format)
                 .await?;
             let warnings = if parsed.is_master {
                 vec!["Master List detected, try parse all streams".to_string()]
@@ -3969,35 +3909,38 @@ async fn parse_loaded_manifest(
                 warnings,
             })
         }
-        LoadedSourceKind::Dash => {
-            let mut parsed = DashParser::new().parse_periods(
-                text,
-                final_url,
-                config,
-                std::time::SystemTime::now(),
-            )?;
-            // Keep each VOD representation intact until source positions and
-            // exclusions have been resolved across the entire presentation.
-            if parsed.is_dynamic || request.options.vod_list_parts {
-                parsed.streams = crate::dash::plan_tracks(parsed.streams, parsed.is_dynamic);
-            }
-            Ok(Manifest {
-                extractor_type: Some(ExtractorType::MpegDash),
-                source: Some(final_url.to_string()),
-                is_live: parsed.is_dynamic,
-                streams: parsed.streams,
-                warnings: Vec::new(),
+        LoadedSourceKind::Dash | LoadedSourceKind::Mss => {
+            let config = config.clone();
+            let list_parts = request.options.vod_list_parts;
+            let final_url = final_url.to_owned();
+            let now = std::time::SystemTime::now();
+            parse_xml(move || {
+                if kind == LoadedSourceKind::Mss {
+                    let parsed = MssParser::new().parse(&text, &final_url, &config)?;
+                    return Ok(Manifest {
+                        extractor_type: Some(ExtractorType::Mss),
+                        source: Some(final_url),
+                        is_live: parsed.is_live,
+                        streams: parsed.streams,
+                        warnings: parsed.warnings,
+                    });
+                }
+                let mut parsed =
+                    DashParser::new().parse_periods(&text, &final_url, &config, now)?;
+                // Keep each VOD representation intact until source positions and
+                // exclusions have been resolved across the entire presentation.
+                if parsed.is_dynamic || list_parts {
+                    parsed.streams = crate::dash::plan_tracks(parsed.streams, parsed.is_dynamic);
+                }
+                Ok(Manifest {
+                    extractor_type: Some(ExtractorType::MpegDash),
+                    source: Some(final_url),
+                    is_live: parsed.is_dynamic,
+                    streams: parsed.streams,
+                    warnings: Vec::new(),
+                })
             })
-        }
-        LoadedSourceKind::Mss => {
-            let parsed = MssParser::new().parse(text, final_url, config)?;
-            Ok(Manifest {
-                extractor_type: Some(ExtractorType::Mss),
-                source: Some(final_url.to_string()),
-                is_live: parsed.is_live,
-                streams: parsed.streams,
-                warnings: parsed.warnings,
-            })
+            .await
         }
         LoadedSourceKind::Iptv | LoadedSourceKind::HttpLiveTs => Err(Error::live(
             "direct HTTP live TS execution requires the live recorder pipeline",
@@ -4285,7 +4228,8 @@ async fn select_streams_interactively(
     request: &DownloadRequest,
 ) -> Result<Vec<Stream>> {
     let options = &request.options;
-    if streams.len() <= 1
+    if options.compatibility_profile == crate::CompatibilityProfile::ApiSafe
+        || streams.len() <= 1
         || ((!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal())
             && !options.force_ansi_console)
     {
@@ -4679,16 +4623,17 @@ async fn merge_stream_files(
             stream_id: Some(result.stream_id.clone()),
             message: "Binary merging...".to_string(),
         });
-        if let Some(edits) = edits {
-            tokio::select! {
-                _ = cancellation_token.cancelled() => return Err(Error::UserCancelled),
-                r = crate::fragment::combine(&files, &result.output_path, &edits) => r?,
-            }
+        let staged = if let Some(edits) = edits {
+            cancellation_token
+                .until_cancelled(crate::fragment::stage(&files, &result.output_path, &edits))
+                .await??
         } else {
             cancellation_token
-                .until_cancelled(combine_files(&files, &result.output_path))
-                .await??;
-        }
+                .until_cancelled(crate::mux::stage_files(&files, &result.output_path))
+                .await??
+        };
+        cancellation_token.check()?;
+        crate::file_path::publish(staged, &result.output_path).await?;
         return external_decrypt_if_needed(
             stream,
             &result.output_path,
@@ -4743,7 +4688,7 @@ async fn merge_stream_files(
     } else {
         None
     };
-    let output_path = ffmpeg_merge_output_path(stream, &result.output_path);
+    let output_path = ffmpeg_merge_output_path(stream, &result.output_path).await?;
     if let Some(parent) = output_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -4943,19 +4888,22 @@ fn ffmpeg_merge_format(stream: Option<&Stream>) -> MergeOutputFormat {
     }
 }
 
-fn ffmpeg_merge_output_path(stream: Option<&Stream>, binary_output_path: &Path) -> PathBuf {
+async fn ffmpeg_merge_output_path(
+    stream: Option<&Stream>,
+    binary_output_path: &Path,
+) -> Result<PathBuf> {
     let extension = match ffmpeg_merge_format(stream) {
         MergeOutputFormat::M4a => "m4a",
         _ => "mp4",
     };
     let output = binary_output_path.with_extension(extension);
     let final_output = match stream {
-        Some(stream) => handle_file_collision(&output, stream),
+        Some(stream) => available_output(&output, stream, &HashSet::new()).await?,
         None => output,
     };
     let mut output_base = final_output;
     output_base.set_extension("");
-    output_base
+    Ok(output_base)
 }
 
 async fn ffmpeg_merge_ddp_audio_sidecar(output_base_path: &Path) -> Result<Option<PathBuf>> {
@@ -4991,11 +4939,86 @@ fn stream_needs_aac_filter(stream: Option<&Stream>) -> bool {
         .is_some_and(|codecs| codecs.to_ascii_lowercase().contains("mp4a"))
 }
 
+#[derive(Default)]
+struct LiveCaptions {
+    published: bool,
+    writer: Option<tokio::fs::File>,
+    cues: usize,
+    image: usize,
+}
+
+impl LiveCaptions {
+    async fn append(
+        &mut self,
+        path: &Path,
+        sub: &WebVttSubtitle,
+        format: SubtitleFormat,
+    ) -> Result<()> {
+        use crate::subtitle::{EMPTY_SRT, NEWLINE};
+        use std::io::SeekFrom;
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+        let count = sub.non_empty_cues().count();
+        if count == 0 {
+            return Ok(());
+        }
+        if !self.published {
+            publish_subtitle(path, format_subtitle(sub, format).as_bytes()).await?;
+            self.published = true;
+            return Ok(());
+        }
+        if self.writer.is_none() {
+            if format == SubtitleFormat::Srt {
+                // Only the initial batch needs indexing. Keep the handle and
+                // cue cursor for the rest of the recording.
+                let initial = tokio::fs::read_to_string(path).await?;
+                if initial != EMPTY_SRT {
+                    self.cues = count_srt_cues(&initial);
+                    if self.cues == 0 || !initial.ends_with(NEWLINE) {
+                        return Err(Error::subtitle("invalid live subtitle output"));
+                    }
+                }
+            }
+            self.writer = Some(tokio::fs::OpenOptions::new().write(true).open(path).await?);
+        }
+        let file = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| Error::subtitle("missing live subtitle writer"))?;
+        let body = match format {
+            SubtitleFormat::Srt => sub.srt_from(self.cues),
+            SubtitleFormat::Vtt => sub.to_vtt_body(),
+        };
+        // Both serializers add one final newline after the last cue separator.
+        // Replace only that trailer, or the empty SRT placeholder, on refresh.
+        let trailer = if format == SubtitleFormat::Srt && self.cues == 0 {
+            EMPTY_SRT
+        } else {
+            NEWLINE
+        };
+        let start = file.seek(SeekFrom::End(-(trailer.len() as i64))).await?;
+        let write = async {
+            file.write_all(body.as_bytes()).await?;
+            file.flush().await
+        }
+        .await;
+        if let Err(error) = write {
+            file.seek(SeekFrom::Start(start)).await?;
+            file.write_all(trailer.as_bytes()).await?;
+            file.flush().await?;
+            file.set_len(start + trailer.len() as u64).await?;
+            return Err(error.into());
+        }
+        self.cues += count;
+        Ok(())
+    }
+}
+
 async fn append_live_subtitle_refresh(
     stream: &Stream,
     result: &StreamDownloadResult,
     options: &DownloadOptions,
     timing: SubtitleTimingContext<'_>,
+    cursor: &mut LiveCaptions,
     events: &mut Vec<ProgressEvent>,
 ) -> Result<()> {
     let base_timestamp_ms = subtitle_base_timestamp_ms(stream, options, timing);
@@ -5008,143 +5031,25 @@ async fn append_live_subtitle_refresh(
         extract_subtitle_output(stream, &result.files, base_timestamp_ms, timing).await?;
     push_raw_console_lines(events, extraction.console_lines.drain(..));
     let mut subtitle = extraction.subtitle;
-    let images = write_image_pngs(&mut subtitle, &result.temp_dir).await?;
+    let images =
+        crate::subtitle::write_image_pngs_from(&mut subtitle, &result.temp_dir, &mut cursor.image)
+            .await?;
     if !images.is_empty() {
         events.push(ProgressEvent::SubtitleProgress {
             stream_id: stream_id.clone(),
             message: "Processing Image Sub".to_string(),
         });
     }
-    if !images.is_empty() && env::var(KEEP_IMAGE_SEGMENTS_ENV).ok().as_deref() != Some("1") {
-        for path in &result.files {
-            if tokio::fs::try_exists(path).await? {
-                tokio::fs::remove_file(path).await?;
-            }
-        }
-    }
-    if let Some(parent) = result.output_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let formatted = format_subtitle(&subtitle, options.sub_format);
-    let existing = match tokio::fs::read_to_string(&result.output_path).await {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(Error::from(error)),
-    };
-    let merged = append_formatted_live_subtitle(&existing, &formatted, options.sub_format);
-    tokio::fs::write(
-        &result.output_path,
-        subtitle_output_bytes(&merged, timing.is_live_session),
-    )
-    .await?;
-    Ok(())
-}
-
-fn append_formatted_live_subtitle(
-    existing: &str,
-    refreshed: &str,
-    format: SubtitleFormat,
-) -> String {
-    if existing.trim().is_empty() {
-        return refreshed.to_string();
-    }
-    match format {
-        SubtitleFormat::Srt => append_srt_text(existing, refreshed),
-        SubtitleFormat::Vtt => append_vtt_text(existing, refreshed),
-    }
-}
-
-fn append_srt_text(existing: &str, refreshed: &str) -> String {
-    let mut output = trim_trailing_newlines(existing).to_string();
-    let rewritten = reindex_srt_text(refreshed, count_srt_cues(existing));
-    if !rewritten.trim().is_empty() {
-        let newline = platform_newline();
-        output.push_str(newline);
-        output.push_str(newline);
-        output.push_str(&rewritten);
-        output.push_str(newline);
-    }
-    output
-}
-
-fn append_vtt_text(existing: &str, refreshed: &str) -> String {
-    let mut output = trim_trailing_newlines(existing).to_string();
-    let body = refreshed
-        .strip_prefix("WEBVTT")
-        .unwrap_or(refreshed)
-        .trim_start_matches(['\r', '\n']);
-    if !body.trim().is_empty() {
-        let newline = platform_newline();
-        output.push_str(newline);
-        output.push_str(newline);
-        output.push_str(body);
-    }
-    output
-}
-
-fn reindex_srt_text(text: &str, offset: usize) -> String {
-    let lines = text.lines().collect::<Vec<_>>();
-    let newline = platform_newline();
-    let mut output = String::new();
-    let mut index = 0_usize;
-    let mut cue = 1_usize;
-    while index < lines.len() {
-        while index < lines.len() && lines[index].trim().is_empty() {
-            index += 1;
-        }
-        if index >= lines.len() {
-            break;
-        }
-        if index + 1 < lines.len()
-            && lines[index].trim().parse::<usize>().is_ok()
-            && lines[index + 1].contains(" --> ")
-        {
-            output.push_str(&(offset + cue).to_string());
-            output.push_str(newline);
-            output.push_str(lines[index + 1].trim_end());
-            output.push_str(newline);
-            index += 2;
-            while index < lines.len() && !lines[index].trim().is_empty() {
-                output.push_str(lines[index].trim_end());
-                output.push_str(newline);
-                index += 1;
-            }
-            output.push_str(newline);
-            cue += 1;
-            continue;
-        }
-        output.push_str(lines[index].trim_end());
-        output.push_str(newline);
-        index += 1;
-    }
-    if output.is_empty() {
-        text.to_string()
-    } else {
-        output
-    }
+    cursor
+        .append(&result.output_path, &subtitle, options.sub_format)
+        .await
 }
 
 fn count_srt_cues(text: &str) -> usize {
-    let lines = text.lines().collect::<Vec<_>>();
-    lines
-        .windows(2)
-        .filter(|window| window[0].trim().parse::<usize>().is_ok() && window[1].contains(" --> "))
+    text.lines()
+        .zip(text.lines().skip(1))
+        .filter(|(index, timing)| index.trim().parse::<usize>().is_ok() && timing.contains(" --> "))
         .count()
-}
-
-fn trim_trailing_newlines(value: &str) -> &str {
-    value.trim_end_matches(['\r', '\n'])
-}
-
-fn platform_newline() -> &'static str {
-    #[cfg(windows)]
-    {
-        "\r\n"
-    }
-    #[cfg(not(windows))]
-    {
-        "\n"
-    }
 }
 
 async fn write_subtitle_output_if_needed(
@@ -5175,23 +5080,10 @@ async fn write_subtitle_output_if_needed(
             message: "Processing Image Sub".to_string(),
         });
     }
-    if !options.skip_merge
-        && !images.is_empty()
-        && env::var(KEEP_IMAGE_SEGMENTS_ENV).ok().as_deref() != Some("1")
-    {
-        for path in files {
-            if tokio::fs::try_exists(path).await? {
-                tokio::fs::remove_file(path).await?;
-            }
-        }
-    }
-    if let Some(parent) = output_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
     let formatted = format_subtitle(&subtitle, options.sub_format);
-    tokio::fs::write(
+    publish_subtitle(
         output_path,
-        subtitle_output_bytes(
+        &subtitle_output_bytes(
             &formatted,
             timing.is_live_session
                 || (timing.hls.is_some() && should_format_raw_webvtt_subtitle(stream)),
@@ -5870,7 +5762,7 @@ fn live_pipe_indexes(streams: &[Stream]) -> Vec<Option<usize>> {
 async fn stream_indexed_downloads_to_live_pipe(
     downloaded: &[LiveDownloadedBatch],
     options: &DownloadOptions,
-    is_live_session: bool,
+    captions: &mut [LiveCaptions],
     live_audio_start_ms: Option<i64>,
     events: &mut Vec<ProgressEvent>,
     session: &mut LivePipeMuxSession,
@@ -5883,26 +5775,24 @@ async fn stream_indexed_downloads_to_live_pipe(
         let result = &item.result;
         decrypt_stream_files(stream, result, options, events, cancellation_token).await?;
         if stream.media_type == Some(MediaType::Subtitles) {
-            let subtitle_write = if !result.files.is_empty() && !options.skip_merge {
-                write_subtitle_output_if_needed(
+            if !result.files.is_empty()
+                && !options.skip_merge
+                && should_format_subtitle(stream, options)
+            {
+                append_live_subtitle_refresh(
                     stream,
-                    &result.files,
-                    &result.output_path,
-                    &result.temp_dir,
+                    result,
                     options,
                     SubtitleTimingContext {
-                        is_live_session,
+                        is_live_session: true,
                         live_audio_start_ms,
                         hls: None,
                         timeline: None,
                     },
+                    &mut captions[item.stream_index],
                     events,
                 )
-                .await?
-            } else {
-                SubtitleWriteOutcome::default()
-            };
-            if subtitle_write.wrote {
+                .await?;
                 events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(
                     result.output_path.clone(),
                 )));
@@ -6074,8 +5964,9 @@ async fn run_mux_after_done(
     let staged_base = staging.path().join("output");
     let staged_path = if mux_options.muxer == MuxerKind::Mp4forge {
         let path = staged_base.with_extension("mp4");
-        match run_mp4forge_mux_after_done(&files, &path).await {
+        match run_mp4forge_mux_after_done(&files, &path, cancellation_token).await {
             Ok(()) => path,
+            Err(Error::UserCancelled) => return Err(Error::UserCancelled),
             Err(error) => {
                 let Some(fallback) = mux_options.fallback_muxer else {
                     return Err(error);
@@ -6269,7 +6160,11 @@ fn manual_subtitle_mpegts_timestamp(
 }
 
 #[cfg(feature = "mp4forge")]
-async fn run_mp4forge_mux_after_done(files: &[OutputFile], output_path: &Path) -> Result<()> {
+async fn run_mp4forge_mux_after_done(
+    files: &[OutputFile],
+    output_path: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let tracks = files
         .iter()
         .map(|file| mp4forge::mux::MuxTrackSpec::path(file.file_path.clone()))
@@ -6279,14 +6174,22 @@ async fn run_mp4forge_mux_after_done(files: &[OutputFile], output_path: &Path) -
     // A large stack is required for nested mux futures. Reuse this runtime
     // and wait for the dedicated thread without occupying a blocking worker.
     let runtime = tokio::runtime::Handle::current();
-    let (done, result) = tokio::sync::oneshot::channel();
+    cancel.check()?;
+    let cancel = cancel.clone();
+    let (mut done, result) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("haki-dl-mp4forge-mux".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
-            let outcome = runtime
-                .block_on(mp4forge::mux::mux_to_path_async(&request, &output_path))
-                .map_err(|error| Error::mux(error.to_string()));
+            let outcome = runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = done.closed() => Err(Error::UserCancelled),
+                    _ = cancel.cancelled() => Err(Error::UserCancelled),
+                    result = mp4forge::mux::mux_to_path_async(&request, &output_path) =>
+                        result.map_err(|error| Error::mux(error.to_string())),
+                }
+            });
             let _ = done.send(outcome);
         })?;
     result
@@ -6295,7 +6198,11 @@ async fn run_mp4forge_mux_after_done(files: &[OutputFile], output_path: &Path) -
 }
 
 #[cfg(not(feature = "mp4forge"))]
-async fn run_mp4forge_mux_after_done(_files: &[OutputFile], _output_path: &Path) -> Result<()> {
+async fn run_mp4forge_mux_after_done(
+    _files: &[OutputFile],
+    _output_path: &Path,
+    _cancel: &CancellationToken,
+) -> Result<()> {
     Err(Error::mux(
         "mp4forge mux-after-done requires the mp4forge feature",
     ))

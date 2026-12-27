@@ -125,6 +125,27 @@ fn mss_negative_repeat_expands_to_manifest_duration() -> Result<(), Box<dyn Erro
             .as_deref(),
         Some("40000000")
     );
+    for repeat in ["-1", "5"] {
+        let custom = manifest
+            .replace("<StreamIndex ", r#"<StreamIndex TimeScale="1000" "#)
+            .replace(
+                r#"d="10000000" r="-1""#,
+                &format!(r#"d="1000" r="{repeat}""#),
+            );
+        let parsed = MssParser::new().parse(
+            &custom,
+            "https://example.test/Manifest",
+            &ParserConfig::default(),
+        )?;
+        let track = &parsed.streams[0];
+        let info = track.mss_data.as_ref().ok_or("missing track data")?;
+        assert_eq!((info.timescale, info.duration), (1000, 5000));
+        let segments =
+            &track.playlist.as_ref().ok_or("missing track")?.media_parts[0].media_segments;
+        assert_eq!(segments.len(), 5);
+        assert_eq!(segments[4].duration, 1.0);
+        assert_eq!(segments[4].name_from_var.as_deref(), Some("4000"));
+    }
     for chunks in [
         r#"<c d="10000000" r="2"/><c t="20000000" d="10000000" r="-1"/>"#,
         r#"<c d="10000000" r="-1"/><c t="30000000" d="10000000" r="2"/>"#,

@@ -61,6 +61,39 @@ impl Drop for RawModeGuard {
     }
 }
 
+pub(crate) fn read_parts(token: &crate::CancellationToken) -> Result<String> {
+    let _mode = RawModeGuard::enter()?;
+    let mut line = String::new();
+    let mut out = io::stderr();
+    loop {
+        token.check()?;
+        if !crossterm::event::poll(std::time::Duration::from_millis(100))? {
+            continue;
+        }
+        let Event::Key(key) = read()? else { continue };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Enter => {
+                write!(out, "\r\n")?;
+                return Ok(line);
+            }
+            KeyCode::Esc => return Err(Error::UserCancelled),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Err(Error::UserCancelled);
+            }
+            KeyCode::Backspace if line.pop().is_some() => write!(out, "\x08 \x08")?,
+            KeyCode::Char(c) if c.is_ascii_graphic() || c == ' ' => {
+                line.push(c);
+                write!(out, "{c}")?;
+            }
+            _ => {}
+        }
+        out.flush()?;
+    }
+}
+
 pub(crate) fn select_streams(
     streams: &[Stream],
     default_indexes: &[usize],
@@ -114,9 +147,9 @@ pub(crate) fn select_streams(
                         return Ok(selected_indexes(&state));
                     }
                 }
-                KeyCode::Esc => return Err(Error::config("interactive selection cancelled")),
+                KeyCode::Esc => return Err(Error::UserCancelled),
                 KeyCode::Char('c') if event.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Err(Error::config("interactive selection cancelled"));
+                    return Err(Error::UserCancelled);
                 }
                 _ => {}
             },

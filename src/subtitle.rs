@@ -10,9 +10,10 @@ use crate::config::SubtitleFormat;
 use crate::error::{Error, Result};
 
 #[cfg(windows)]
-const NEWLINE: &str = "\r\n";
+pub(crate) const NEWLINE: &str = "\r\n";
 #[cfg(not(windows))]
-const NEWLINE: &str = "\n";
+pub(crate) const NEWLINE: &str = "\n";
+pub(crate) const EMPTY_SRT: &str = "1\r\n00:00:00,000 --> 00:00:01,000";
 
 mod repair;
 pub(crate) use repair::repair_mapped_timing;
@@ -265,8 +266,12 @@ impl WebVttSubtitle {
 
     /// Converts cues to SRT text.
     pub fn to_srt(&self) -> String {
+        self.srt_from(0)
+    }
+
+    pub(crate) fn srt_from(&self, offset: usize) -> String {
         let mut output = String::new();
-        for (index, cue) in (1..).zip(self.non_empty_cues()) {
+        for (index, cue) in (offset + 1..).zip(self.non_empty_cues()) {
             output.push_str(&format!("{index}{NEWLINE}"));
             output.push_str(&format!(
                 "{} --> {}{NEWLINE}",
@@ -279,13 +284,13 @@ impl WebVttSubtitle {
         }
         output.push_str(NEWLINE);
         if output.trim().is_empty() {
-            "1\r\n00:00:00,000 --> 00:00:01,000".to_string()
+            EMPTY_SRT.to_string()
         } else {
             output
         }
     }
 
-    fn to_vtt_body(&self) -> String {
+    pub(crate) fn to_vtt_body(&self) -> String {
         let mut output = String::new();
         for cue in self.non_empty_cues() {
             output.push_str(&format!(
@@ -305,7 +310,7 @@ impl WebVttSubtitle {
         output
     }
 
-    fn non_empty_cues(&self) -> impl Iterator<Item = &SubtitleCue> {
+    pub(crate) fn non_empty_cues(&self) -> impl Iterator<Item = &SubtitleCue> {
         self.cues.iter().filter(|cue| !cue.payload.is_empty())
     }
 
@@ -374,47 +379,46 @@ pub(crate) fn extract_wvtt_from_segments_with_console_lines(
     if timescale == 0 {
         return Err(Error::subtitle("missing WVTT timescale"));
     }
-    let mut cues: Vec<SubtitleCue> = Vec::new();
-    let mut console_lines = Vec::new();
+    let mut output = WvttExtraction::default();
     for segment in segments {
-        let mut fragment = WvttFragment::default();
-        collect_wvtt_fragment(segment, &mut fragment)?;
-        if !fragment.saw_mdat && !fragment.saw_tfdt && !fragment.saw_trun {
-            return Err(Error::subtitle("a required WVTT box is missing"));
-        }
-        let Some(raw_payload) = fragment.mdat else {
-            return Err(Error::subtitle("WVTT media data box is missing"));
-        };
-        if fragment.presentations.is_empty() {
+        append_wvtt(&mut output, segment, timescale)?;
+    }
+    Ok(output)
+}
+
+fn append_wvtt(output: &mut WvttExtraction, segment: &[u8], timescale: u32) -> Result<()> {
+    let cues = &mut output.subtitle.cues;
+    let mut fragment = WvttFragment::default();
+    collect_wvtt_fragment(segment, &mut fragment)?;
+    if !fragment.saw_mdat && !fragment.saw_tfdt && !fragment.saw_trun {
+        return Err(Error::subtitle("a required WVTT box is missing"));
+    }
+    let Some(raw_payload) = fragment.mdat else {
+        return Err(Error::subtitle("WVTT media data box is missing"));
+    };
+    if fragment.presentations.is_empty() {
+        return Ok(());
+    }
+    let extracted = parse_wvtt_mdat(
+        &raw_payload,
+        fragment.base_time,
+        fragment.default_duration,
+        &fragment.presentations,
+        timescale,
+        &mut output.console_lines,
+    )?;
+    for cue in extracted {
+        if let Some(last) = cues.last_mut()
+            && last.end_ms == cue.start_ms
+            && last.settings == cue.settings
+            && last.payload == cue.payload
+        {
+            last.end_ms = cue.end_ms;
             continue;
         }
-        let extracted = parse_wvtt_mdat(
-            &raw_payload,
-            fragment.base_time,
-            fragment.default_duration,
-            &fragment.presentations,
-            timescale,
-            &mut console_lines,
-        )?;
-        for cue in extracted {
-            if let Some(last) = cues.last_mut()
-                && last.end_ms == cue.start_ms
-                && last.settings == cue.settings
-                && last.payload == cue.payload
-            {
-                last.end_ms = cue.end_ms;
-                continue;
-            }
-            cues.push(cue);
-        }
+        cues.push(cue);
     }
-    Ok(WvttExtraction {
-        subtitle: WebVttSubtitle {
-            cues,
-            mpegts_timestamp: 0,
-        },
-        console_lines,
-    })
+    Ok(())
 }
 
 /// Extracts WVTT cues from MP4 media segment files.
@@ -428,11 +432,15 @@ pub(crate) async fn extract_wvtt_from_files_with_console_lines(
     paths: &[PathBuf],
     timescale: u32,
 ) -> Result<WvttExtraction> {
-    let mut segments = Vec::with_capacity(paths.len());
-    for path in paths {
-        segments.push(tokio::fs::read(path).await?);
+    if timescale == 0 {
+        return Err(Error::subtitle("missing WVTT timescale"));
     }
-    extract_wvtt_from_segments_with_console_lines(&segments, timescale)
+    let mut output = WvttExtraction::default();
+    for path in paths {
+        let bytes = tokio::fs::read(path).await?;
+        append_wvtt(&mut output, &bytes, timescale)?;
+    }
+    Ok(output)
 }
 
 /// Extracts TTML documents from plain TTML file paths.
@@ -441,17 +449,7 @@ pub async fn extract_ttml_from_files(
     segment_time_ms: i64,
     base_timestamp_ms: i64,
 ) -> Result<WebVttSubtitle> {
-    let mut documents = Vec::with_capacity(paths.len());
-    for (index, path) in paths.iter().enumerate() {
-        let text = tokio::fs::read_to_string(path).await?;
-        documents.push((text, segment_time_ms.saturating_mul(index as i64)));
-    }
-    timed_documents(
-        documents
-            .iter()
-            .map(|(doc, offset)| (doc.as_str(), *offset)),
-        base_timestamp_ms,
-    )
+    read_timed_files(paths, segment_time_ms, base_timestamp_ms, false).await
 }
 
 /// Extracts STPP/TTML documents from MP4 media segment bytes.
@@ -460,26 +458,15 @@ pub fn extract_stpp_from_segments(
     segment_time_ms: i64,
     base_timestamp_ms: i64,
 ) -> Result<WebVttSubtitle> {
-    let mut documents = Vec::new();
+    let mut cues = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
-        let mdats = match collect_named_box_payloads(segment, b"mdat") {
-            Ok(mdats) => mdats,
-            Err(error) if error.to_string().contains("invalid MP4 box size") => continue,
-            Err(error) => return Err(error),
-        };
-        for payload in mdats {
-            let text = String::from_utf8_lossy(&payload);
-            for doc in split_ttml_documents(&text)? {
-                documents.push((doc, segment_time_ms.saturating_mul(index as i64)));
-            }
-        }
+        append_stpp(
+            &mut cues,
+            segment,
+            segment_time_ms.saturating_mul(index as i64),
+        )?;
     }
-    timed_documents(
-        documents
-            .iter()
-            .map(|(doc, offset)| (doc.as_str(), *offset)),
-        base_timestamp_ms,
-    )
+    Ok(finish_ttml(cues, base_timestamp_ms))
 }
 
 /// Extracts STPP/TTML documents from MP4 media segment files.
@@ -488,11 +475,39 @@ pub async fn extract_stpp_from_files(
     segment_time_ms: i64,
     base_timestamp_ms: i64,
 ) -> Result<WebVttSubtitle> {
-    let mut segments = Vec::with_capacity(paths.len());
-    for path in paths {
-        segments.push(tokio::fs::read(path).await?);
+    read_timed_files(paths, segment_time_ms, base_timestamp_ms, true).await
+}
+
+async fn read_timed_files(
+    paths: &[PathBuf],
+    segment_time_ms: i64,
+    base: i64,
+    mp4: bool,
+) -> Result<WebVttSubtitle> {
+    let mut cues = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        let offset = segment_time_ms.saturating_mul(index as i64);
+        if mp4 {
+            append_stpp(&mut cues, &tokio::fs::read(path).await?, offset)?;
+        } else {
+            append_ttml(&mut cues, &tokio::fs::read_to_string(path).await?, offset)?;
+        }
     }
-    extract_stpp_from_segments(&segments, segment_time_ms, base_timestamp_ms)
+    Ok(finish_ttml(cues, base))
+}
+
+fn append_stpp(cues: &mut Vec<TtmlSub>, segment: &[u8], offset: i64) -> Result<()> {
+    let mdats = match collect_named_box_payloads(segment, b"mdat") {
+        Ok(mdats) => mdats,
+        Err(error) if error.to_string().contains("invalid MP4 box size") => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for payload in mdats {
+        for doc in split_ttml_documents(&String::from_utf8_lossy(&payload))? {
+            append_ttml(cues, &doc, offset)?;
+        }
+    }
+    Ok(())
 }
 
 /// Extracts WebVTT-compatible cues from TTML documents.
@@ -500,73 +515,71 @@ pub fn extract_ttml_documents(
     documents: &[String],
     base_timestamp_ms: i64,
 ) -> Result<WebVttSubtitle> {
-    timed_documents(
-        documents.iter().map(|doc| (doc.as_str(), 0)),
-        base_timestamp_ms,
-    )
+    let mut cues = Vec::new();
+    for doc in documents {
+        append_ttml(&mut cues, doc, 0)?;
+    }
+    Ok(finish_ttml(cues, base_timestamp_ms))
 }
 
-fn timed_documents<'a>(
-    documents: impl Iterator<Item = (&'a str, i64)>,
-    base_timestamp_ms: i64,
-) -> Result<WebVttSubtitle> {
-    let mut final_subs: Vec<TtmlSub> = Vec::new();
-    for (document, offset) in documents {
-        if !document.contains("<tt") {
+fn append_ttml(final_subs: &mut Vec<TtmlSub>, document: &str, offset: i64) -> Result<()> {
+    if !document.contains("<tt") {
+        return Ok(());
+    }
+    let document_text = repaired_ttml_document(document);
+    let parsed = roxmltree::Document::parse(document_text.as_ref())
+        .map_err(|error| Error::subtitle(format!("invalid TTML XML: {error}")))?;
+    let clock = TtmlClock::read(parsed.root_element())?;
+    let image_map = collect_ttml_images(&parsed);
+    let paragraph_nodes = collect_ttml_paragraphs(&parsed);
+    for node in paragraph_nodes {
+        let begin = attr_local(node, "begin").unwrap_or_default();
+        let end = attr_local(node, "end").unwrap_or_default();
+        let region = attr_local(node, "region").unwrap_or_default();
+        let contents = ttml_contents(node, &image_map);
+        if contents.is_empty() {
             continue;
         }
-        let document_text = repaired_ttml_document(document);
-        let parsed = roxmltree::Document::parse(document_text.as_ref())
-            .map_err(|error| Error::subtitle(format!("invalid TTML XML: {error}")))?;
-        let clock = TtmlClock::read(parsed.root_element())?;
-        let image_map = collect_ttml_images(&parsed);
-        let paragraph_nodes = collect_ttml_paragraphs(&parsed);
-        for node in paragraph_nodes {
-            let begin = attr_local(node, "begin").unwrap_or_default();
-            let end = attr_local(node, "end").unwrap_or_default();
-            let region = attr_local(node, "region").unwrap_or_default();
-            let contents = ttml_contents(node, &image_map);
-            if contents.is_empty() {
-                continue;
-            }
-            if begin.trim().is_empty() || end.trim().is_empty() {
-                continue;
-            }
-            let sub = TtmlSub {
-                begin: clock
-                    .parse(&begin)?
-                    .checked_add(offset)
-                    .ok_or_else(invalid_time)?,
-                end: clock
-                    .parse(&end)?
-                    .checked_add(offset)
-                    .ok_or_else(invalid_time)?,
-                region,
-                contents,
-            };
-            if let Some(last) = final_subs.last_mut()
-                && last.end == sub.begin
-                && last.region == sub.region
-                && last.contents == sub.contents
-            {
-                last.end = sub.end;
-                continue;
-            }
-            if !final_subs.contains(&sub) {
-                final_subs.push(sub);
-            }
+        if begin.trim().is_empty() || end.trim().is_empty() {
+            continue;
+        }
+        let sub = TtmlSub {
+            begin: clock
+                .parse(&begin)?
+                .checked_add(offset)
+                .ok_or_else(invalid_time)?,
+            end: clock
+                .parse(&end)?
+                .checked_add(offset)
+                .ok_or_else(invalid_time)?,
+            region,
+            contents,
+        };
+        if let Some(last) = final_subs.last_mut()
+            && last.end == sub.begin
+            && last.region == sub.region
+            && last.contents == sub.contents
+        {
+            last.end = sub.end;
+            continue;
+        }
+        if !final_subs.contains(&sub) {
+            final_subs.push(sub);
         }
     }
+    Ok(())
+}
 
+fn finish_ttml(final_subs: Vec<TtmlSub>, base_timestamp_ms: i64) -> WebVttSubtitle {
     let mut grouped: Vec<((i64, i64), Vec<String>)> = Vec::new();
+    let mut positions = BTreeMap::<_, usize>::new();
     for sub in final_subs {
         let key = (sub.begin, sub.end);
-        if let Some((_, contents)) = grouped
-            .iter_mut()
-            .find(|((begin, end), _)| begin == &key.0 && end == &key.1)
-        {
+        if let Some(&index) = positions.get(&key) {
+            let contents = &mut grouped[index].1;
             contents.extend(sub.contents);
         } else {
+            positions.insert(key, grouped.len());
             grouped.push((key, sub.contents));
         }
     }
@@ -587,7 +600,7 @@ fn timed_documents<'a>(
     if base_timestamp_ms != 0 {
         subtitle.apply_base_timestamp(base_timestamp_ms);
     }
-    Ok(subtitle)
+    subtitle
 }
 
 /// Writes image subtitle payloads to numbered PNG files and rewrites cue payloads to file names.
@@ -595,23 +608,33 @@ pub async fn write_image_pngs(
     subtitle: &mut WebVttSubtitle,
     directory: &Path,
 ) -> Result<Vec<SubtitleImage>> {
-    tokio::fs::create_dir_all(directory).await?;
+    write_image_pngs_from(subtitle, directory, &mut 0).await
+}
+
+pub(crate) async fn write_image_pngs_from(
+    subtitle: &mut WebVttSubtitle,
+    directory: &Path,
+    next: &mut usize,
+) -> Result<Vec<SubtitleImage>> {
     let mut images = Vec::new();
-    let mut next_index = 0_usize;
     for (cue_index, cue) in subtitle.cues.iter_mut().enumerate() {
         let Some(encoded) = cue.payload.strip_prefix("Base64::") else {
             continue;
         };
-        let mut path;
-        loop {
-            path = directory.join(format!("{next_index}.png"));
-            next_index += 1;
-            if !tokio::fs::try_exists(&path).await? {
-                break;
-            }
+        if images.is_empty() {
+            tokio::fs::create_dir_all(directory).await?;
         }
         let bytes = base64_decode(encoded.trim())?;
-        tokio::fs::write(&path, bytes).await?;
+        let temp = crate::file_path::staging(directory).await?;
+        tokio::fs::write(&temp, &bytes).await?;
+        let path = loop {
+            let candidate = directory.join(format!("{next}.png"));
+            *next += 1;
+            if !tokio::fs::try_exists(&candidate).await? {
+                break candidate;
+            }
+        };
+        crate::file_path::publish(temp, &path).await?;
         cue.payload = path
             .file_name()
             .and_then(|value| value.to_str())

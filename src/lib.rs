@@ -7,8 +7,12 @@
 //! the history. Call [`DownloadSession::subscribe`] before starting to observe
 //! state changes from another task.
 //!
-//! For automatic stream selection, pass [`StreamSelector::Auto`] to
-//! [`DownloadRequest::with_stream_selector`] before preparing the session.
+//! Automatic and subtitle-only selection can be set on [`DownloadOptions`].
+//! A non-interactive [`StreamSelector`] supplied to [`DownloadRequest::with_stream_selector`]
+//! takes precedence. [`CompatibilityProfile::ApiSafe`] disables unsolicited
+//! terminal prompts and update checks. Progress uses the source identifier
+//! when unique, with `stream-N` assigned to any colliding selected rendition.
+//! Progress callbacks run synchronously and should return promptly.
 //!
 //! Sessions look for FFmpeg on `PATH`. To set its location explicitly, use
 //! [`DownloadOptions::ffmpeg_binary_path`]. Attach a [`ProgressCallback`] to

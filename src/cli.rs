@@ -68,7 +68,7 @@ use crate::config::{
 use crate::console::ConsoleRenderer;
 use crate::error::{Error, Result};
 use crate::event::ProgressEvent;
-use crate::manifest::{RoleType, StreamSelector};
+use crate::manifest::RoleType;
 use crate::mux::{MuxFormat, MuxImport};
 
 static CTRL_C_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -1054,17 +1054,22 @@ where
                     "Output is redirected, ANSI colors are cleared.",
                 );
             }
-            attach_console_progress_callback(&mut request, Arc::clone(&renderer));
+            let (send, writer) =
+                attach_console_progress_callback(&mut request, Arc::clone(&renderer));
             let log_level = request.options.log_level;
-            match DownloadClient::new().prepare(request) {
-                Ok(session) => match Box::pin(session.run()).await {
-                    Ok(_) => ExitCode::SUCCESS,
-                    Err(Error::UserCancelled) => ExitCode::from(130),
-                    Err(error) => {
-                        render_cli_error(&renderer, &error, language, log_level);
-                        ExitCode::from(2)
-                    }
-                },
+            let result = match DownloadClient::new().prepare(request) {
+                Ok(session) => Box::pin(session.run()).await,
+                Err(error) => Err(error),
+            };
+            // A background update check may retain a callback after the session.
+            // Close explicitly and drain terminal output before displaying errors.
+            let _ = send.send(None).await;
+            let rendered = writer
+                .await
+                .unwrap_or_else(|_| Err(Error::config("console writer stopped")));
+            match result.and(rendered) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(Error::UserCancelled) => ExitCode::from(130),
                 Err(error) => {
                     render_cli_error(&renderer, &error, language, log_level);
                     ExitCode::from(2)
@@ -1158,17 +1163,70 @@ fn handle_console_cancel() {
 fn attach_console_progress_callback(
     request: &mut DownloadRequest,
     renderer: Arc<Mutex<ConsoleRenderer>>,
+) -> (
+    tokio::sync::mpsc::Sender<Option<ProgressEvent>>,
+    tokio::task::JoinHandle<Result<()>>,
 ) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(crate::ResourceLimits::default().max_event_queue);
+    // Wait for input asynchronously so the writer cannot monopolize a
+    // blocking thread that the downloader needs for filesystem work.
+    let writer = tokio::spawn(async move {
+        let mut batch = Vec::with_capacity(64);
+        while rx.recv_many(&mut batch, 64).await != 0 {
+            let renderer = Arc::clone(&renderer);
+            let (reusable, drained) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut renderer = renderer
+                    .lock()
+                    .map_err(|_| Error::config("console renderer state is unavailable"))?;
+                let mut drained = false;
+                for event in batch.drain(..) {
+                    let Some(event) = event else {
+                        drained = true;
+                        break;
+                    };
+                    renderer.render_stdout(&event)?;
+                }
+                Ok((batch, drained))
+            })
+            .await
+            .map_err(|_| Error::config("console writer stopped"))??;
+            if drained {
+                break;
+            }
+            batch = reusable;
+        }
+        Ok(())
+    });
     let existing_callback = request.progress_callback.take();
+    let sender = tx.clone();
     request.progress_callback = Some(ProgressCallback::new(move |event: &ProgressEvent| {
         if let Some(callback) = &existing_callback {
             callback.emit(event)?;
         }
-        renderer
-            .lock()
-            .map_err(|_| Error::config("console renderer state is unavailable"))?
-            .render_stdout(event)
+        // The renderer ignores segment lifecycle events. Only coalesce
+        // transient screen samples after delivering every event to the API.
+        match event {
+            ProgressEvent::SegmentQueued { .. }
+            | ProgressEvent::SegmentStarted { .. }
+            | ProgressEvent::SegmentRetry { .. }
+            | ProgressEvent::SegmentFinished { .. } => return Ok(()),
+            ProgressEvent::SegmentProgress(_) | ProgressEvent::AggregateProgress(_)
+                if sender.capacity() < 128 =>
+            {
+                return Ok(());
+            }
+            ProgressEvent::StreamProgress(p)
+                if p.total_segments != Some(p.completed_segments) && sender.capacity() < 128 =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+        sender
+            .try_send(Some(event.clone()))
+            .map_err(|_| Error::config("console writer unavailable or too slow"))
     }));
+    (tx, writer)
 }
 
 fn render_cli_error(
@@ -1898,13 +1956,7 @@ impl Parser {
             options.binary_merge = true;
         }
 
-        let stream_selector = if options.sub_only {
-            StreamSelector::SubtitlesOnly
-        } else if options.auto_select {
-            StreamSelector::Auto
-        } else {
-            StreamSelector::default()
-        };
+        let stream_selector = options.selector();
         Ok(ParsedCliResult::Public(CliParseResult::Request(Box::new(
             DownloadRequest::new(input)
                 .with_options(options)
@@ -3295,7 +3347,7 @@ fn help_option_description(row: &CliOptionSchema) -> String {
             "Download only part of the segments. Use \"--morehelp custom-range\" for more details"
         }
         "ad_keyword" => "Set URL keywords (regular expressions) for AD segments",
-        "max_speed" => "Set speed limit, Mbps or Kbps, for example: 15M 100K.",
+        "max_speed" => "Set per-stream speed limit in MiB/s or KiB/s, for example: 15M 100K.",
         "mux_after_done" => {
             "Mux the downloaded streams after all tasks finish. Use \"--morehelp mux-after-done\" for more details"
         }

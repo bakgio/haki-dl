@@ -4,6 +4,18 @@ use crate::event::ProgressEvent;
 use crate::mux::OutputFile;
 use std::path::{Path, PathBuf};
 
+pub(super) async fn publish_subtitle(path: &Path, bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        return Err(Error::subtitle("empty subtitle output"));
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    tokio::fs::create_dir_all(parent).await?;
+    let staging = crate::file_path::staging(parent).await?;
+    tokio::fs::write(&staging, bytes).await?;
+    crate::file_path::publish(staging, path).await?;
+    Ok(())
+}
+
 pub(super) async fn finalize_mux_output_path(
     staged: PathBuf,
     base: &Path,

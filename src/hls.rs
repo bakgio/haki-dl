@@ -445,7 +445,10 @@ impl HlsParser {
         let mut provider_ad_removed = false;
         let mut inside_provider_ad = false;
 
-        for line in text.lines().filter(|line| !line.is_empty()) {
+        for (index, line) in text.lines().filter(|line| !line.is_empty()).enumerate() {
+            if index % 512 == 511 {
+                tokio::task::yield_now().await;
+            }
             if let Some(value) = line.strip_prefix("#EXT-X-BYTERANGE:") {
                 pending_range = Some(value);
                 expect_segment = true;
