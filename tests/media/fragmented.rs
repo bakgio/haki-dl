@@ -14,6 +14,9 @@ fn binary_plan(files: &[PathBuf], gaps: &[Option<u64>]) -> io::Result<Option<Vec
 #[test]
 fn dash_cannot_binary_join_different_initializations() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
+    // A timing-only initialization is enough to compare clocks, but it
+    // cannot identify the single media track required by local tools.
+    assert!(fragment::recording_track(&init(0, 1, 1000)).is_none());
     let files = write_inputs(
         &dir,
         &[

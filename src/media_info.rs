@@ -33,16 +33,25 @@ pub(crate) async fn probe_ffmpeg_media_infos(binary: &Path, file: &Path) -> Resu
     if file.as_os_str().is_empty() || tokio::fs::metadata(file).await.is_err() {
         return Ok(Vec::new());
     }
-    let output = tokio::process::Command::new(binary)
-        .kill_on_drop(true)
-        .arg("-hide_banner")
-        .arg("-i")
-        .arg(file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|error| Error::compatibility(error.to_string()))?;
+    probe_input(binary, file).await
+}
+
+pub(crate) async fn probe_input(binary: &Path, file: &Path) -> Result<Vec<MediaInfo>> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new(binary)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .arg("-hide_banner")
+            .arg("-i")
+            .arg(file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .map_err(|_| Error::compatibility("media probe timed out"))?
+    .map_err(|error| Error::compatibility(error.to_string()))?;
     parse_ffmpeg_media_infos(&String::from_utf8_lossy(&output.stderr))
 }
 

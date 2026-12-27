@@ -20,6 +20,9 @@
 //! `--config FILE` to choose another file or `--no-config` to skip it.
 //! Use one or more options per line, quote values containing spaces, and
 //! begin comments with `#`. Explicit options override single-value defaults.
+//! Use `@FILE` to expand a quoted argument list (up to 32 levels and 1 MiB).
+//! Paths resolve from the working directory. Use `--` before a literal input
+//! beginning with `-` or `@`. For local `mux`, explicit imports replace saved imports.
 //! Library calls to [`parse_args`] only read explicitly requested files.
 //!
 //! # Selecting media
@@ -35,7 +38,8 @@
 //! Use `doctor --json` to inspect installed tools. Use `concat` to join bytes,
 //! `merge` to combine ordered segments with FFmpeg, or `mux` to package tracks.
 //! Preview file operations with `--dry-run`. Existing files are protected unless
-//! you pass `--overwrite`. Each command supports `--help`.
+//! you pass `--overwrite`. File tools write progress to stderr and the result path
+//! to stdout. Each command supports `--help`.
 //!
 //! Directory inputs use natural file order. Use `-i DIR --pattern "*.ts"`
 //! to choose files explicitly. Automatic discovery includes subtitles for
@@ -1028,8 +1032,8 @@ where
         return match result {
             Ok(code) => code,
             Err(error) => {
-                render_standalone_cli_error(&error, detected_language);
-                ExitCode::from(2)
+                eprintln!("{}", cli_error_text(&error, detected_language));
+                ExitCode::FAILURE
             }
         };
     }
@@ -1398,6 +1402,12 @@ impl Parser {
 
     async fn parse(mut self) -> Result<ParsedCliResult> {
         while let Some(raw_token) = self.take_token() {
+            if raw_token == "--" {
+                while let Some(literal) = self.take_token() {
+                    self.set_input(literal, None)?;
+                }
+                break;
+            }
             let (token, inline_value) = split_inline_option(raw_token);
             let option_name = token.clone();
             match option_name.as_str() {
@@ -2898,6 +2908,9 @@ fn pre_scan_ui_language(tokens: &[String]) -> Option<UiLanguage> {
     let mut index = 0_usize;
     while index < tokens.len() {
         let token = &tokens[index];
+        if token == "--" {
+            break;
+        }
         let (name, inline_value) = split_inline_option(token.clone());
         if name == "--ui-language" {
             let value = match inline_value {

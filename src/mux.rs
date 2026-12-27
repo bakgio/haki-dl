@@ -349,6 +349,16 @@ fn append_video_tags<'a>(
     infos: impl Iterator<Item = &'a MediaInfo>,
     format: MuxFormat,
 ) {
+    for (index, tag) in video_tags(infos, format) {
+        command.push_str(&format!(" -tag:v:{index} {tag}"));
+    }
+}
+
+pub(crate) fn video_tags<'a>(
+    infos: impl Iterator<Item = &'a MediaInfo>,
+    format: MuxFormat,
+) -> Vec<(usize, &'static str)> {
+    let mut tags = Vec::new();
     for (index, info) in infos
         .filter(|info| {
             info.media_type
@@ -389,8 +399,9 @@ fn append_video_tags<'a>(
             MuxFormat::Mkv if info.dolby_vision => "hvc1",
             _ => continue,
         };
-        command.push_str(&format!(" -tag:v:{index} {tag}"));
+        tags.push((index, tag));
     }
+    tags
 }
 
 pub(crate) fn plan_merge_input(
@@ -592,7 +603,9 @@ pub(crate) fn plan_timed_ffmpeg_mux(
         command.push_str(&format!(" -i \"{}\" ", file.file_path.display()));
     }
     for index in 0..files.len() {
-        command.push_str(&format!(" -map {index} "));
+        command.push_str(&format!(
+            " -map {index}:v? -map {index}:a? -map {index}:s? "
+        ));
     }
     let has_srt = files
         .iter()
@@ -609,36 +622,50 @@ pub(crate) fn plan_timed_ffmpeg_mux(
     }
     command.push_str(" -map_metadata -1 ");
     let mut stream_index = 0_usize;
+    let (mut video_count, mut audio_count, mut subtitle_count) = (0, 0, 0);
     for file in files {
         let (language, description) = mux_language_and_description(file);
-        command.push_str(&format!(
-            " -metadata:s:{stream_index} language=\"{}\" ",
-            language
-        ));
-        if let Some(description) = &description
-            && !description.is_empty()
-        {
-            command.push_str(&format!(
-                " -metadata:s:{stream_index} title=\"{description}\" "
-            ));
+        let mut count = 0;
+        for info in &file.media_infos {
+            match info.media_type.as_deref() {
+                Some("Video") => video_count += 1,
+                Some("Audio") => audio_count += 1,
+                Some("Subtitle" | "Subtitles") => subtitle_count += 1,
+                _ => continue,
+            }
+            count += 1;
         }
-        stream_index += file.media_infos.len().max(1);
+        // Unprobed callers may only have manifest-level stream information.
+        if count == 0 {
+            match file.media_type {
+                Some(MediaType::Audio) => audio_count += 1,
+                Some(MediaType::Subtitles) => subtitle_count += 1,
+                _ => video_count += 1,
+            }
+            count = 1;
+        }
+        for _ in 0..count {
+            command.push_str(&format!(
+                " -metadata:s:{stream_index} language=\"{}\" ",
+                language
+            ));
+            if let Some(title) = description.as_ref().filter(|v| !v.is_empty()) {
+                command.push_str(&format!(" -metadata:s:{stream_index} title=\"{title}\" "));
+            }
+            stream_index += 1;
+        }
     }
-    if files.iter().any(|file| {
-        file.media_type != Some(MediaType::Audio) && file.media_type != Some(MediaType::Subtitles)
-    }) {
+    if video_count > 0 {
         command.push_str(" -disposition:v:0 default ");
     }
-    let audio_count = files
-        .iter()
-        .filter(|file| file.media_type == Some(MediaType::Audio))
-        .count();
+    if subtitle_count > 0 {
+        command.push_str(" -disposition:s 0 ");
+    }
     if audio_count > 0 {
         command.push_str(" -disposition:a:0 default ");
         for index in 1..audio_count {
             command.push_str(&format!(" -disposition:a:{index} 0 "));
         }
-        command.push_str(" -disposition:s 0 ");
     }
     if date_info {
         let generated_date;
@@ -680,20 +707,20 @@ pub fn plan_mkvmerge_mux(
     let mut audio_default_seen = false;
     for file in files {
         let (language, description) = mux_language_and_description(file);
-        command.push_str(&format!(" --language 0:\"{}\" ", language));
+        command.push_str(&format!(" --language -1:\"{}\" ", language));
         if file.media_type == Some(MediaType::Subtitles) {
-            command.push_str(" --default-track 0:no ");
+            command.push_str(" --default-track -1:no ");
         }
         if file.media_type == Some(MediaType::Audio) {
             if audio_default_seen {
-                command.push_str(" --default-track 0:no ");
+                command.push_str(" --default-track -1:no ");
             }
             audio_default_seen = true;
         }
         if let Some(description) = &description
             && !description.is_empty()
         {
-            command.push_str(&format!(" --track-name 0:\"{description}\" "));
+            command.push_str(&format!(" --track-name -1:\"{description}\" "));
         }
         command.push_str(&format!(" \"{}\" ", file.file_path.display()));
     }

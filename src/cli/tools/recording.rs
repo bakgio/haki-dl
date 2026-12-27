@@ -52,10 +52,20 @@ impl Track {
             "m4s" => {
                 let init = read(first).await?;
                 track.language = subtitle::track_language(&init).filter(|s| s != "und");
-                if subtitle::check_stpp_init(&init) {
-                    Some(Caption::Stpp)
-                } else {
-                    subtitle::check_wvtt_init(&init)?.map(Caption::Wvtt)
+                let (handler, entry, scale) =
+                    crate::fragment::recording_track(&init).ok_or_else(|| {
+                        Error::config("expected a single initialized recording track")
+                    })?;
+                match (&handler, &entry) {
+                    (_, b"encv" | b"enca" | b"encs" | b"enct") => {
+                        return Err(Error::config(
+                            "protected recording needs a clear track for merge or mux",
+                        ));
+                    }
+                    (b"vide" | b"soun", _) => None,
+                    (_, b"stpp") => Some(Caption::Stpp),
+                    (_, b"wvtt") => Some(Caption::Wvtt(scale)),
+                    _ => return Err(Error::config("unsupported recording track type")),
                 }
             }
             _ => None,

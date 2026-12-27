@@ -607,8 +607,18 @@ async fn read_source_probe_body(
     transport: &DefaultHttpClient,
 ) -> Result<Vec<u8>> {
     const PROBE_SIZE: usize = 188 * 5;
+    let mime = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let declared_text =
+        mime.and_then(crate::source::content_type_charset).is_some() && !binary_mime(mime, &[]);
+    let encoded = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
     let mut body = Vec::new();
-    while body.len() < PROBE_SIZE {
+    while body.len() < PROBE_SIZE && !encoded {
         let Some(chunk) = response
             .chunk()
             .await
@@ -616,24 +626,33 @@ async fn read_source_probe_body(
         else {
             return Ok(body);
         };
-        // A network read may end in the middle of the first TS packet. A
-        // binary signature is conclusive only once TS framing is ruled out.
         body.extend_from_slice(&chunk);
         let sample = &body[..body.len().min(PROBE_SIZE)];
-        if source_probe_is_mpeg2_ts(sample)
-            || (sample.len() >= 188 * 3 || sample.first() != Some(&0x47))
-                && source_probe_looks_binary(sample)
+        // A BOM can itself span chunks. Wide text contains NUL bytes even
+        // when the entire manifest is valid. Read it through EOF.
+        if crate::source::encoding::possible_mark(sample) {
+            if sample.len() < 4 {
+                continue;
+            }
+            break;
+        }
+        if crate::source::is_mpeg2_ts_buffer(sample)
+            || (!declared_text
+                && (sample.len() >= 188 * 3 || sample.first() != Some(&0x47))
+                && crate::source::looks_like_binary(sample))
         {
             return Ok(body);
         }
     }
-    if binary_mime(
-        response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-        &body,
-    ) {
+    if !encoded
+        && binary_mime(
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            &body,
+        )
+    {
         return Ok(body);
     }
     while let Some(chunk) = response
@@ -658,75 +677,10 @@ pub(crate) fn binary_mime(content_type: Option<&str>, body: &[u8]) -> bool {
     let text = prefix.trim_start_matches('\u{feff}').trim_start();
     !text.starts_with("#EXTM3U")
         && !text.starts_with('<')
-        && !body.starts_with(&[0xff, 0xfe])
-        && !body.starts_with(&[0xfe, 0xff])
+        && (body.is_empty() || !crate::source::encoding::possible_mark(body))
         && (mime == "application/octet-stream"
             || mime.starts_with("video/")
             || mime.starts_with("audio/") && !mime.contains("mpegurl"))
-}
-
-fn source_probe_is_mpeg2_ts(buffer: &[u8]) -> bool {
-    const PACKET_SIZE: usize = 188;
-    if buffer.len() < PACKET_SIZE {
-        return false;
-    }
-    let packet_count = std::cmp::min(buffer.len() / PACKET_SIZE, 5);
-    let sync_count = (0..packet_count)
-        .filter(|index| buffer[index * PACKET_SIZE] == 0x47)
-        .count();
-    sync_count >= 3
-}
-
-fn source_probe_looks_binary(data: &[u8]) -> bool {
-    if data.is_empty() {
-        return false;
-    }
-    let mut non_text = 0_usize;
-    let mut total = 0_usize;
-    let mut index = 0_usize;
-    while index < data.len() {
-        let byte = data[index];
-        total += 1;
-        if byte == 0 {
-            return true;
-        }
-        if (0x20..=0x7e).contains(&byte) || matches!(byte, 0x09 | 0x0a | 0x0d) {
-            index += 1;
-            continue;
-        }
-        let seq_len = source_probe_utf8_sequence_length(byte);
-        if seq_len > 1
-            && index + seq_len <= data.len()
-            && source_probe_valid_utf8_sequence(&data[index..index + seq_len])
-        {
-            index += seq_len;
-            continue;
-        }
-        non_text += 1;
-        index += 1;
-    }
-    (non_text as f64 / total as f64) > 0.3
-}
-
-fn source_probe_utf8_sequence_length(byte: u8) -> usize {
-    if byte & 0x80 == 0x00 {
-        1
-    } else if byte & 0xe0 == 0xc0 {
-        2
-    } else if byte & 0xf0 == 0xe0 {
-        3
-    } else if byte & 0xf8 == 0xf0 {
-        4
-    } else {
-        1
-    }
-}
-
-fn source_probe_valid_utf8_sequence(seq: &[u8]) -> bool {
-    if seq.len() <= 1 {
-        return false;
-    }
-    seq.iter().skip(1).all(|byte| byte & 0xc0 == 0x80)
 }
 
 fn resolve_redirect(base: &str, location: &str) -> String {

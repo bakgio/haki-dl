@@ -41,6 +41,8 @@ fn hevc_and_dolby_tags_use_the_video_index_and_profile() -> Result<(), Box<dyn E
             )
         };
         let mp4 = plan(MuxFormat::Mp4)?.arguments;
+        assert!(mp4.contains("-map 0:v? -map 0:a? -map 0:s?"));
+        assert!(mp4.contains("-metadata:s:2 language="));
         assert!(mp4.contains(&format!("-tag:v:1 {expected}")));
         assert!(!mp4.contains("-tag:v:0"));
         assert_eq!(

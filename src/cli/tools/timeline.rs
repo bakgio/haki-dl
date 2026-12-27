@@ -4,7 +4,6 @@ use crate::subtitle::{parse_timestamp_ms, repair_mapped_timing};
 use std::time::Duration;
 
 async fn probe(binary: &Path, path: &Path) -> Option<(i64, i64)> {
-    let path = tokio::fs::canonicalize(path).await.ok()?;
     let out = tokio::time::timeout(
         Duration::from_secs(5),
         Command::new(binary)
@@ -43,7 +42,7 @@ pub(super) async fn prepare(
         if subtitle(p) || matches!(extension(p).as_str(), "ass" | "ssa" | "sup" | "sub" | "idx") {
             continue;
         }
-        let Some((start, end)) = probe(binary, p).await else {
+        let Some((start, end)) = probe(binary, &plan.input(i, p).await?).await else {
             eprintln!("Media clock unavailable. Keeping original timestamps.");
             return Ok(Vec::new());
         };

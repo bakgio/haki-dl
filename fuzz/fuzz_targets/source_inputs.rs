@@ -1,5 +1,8 @@
 #![no_main]
 
+#[path = "../../src/source/encoding.rs"]
+mod encoding;
+
 #[path = "support/runtime.rs"]
 mod runtime;
 
@@ -14,6 +17,27 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let text = String::from_utf8_lossy(data);
+    // Exercise malformed encodings and verify full scalar round trips.
+    let _ = encoding::decode(data, None);
+    for mark in [
+        &[0xff, 0xfe, 0, 0][..],
+        &[0, 0, 0xfe, 0xff],
+        &[0xfe, 0xff],
+        &[0xff, 0xfe],
+    ] {
+        assert!((1..=mark.len()).all(|n| encoding::possible_mark(&mark[..n])));
+        let _ = encoding::decode(&[mark, data].concat(), None);
+    }
+    for encode in [u32::to_be_bytes, u32::to_le_bytes] {
+        let bytes = std::iter::once('\u{feff}')
+            .chain(text.chars())
+            .flat_map(|c| encode(u32::from(c)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            encoding::decode(&bytes, Some("utf-16")).as_deref(),
+            Some(text.as_ref())
+        );
+    }
     let base64_url = format!("base64://{text}");
     let hex_url = format!("hex://{}", hex_text(data));
     let loader = SourceLoader::new();

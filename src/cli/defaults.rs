@@ -94,20 +94,92 @@ fn tokenize(input: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+const MAX_BYTES: usize = 1024 * 1024;
+
+async fn read_options(path: &std::path::Path, budget: &mut usize) -> Result<Vec<String>> {
+    let file = tokio::fs::File::open(path).await?;
+    if !file.metadata().await?.is_file() {
+        return Err(Error::config("expected a regular argument file"));
+    }
+    let mut text = String::new();
+    file.take(*budget as u64 + 1)
+        .read_to_string(&mut text)
+        .await?;
+    *budget = budget
+        .checked_sub(text.len())
+        .ok_or_else(|| Error::config("argument files exceed 1 MiB"))?;
+    tokenize(&text)
+}
+
+// Only the current chain is active. The same file can appear in separate branches.
+async fn expand(tokens: Vec<String>) -> Result<Vec<String>> {
+    if !tokens.iter().any(|t| t.starts_with('@') && t.len() > 1) {
+        return Ok(tokens);
+    }
+    let mut stack = vec![(None, tokens.into_iter())];
+    let mut out = Vec::new();
+    let mut budget = MAX_BYTES;
+    let mut literal = false;
+    let mut includes = 0;
+    while let Some((_, iter)) = stack.last_mut() {
+        let Some(token) = iter.next() else {
+            stack.pop();
+            continue;
+        };
+        literal |= token == "--";
+        if literal || !token.starts_with('@') || token.len() == 1 {
+            out.push(token);
+            continue;
+        }
+        includes += 1;
+        if stack.len() > 32 || includes > 1024 {
+            return Err(Error::config("argument file expansion limit exceeded"));
+        }
+        let path = tokio::fs::canonicalize(&token[1..]).await?;
+        if stack.iter().any(|(p, _)| p.as_ref() == Some(&path)) {
+            return Err(Error::config("cyclic argument file reference"));
+        }
+        let entries = read_options(&path, &mut budget).await?;
+        stack.push((Some(path), entries.into_iter()));
+    }
+    Ok(out)
+}
+
 pub(super) async fn merge(tokens: Vec<String>, automatic: bool) -> Result<Vec<String>> {
+    // Shell completion must work with incomplete filenames and missing defaults.
+    let completion = tokens
+        .iter()
+        .take_while(|t| *t != "--")
+        .any(|t| t == "--generate-completion" || t.starts_with("--generate-completion="));
+    let tokens = if completion {
+        tokens
+    } else {
+        expand(tokens).await?
+    };
+    let mut supplied = BTreeSet::new();
     let mut explicit = BTreeSet::new();
     let mut path = None;
     let mut disabled = false;
     let mut args = Vec::new();
     let mut rest = tokens.as_slice();
     while let Some(arg) = rest.first() {
+        if arg == "--" {
+            args.extend_from_slice(rest);
+            break;
+        }
         let Some(spec) = row(arg) else {
             args.push(arg.clone());
             rest = &rest[1..];
             continue;
         };
+        if !supplied.insert(spec.canonical) && spec.value_kind != CliSchemaValueKind::Repeatable {
+            return Err(Error::config(format!(
+                "{} may only be specified once",
+                spec.canonical
+            )));
+        }
         let n = width(rest, spec);
-        if n > rest.len() {
+        if n > rest.len() || (n > 1 && rest[1] == "--") {
             return Err(Error::config(format!("{arg} requires a value")));
         }
         let value = arg
@@ -157,25 +229,17 @@ pub(super) async fn merge(tokens: Vec<String>, automatic: bool) -> Result<Vec<St
     let Some(path) = path.or_else(|| automatic.then(default_path).flatten()) else {
         return Ok(args);
     };
-    let file = match tokio::fs::File::open(path).await {
-        Ok(f) => f,
-        Err(e) if !mandatory && e.kind() == std::io::ErrorKind::NotFound => return Ok(args),
-        Err(e) => return Err(e.into()),
-    };
-    const MAX: u64 = 1024 * 1024;
-    if !file.metadata().await?.is_file() {
-        return Err(Error::config("configuration must be a regular file"));
+    if !mandatory && !tokio::fs::try_exists(&path).await? {
+        return Ok(args);
     }
-    let mut data = String::new();
-    file.take(MAX + 1).read_to_string(&mut data).await?;
-    if data.len() as u64 > MAX {
-        return Err(Error::config("configuration exceeds 1 MiB"));
-    }
-    let defaults = tokenize(&data)?;
+    let defaults = expand(vec![format!("@{}", path.display())]).await?;
     let utility = args
         .first()
         .map(String::as_str)
         .filter(|name| automatic && super::tools::is_command(name));
+    if utility == Some("mux") && supplied.contains("mux_import") {
+        explicit.insert("mux_import");
+    }
     let mut rest = defaults.as_slice();
     let mut merged = Vec::new();
     while let Some(arg) = rest.first() {
@@ -221,7 +285,28 @@ pub(super) fn completion() -> String {
         .map(|w| format!("'{w}'"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!(
-        "Register-ArgumentCompleter -Native -CommandName haki-dl -ScriptBlock {{\n    param($wordToComplete, $commandAst, $cursorPosition)\n    @({words}) | Where-Object {{ $_.StartsWith($wordToComplete, [StringComparison]::OrdinalIgnoreCase) }}\n}}"
-    )
+    r#"Register-ArgumentCompleter -Native -CommandName haki-dl -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $words = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -le ($cursorPosition - $wordToComplete.Length) } | ForEach-Object { $_.Extent.Text })
+    if ($words -contains '--') { return }
+    $common = @('--help','--config','--no-config','--ui-language','--no-ansi-color','--force-ansi-console')
+    $file = $common + @('-i','--input','--input-dir','-o','--output','--pattern','--dry-run','--overwrite')
+    $choices = switch ($words[-1]) {
+        '--muxer' { 'ffmpeg','mkvmerge' }
+        '--ffmpeg-concat-mode' { 'LOCAL_HTTP','PROTOCOL','DEMUXER' }
+        '--ui-language' { 'auto','en-US' }
+        '--http-version' { '1.1','2' }
+        '--generate-completion' { 'powershell' }
+        default {
+            switch ([string]$words[1]) {
+                'concat' { $file }
+                'merge' { $file + @('--ffmpeg-binary-path','--ffmpeg-concat-mode') }
+                'mux' { $file + @('--ffmpeg-binary-path','--mkvmerge-binary-path','--auto-subtitle-fix','--mux-import','--title','--muxer') }
+                'doctor' { $common + @('--json','--tool-timeout','--ffmpeg-binary-path','--mkvmerge-binary-path','--decryption-engine','--decryption-binary-path') }
+                default { @(__OPTIONS__) }
+            }
+        }
+    }
+    $choices | Where-Object { $_.StartsWith($wordToComplete, [StringComparison]::OrdinalIgnoreCase) }
+}"#.replace("__OPTIONS__", &words)
 }

@@ -232,6 +232,7 @@ pub(super) struct Group {
 #[derive(Default)]
 pub(super) struct Plan {
     pub(super) groups: Vec<Group>,
+    pub(super) servers: BTreeMap<usize, crate::concat::Input>,
     pub(super) protected: Vec<PathBuf>,
     pub(super) sources: Vec<PathBuf>,
     pub(super) demux: bool,
@@ -304,8 +305,11 @@ impl Plan {
         if let Some(paths) = rules.track(&files, explicit || part, op == "concat")? {
             self.recording = true;
             self.sources.extend(files);
-            let track = if op == "mux" {
-                Some(super::recording::Track::inspect(&paths).await?)
+            let track = if op == "mux"
+                || (op == "merge" && paths.last().is_some_and(|p| extension(p) == "m4s"))
+            {
+                let info = super::recording::Track::inspect(&paths).await?;
+                (op == "mux").then_some(info)
             } else {
                 None
             };
@@ -392,11 +396,20 @@ impl Plan {
         Ok(plan)
     }
 
+    pub(super) async fn input(&self, index: usize, path: &Path) -> Result<PathBuf> {
+        if let Some(server) = self.servers.get(&index) {
+            Ok(PathBuf::from(&server.url))
+        } else {
+            Ok(tokio::fs::canonicalize(path).await?)
+        }
+    }
+
     pub(super) async fn materialize(
         &mut self,
         dir: &Path,
         mux: bool,
         demux: bool,
+        mkvmerge: bool,
     ) -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
         let tracks = dir.join("tracks");
@@ -413,7 +426,13 @@ impl Plan {
                     continue;
                 };
                 paths.push(path);
-            } else if (mux || (demux && initialized)) && files.len() > 1 {
+            } else if !mkvmerge && (mux || (demux && initialized)) && files.len() > 1 {
+                self.servers
+                    .insert(paths.len(), crate::concat::Input::serve(files).await?);
+                // Keep the path for format detection. Only generated URLs
+                // can replace a local path when constructing tool arguments.
+                paths.push(files[0].clone());
+            } else if mux && files.len() > 1 {
                 tokio::fs::create_dir_all(&tracks).await?;
                 let path = tracks.join(format!("{i}.{}", extension(&files[0])));
                 crate::combine_files(files, &path).await?;

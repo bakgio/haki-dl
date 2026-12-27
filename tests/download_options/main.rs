@@ -87,6 +87,32 @@ async fn explicit_flags_override_file_defaults_and_preserve_quoted_paths() -> Re
             .await
             .is_err()
     );
+    let nested = dir.path().join("nested arguments");
+    let include = format!("@{}", nested.display());
+    fs::write(&nested, "--thread-count 6\n--save-name \"evening news\"")?;
+    fs::write(&file, format!("\"{include}\"\n--auto-select"))?;
+    let CliParseResult::Request(request) =
+        parse_args(["--config", &path, "--thread-count=2", "--", "--no-config"]).await?
+    else {
+        return Err(Error::config("missing request"));
+    };
+    assert_eq!(request.input, "--no-config");
+    assert_eq!(request.options.save_name.as_deref(), Some("evening news"));
+    assert_eq!(request.options.thread_count, 2);
+    fs::write(&nested, "-H 'Accept: text/plain'")?;
+    let CliParseResult::Request(request) =
+        parse_args([&include[..], &include, "--", "@literal"]).await?
+    else {
+        return Err(Error::config("missing request"));
+    };
+    assert_eq!(request.input, "@literal");
+    fs::write(&nested, format!("\"@{path}\""))?;
+    assert!(parse_args([&include[..]]).await.is_err());
+    assert!(
+        parse_args(["input", "--thread-count", "2", "--thread-count=3"])
+            .await
+            .is_err()
+    );
     for text in [
         "--config nested",
         "--save-name 'open",
@@ -188,13 +214,27 @@ fn local_concat_orders_inputs_and_preserves_existing_files() -> Result<()> {
             .args(extra)
             .output()
     };
-    assert!(run(&["--dry-run"])?.status.success());
+    let preview = run(&["--dry-run"])?;
+    assert!(preview.status.success());
+    assert_eq!(String::from_utf8_lossy(&preview.stdout).lines().count(), 1);
+    assert!(!run(&["--dry-run", "--pattern", "*.ts"])?.status.success());
     assert!(!path.join("movie.mp4").exists());
-    assert!(run(&[])?.status.success());
+    let finished = run(&[])?;
+    assert!(finished.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&finished.stdout).trim(),
+        path.join("movie.mp4").to_string_lossy()
+    );
+    assert!(String::from_utf8_lossy(&finished.stderr).contains("Completed"));
     assert_eq!(fs::read(path.join("movie.mp4"))?, b"initclip-2clip-10");
     fs::write(path.join("movie.mp4"), "existing")?;
-    assert!(!run(&[])?.status.success());
+    assert_eq!(run(&[])?.status.code(), Some(1));
     assert_eq!(fs::read(path.join("movie.mp4"))?, b"existing");
+    fs::remove_file(path.join("movie.mp4"))?;
+    fs::hard_link(path.join("init.m4s"), path.join("movie.mp4"))?;
+    assert!(!run(&["--overwrite"])?.status.success());
+    assert_eq!(fs::read(path.join("movie.mp4"))?, b"init");
+
     Ok(())
 }
 

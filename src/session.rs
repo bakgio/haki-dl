@@ -4797,13 +4797,32 @@ fn merge_input_files(
     files
 }
 
-pub(crate) async fn write_ffmpeg_concat_list(files: &[PathBuf], path: &Path) -> Result<()> {
+async fn write_ffmpeg_concat_list(files: &[PathBuf], path: &Path) -> Result<()> {
+    write_concat_sources(files, path, |_| None).await
+}
+
+pub(crate) async fn write_concat_sources<'a>(
+    files: &[PathBuf],
+    path: &Path,
+    url: impl Fn(usize) -> Option<&'a str>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     let mut text = String::new();
-    for file in files {
+    for (index, file) in files.iter().enumerate() {
+        if let Some(local) = url(index) {
+            text.push_str(&format!("file '{local}'\n"));
+            continue;
+        }
         let absolute = absolute_path(file)?;
+        if absolute
+            .as_os_str()
+            .to_string_lossy()
+            .contains(['\r', '\n'])
+        {
+            return Err(Error::config("invalid file name in concatenation list"));
+        }
         let normalized = absolute.to_string_lossy().replace('\\', "/");
         let escaped = normalized.replace('\'', "'\\''");
         text.push_str("file '");
@@ -6016,7 +6035,7 @@ async fn run_mux_after_done(
     let Some(mux_options) = &options.mux_after_done else {
         return Ok(());
     };
-    let files = output_files_with_imports(
+    let mut files = output_files_with_imports(
         generated_outputs.to_vec(),
         &options.mux_imports,
         mux_options.skip_sub,
@@ -6058,6 +6077,9 @@ async fn run_mux_after_done(
                         muxer_name(fallback)
                     ),
                 });
+                if fallback == MuxerKind::Ffmpeg {
+                    probe_imports(&mut files, options, cancellation_token).await?;
+                }
                 let plan = mp4forge_fallback_mux_command_plan(
                     mux_options,
                     fallback,
@@ -6071,6 +6093,9 @@ async fn run_mux_after_done(
             }
         }
     } else {
+        if mux_options.muxer == MuxerKind::Ffmpeg {
+            probe_imports(&mut files, options, cancellation_token).await?;
+        }
         let plan = mux_command_plan(mux_options, options, &files, &staged_base, delays)?;
         run_mux_command_plan(&plan, cancellation_token, events).await?;
         plan.output_path
@@ -6098,6 +6123,24 @@ async fn run_mux_after_done(
     events.push(ProgressEvent::OutputArtifact(OutputArtifact::new(
         output_path,
     )));
+    Ok(())
+}
+
+async fn probe_imports(
+    files: &mut [OutputFile],
+    options: &DownloadOptions,
+    token: &CancellationToken,
+) -> Result<()> {
+    let binary = options
+        .ffmpeg_binary_path
+        .as_deref()
+        .unwrap_or(Path::new("ffmpeg"));
+    for file in files.iter_mut().filter(|f| f.media_infos.is_empty()) {
+        let path = tokio::fs::canonicalize(&file.file_path).await?;
+        file.media_infos = token
+            .until_cancelled(probe_ffmpeg_media_infos(binary, &path))
+            .await??;
+    }
     Ok(())
 }
 
@@ -6271,36 +6314,103 @@ async fn run_mux_command_plan(
         events,
         format!("{}: {}", plan.program.display(), plan.arguments),
     );
-    let args = split_command_arguments(&plan.arguments)?;
-    let mut child = Command::new(&plan.program)
-        .kill_on_drop(true)
-        .args(args)
-        .current_dir(&plan.working_directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| Error::mux(error.to_string()))?;
-    let stderr_handle = child.stderr.take().map(|mut stderr| {
-        tokio::spawn(async move {
-            let mut stderr_bytes = Vec::new();
-            stderr
-                .read_to_end(&mut stderr_bytes)
-                .await
-                .map(|_| stderr_bytes)
-        })
-    });
-    let status_result = wait_child_with_cancellation(&mut child, cancellation_token).await;
-    let stderr_bytes = collect_mux_child_stderr(stderr_handle).await?;
-    let status = status_result?;
-    push_mux_stderr_warnings(&stderr_bytes, events);
-    if !status.success() {
-        return Err(Error::mux("media process failed"));
+    let mut args = split_command_arguments(&plan.arguments)?;
+    let retry = plan
+        .output_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mkv"))
+        && args.first().is_some_and(|a| a == "-loglevel")
+        && args
+            .last()
+            .is_some_and(|s| Path::new(s) == plan.output_path);
+    if retry {
+        args.pop();
     }
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(args).current_dir(&plan.working_directory);
+    run_media_process(
+        cmd,
+        retry.then_some(plan.output_path.as_path()),
+        cancellation_token,
+        |bytes| push_mux_stderr_warnings(bytes, events),
+    )
+    .await?;
     if !tokio::fs::try_exists(&plan.output_path).await? {
         return Err(Error::mux("media process did not create the output file"));
     }
     Ok(())
+}
+
+// For FFmpeg Matroska output the caller leaves the private staging path off
+// the command. Only a missing packet timestamp warrants a second attempt.
+pub(crate) async fn run_media_process(
+    mut cmd: Command,
+    staged_mkv: Option<&Path>,
+    cancellation_token: &CancellationToken,
+    mut diagnostics: impl FnMut(&[u8]),
+) -> Result<()> {
+    for attempt in 0..=1 {
+        cancellation_token.check()?;
+        if let Some(path) = staged_mkv {
+            if attempt == 1 {
+                diagnostics(b"Retrying Matroska mux with missing packet timestamps filled");
+                // Keep every known PTS/DTS (including reordered frames).
+                cmd.args(["-y", "-bsf:v", r"setts=pts=if(eq(PTS\,NOPTS)\,if(eq(DTS\,NOPTS)\,PREV_OUTPTS\,DTS)\,PTS):dts=if(eq(DTS\,NOPTS)\,PREV_OUTDTS\,DTS)"]);
+            }
+            cmd.arg(path);
+        }
+        // Retain the arguments, not a second output, for a possible retry.
+        let mut child = cmd
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| Error::mux(error.to_string()))?;
+        let stderr_handle = child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                let mut tail = Vec::new();
+                let mut chunk = [0; 8192];
+                loop {
+                    let n = stderr.read(&mut chunk).await?;
+                    if n == 0 {
+                        return Ok(tail);
+                    }
+                    if tail.len() + n > 256 * 1024 {
+                        tail.drain(..128 * 1024);
+                    }
+                    tail.extend_from_slice(&chunk[..n]);
+                }
+            })
+        });
+        let result = wait_child_with_cancellation(&mut child, cancellation_token).await;
+        let bytes = collect_mux_child_stderr(stderr_handle).await?;
+        let status = result?;
+        if status.success() {
+            diagnostics(&bytes);
+            return Ok(());
+        }
+        if attempt != 0
+            || staged_mkv.is_none()
+            || !String::from_utf8_lossy(&bytes)
+                .contains("Can't write packet with unknown timestamp")
+        {
+            diagnostics(&bytes);
+            break;
+        }
+        let original = cmd.as_std();
+        let mut next = Command::new(original.get_program());
+        next.args(
+            original
+                .get_args()
+                .take(original.get_args().len().saturating_sub(1)),
+        );
+        if let Some(dir) = original.get_current_dir() {
+            next.current_dir(dir);
+        }
+        cmd = next;
+    }
+    Err(Error::mux("media process failed"))
 }
 
 async fn wait_child_with_cancellation(

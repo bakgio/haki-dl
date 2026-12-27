@@ -1,5 +1,7 @@
 //! Source and segment loading utilities.
 
+pub(crate) mod encoding;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -228,11 +230,14 @@ impl SourceLoader {
             response.headers.get("content-type").map(String::as_str),
             &response.body,
         );
-        if (!media && charset.is_some()) || has_text_bom(&response.body) {
-            let text = decode_text_bytes(&response.body, charset.as_deref())?;
+        let charset = charset.as_deref().filter(|_| !media);
+        if let Some(text) = encoding::decode(&response.body, charset) {
             return Ok((text, response.final_url, debug_logs));
         }
-        if media || looks_like_binary(&sample(&response.body)) {
+        if media
+            || (charset.is_none()
+                && looks_like_binary(&response.body[..response.body.len().min(4096)]))
+        {
             incoming.prefix = std::mem::take(&mut response.body);
             *direct = Some(incoming);
             debug_logs.push("Heuristic detection: binary data".to_string());
@@ -242,13 +247,15 @@ impl SourceLoader {
                 debug_logs,
             ));
         }
-        let text = decode_text_bytes(&response.body, charset.as_deref())?;
+        let text = decode_with_label(charset.unwrap_or("utf-8"), &response.body);
         Ok((text, response.final_url, debug_logs))
     }
 }
 
 async fn read_source_text_file(path: &std::path::Path) -> Result<String> {
-    decode_text_bytes(&tokio::fs::read(path).await?, None)
+    let bytes = tokio::fs::read(path).await?;
+    Ok(encoding::decode(&bytes, None)
+        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Writes retained raw files under a target directory.
@@ -305,31 +312,6 @@ fn response_charset(response: &HttpResponse) -> Option<String> {
         .and_then(|value| content_type_charset(value))
 }
 
-fn decode_text_bytes(bytes: &[u8], charset: Option<&str>) -> Result<String> {
-    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-        return Ok(String::from_utf8_lossy(&bytes[3..]).to_string());
-    }
-    if bytes.starts_with(&[0xff, 0xfe]) {
-        return decode_utf16(&bytes[2..], false);
-    }
-    if bytes.starts_with(&[0xfe, 0xff]) {
-        return decode_utf16(&bytes[2..], true);
-    }
-    match charset {
-        Some("utf-16") => decode_utf16_auto(bytes),
-        Some("utf-16le") => decode_utf16(bytes, false),
-        Some("utf-16be") => decode_utf16(bytes, true),
-        Some(label) => Ok(decode_with_label(label, bytes)),
-        None => Ok(String::from_utf8_lossy(bytes).to_string()),
-    }
-}
-
-fn has_text_bom(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0xef, 0xbb, 0xbf])
-        || bytes.starts_with(&[0xff, 0xfe])
-        || bytes.starts_with(&[0xfe, 0xff])
-}
-
 fn decode_with_label(label: &str, bytes: &[u8]) -> String {
     match encoding_rs::Encoding::for_label(label.as_bytes()) {
         Some(encoding) => {
@@ -340,7 +322,7 @@ fn decode_with_label(label: &str, bytes: &[u8]) -> String {
     }
 }
 
-fn content_type_charset(content_type: &str) -> Option<String> {
+pub(crate) fn content_type_charset(content_type: &str) -> Option<String> {
     content_type.split(';').find_map(|part| {
         let (key, value) = part.trim().split_once('=')?;
         if key.eq_ignore_ascii_case("charset") {
@@ -351,38 +333,7 @@ fn content_type_charset(content_type: &str) -> Option<String> {
     })
 }
 
-fn decode_utf16_auto(bytes: &[u8]) -> Result<String> {
-    if bytes.starts_with(&[0xff, 0xfe]) {
-        return decode_utf16(&bytes[2..], false);
-    }
-    if bytes.starts_with(&[0xfe, 0xff]) {
-        return decode_utf16(&bytes[2..], true);
-    }
-    decode_utf16(bytes, false)
-}
-
-fn decode_utf16(bytes: &[u8], big_endian: bool) -> Result<String> {
-    let mut units = Vec::with_capacity(bytes.len() / 2);
-    for &pair in bytes.as_chunks::<2>().0 {
-        let unit = if big_endian {
-            u16::from_be_bytes(pair)
-        } else {
-            u16::from_le_bytes(pair)
-        };
-        units.push(unit);
-    }
-    let mut text = String::from_utf16_lossy(&units);
-    if bytes.len() & 1 != 0 {
-        text.push(char::REPLACEMENT_CHARACTER);
-    }
-    Ok(text)
-}
-
-fn sample(bytes: &[u8]) -> Vec<u8> {
-    bytes.iter().take(4096).copied().collect()
-}
-
-fn looks_like_binary(data: &[u8]) -> bool {
+pub(crate) fn looks_like_binary(data: &[u8]) -> bool {
     if data.is_empty() {
         return false;
     }
@@ -434,7 +385,7 @@ fn valid_utf8_sequence(seq: &[u8]) -> bool {
     seq.iter().skip(1).all(|byte| byte & 0xc0 == 0x80)
 }
 
-fn is_mpeg2_ts_buffer(buffer: &[u8]) -> bool {
+pub(crate) fn is_mpeg2_ts_buffer(buffer: &[u8]) -> bool {
     const PACKET_SIZE: usize = 188;
     if buffer.len() < PACKET_SIZE {
         return false;

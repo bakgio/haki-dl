@@ -56,7 +56,7 @@ pub(super) async fn run(args: &[String]) -> Result<ExitCode> {
     ];
     while let Some(opt) = args.next() {
         match opt.as_str() {
-            "--json" => json = true,
+            "--json" => json = super::flag(&mut args)?,
             "--decryption-engine" => {
                 engine = crate::cli::parse_decryption_engine(&next(&mut args)?)?
             }

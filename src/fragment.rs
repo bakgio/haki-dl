@@ -224,6 +224,21 @@ pub(crate) fn decode_anchor(init: &Path, media: &Path) -> Option<i64> {
     i64::try_from((millis + scale / 2).checked_div(scale)?).ok()
 }
 
+// Recording tools require exactly one track and a single unambiguous
+// sample entry. Byte-only concatenation does not interpret the header.
+pub(crate) fn recording_track(init: &[u8]) -> Option<([u8; 4], [u8; 4], u32)> {
+    let track = one(one(init, b"moov")?, b"trak")?;
+    let media = one(track, b"mdia")?;
+    let handler = one(media, b"hdlr")?.get(8..12)?.try_into().ok()?;
+    let desc = one(one(one(media, b"minf")?, b"stbl")?, b"stsd")?;
+    let entries = desc.get(8..)?;
+    if u32_at(desc, 4)? != 1 || u32_at(entries, 0)? as usize != entries.len() {
+        return None;
+    }
+    let entry = entries.get(4..8)?.try_into().ok()?;
+    Some((handler, entry, timescale(init)?))
+}
+
 fn timescale(init: &[u8]) -> Option<u32> {
     let track = one(one(init, b"moov")?, b"trak")?;
     let mdia = one(track, b"mdia")?;

@@ -94,6 +94,23 @@ fn structured_inputs_expand_in_order_and_imports_stay_files() -> std::io::Result
             .args(args)
             .output()
     };
+    std::fs::write(root.join("defaults.conf"), "--mux-import missing.srt")?;
+    let supplied = Command::new(env!("CARGO_BIN_EXE_haki-dl"))
+        .current_dir(root)
+        .args([
+            "mux",
+            "--config",
+            "defaults.conf",
+            "--mux-import",
+            "cue.srt",
+            "--dry-run",
+            "-o",
+            "out.mkv",
+        ])
+        .output()?;
+    assert!(
+        supplied.status.success() && String::from_utf8_lossy(&supplied.stderr).contains("cue.srt")
+    );
     let result = run(&[
         "--mux-import",
         "cue.srt",
@@ -103,7 +120,7 @@ fn structured_inputs_expand_in_order_and_imports_stay_files() -> std::io::Result
         "last.mp4",
     ])?;
     assert!(result.status.success());
-    let preview = String::from_utf8_lossy(&result.stdout);
+    let preview = String::from_utf8_lossy(&result.stderr);
     assert_eq!(preview.matches("Voice").count(), 2);
     let paths = preview
         .lines()
@@ -140,13 +157,13 @@ fn structured_inputs_expand_in_order_and_imports_stay_files() -> std::io::Result
             .success()
     );
     let result = run(&[&args[..], &["--overwrite", "true"]].concat())?;
-    let preview = String::from_utf8_lossy(&result.stdout);
+    let preview = String::from_utf8_lossy(&result.stderr);
     assert!(
         result.status.success() && preview.contains("eng") && preview.contains("Preview"),
         "{preview}"
     );
     let explicit = run(&["-i", "path=1_sub_en:lang=fra", "--overwrite"])?;
-    assert!(explicit.status.success() && String::from_utf8_lossy(&explicit.stdout).contains("fra"));
+    assert!(explicit.status.success() && String::from_utf8_lossy(&explicit.stderr).contains("fra"));
     assert_eq!(std::fs::read(root.join("out.mkv"))?, b"existing");
     Ok(())
 }

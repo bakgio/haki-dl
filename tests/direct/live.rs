@@ -144,6 +144,73 @@ async fn each_live_batch_keeps_its_initialization_before_the_new_fragments() -> 
 }
 
 #[tokio::test]
+async fn split_manifest_encodings_keep_every_segment_and_end_marker() -> Result<()> {
+    use haki_dl::{LoadedSourceKind, ParserConfig, SourceLoader};
+    let dir = tempfile::tempdir()?;
+    let loader = SourceLoader::from_options(&local_options(dir.path())?);
+    let path = dir.path().join("text");
+    for (manifest, kind) in [
+        (
+            "#EXTM3U\n#EXTINF:4,\none.ts\n#EXTINF:4,\ntwo.ts\n#EXT-X-ENDLIST",
+            LoadedSourceKind::Hls,
+        ),
+        ("<MPD><Period id=\"🎥\"/></MPD>", LoadedSourceKind::Dash),
+        (
+            "<SmoothStreamingMedia>音</SmoothStreamingMedia>",
+            LoadedSourceKind::Mss,
+        ),
+    ] {
+        let text = format!("\u{feff}{manifest}");
+        for (split, bytes) in [
+            (1, text.as_bytes().to_vec()),
+            (2, text.as_bytes().to_vec()),
+            (48, text.encode_utf16().flat_map(u16::to_le_bytes).collect()),
+            (4, text.encode_utf16().flat_map(u16::to_be_bytes).collect()),
+            (
+                2,
+                text.chars()
+                    .flat_map(|c| u32::from(c).to_le_bytes())
+                    .collect(),
+            ),
+            (
+                1,
+                text.chars()
+                    .flat_map(|c| u32::from(c).to_be_bytes())
+                    .collect(),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/manifest", listener.local_addr()?);
+            std::fs::write(&path, &bytes)?;
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = accept(&listener).await?;
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n").await?;
+                socket.write_all(&bytes[..split]).await?;
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                socket.write_all(&bytes[split..]).await
+            });
+            for input in [
+                url,
+                path.to_string_lossy().into_owned(),
+                reqwest::Url::from_file_path(&path)
+                    .map_err(|_| Error::config("bad file URL"))?
+                    .to_string(),
+            ] {
+                let got = loader
+                    .load_source(&input, &mut ParserConfig::default())
+                    .await?;
+                assert_eq!(got.kind, kind);
+                assert_eq!(got.text, manifest);
+            }
+            server
+                .await
+                .map_err(|_| Error::http("manifest server failed"))??;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn split_live_transport_packets_keep_probe_bytes_and_custom_name() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
