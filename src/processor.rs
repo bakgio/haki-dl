@@ -32,6 +32,7 @@ pub struct ParserDiagnostic {
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
 pub struct ParserDiagnostics {
+    pub(crate) master: crate::hls::variables::MasterVariables,
     inner: Arc<Mutex<Vec<ParserDiagnostic>>>,
 }
 
@@ -74,6 +75,8 @@ pub struct ParserConfig {
     pub key_retry_count: u32,
     /// Segment URL keywords retained for higher-level cleanup after selection.
     pub ad_keywords: Vec<String>,
+    /// Renditions eligible for custom HLS overrides.
+    pub custom_hls_scope: crate::CustomHlsScope,
     /// Custom encryption method override.
     pub custom_method: Option<EncryptionMethod>,
     /// Custom key override.
@@ -96,6 +99,7 @@ impl Default for ParserConfig {
             urlprocessor_args: None,
             key_retry_count: 3,
             ad_keywords: Vec::new(),
+            custom_hls_scope: crate::CustomHlsScope::All,
             custom_method: None,
             custom_key: None,
             custom_iv: None,
@@ -118,6 +122,7 @@ impl ParserConfig {
             append_url_params: options.append_url_params,
             urlprocessor_args: options.urlprocessor_args.clone(),
             ad_keywords: Vec::new(),
+            custom_hls_scope: options.custom_hls_scope,
             custom_method: options
                 .custom_hls_method
                 .as_ref()
@@ -437,18 +442,23 @@ impl KeyProcessor for DefaultHlsKeyProcessor {
             let method = hls_attribute(key_line, "METHOD")?;
             let uri = hls_attribute(key_line, "URI")?;
             let iv = hls_attribute(key_line, "IV")?;
+            let key_format = hls_attribute(key_line, "KEYFORMAT")?;
+            let key_format_versions = hls_attribute(key_line, "KEYFORMATVERSIONS")?;
             let original_method = method.as_deref().unwrap_or_default().to_string();
             config.push_diagnostic(
                 LogLevel::Debug,
                 format!(
                     "METHOD:{},URI:{},IV:{}",
                     method.as_deref().unwrap_or_default(),
-                    uri.as_deref().unwrap_or_default(),
+                    key_location_label(uri.as_deref()),
                     iv.as_deref().unwrap_or_default()
                 ),
             );
             let mut info = EncryptionInfo {
                 method: EncryptionMethod::parse(method.as_deref()),
+                kid: uri.as_deref().and_then(skd_kid_hint),
+                key_format,
+                key_format_versions,
                 iv: match iv {
                     Some(value) => Some(hex_to_bytes(strip_hex_prefix(&value))?),
                     None => None,
@@ -460,16 +470,34 @@ impl KeyProcessor for DefaultHlsKeyProcessor {
             {
                 info.iv = Some(custom_iv.clone());
             }
+            let aes = matches!(
+                config.custom_method.unwrap_or(info.method),
+                EncryptionMethod::Aes128 | EncryptionMethod::Aes128Ecb
+            );
             if let Some(custom_key) = &config.custom_key
                 && !custom_key.is_empty()
             {
                 info.key = Some(custom_key.clone());
                 info.source = KeySource::Custom;
+            } else if uri.as_deref().is_some_and(is_skd_uri) {
+                // A delivery identifier is metadata, never an HTTP endpoint.
+                info.source = KeySource::Uri;
             } else if let Some(uri) = uri {
                 match self.load_key(&uri, manifest_url, config).await {
                     Ok(key) => {
-                        info.key = Some(key.0);
+                        info.key = Some(if aes {
+                            normalize_aes_key(key.0)?
+                        } else {
+                            key.0
+                        });
                         info.source = key.1;
+                    }
+                    Err(_)
+                        if aes
+                            && (uri.to_ascii_lowercase().starts_with("base64:")
+                                || uri.to_ascii_lowercase().starts_with("data:")) =>
+                    {
+                        return Err(Error::protocol("invalid inline HLS AES key"));
                     }
                     Err(error) => {
                         config.push_diagnostic(
@@ -482,6 +510,8 @@ impl KeyProcessor for DefaultHlsKeyProcessor {
                         info.method = EncryptionMethod::Unknown;
                     }
                 }
+            } else if aes {
+                return Err(Error::protocol("missing HLS AES key"));
             } else if info.method != EncryptionMethod::None {
                 info.method = EncryptionMethod::Unknown;
             }
@@ -600,37 +630,50 @@ impl DefaultHlsKeyProcessor {
     }
 
     async fn load_http_key_once(&self, key_url: &str, config: &ParserConfig) -> Result<Vec<u8>> {
-        config.push_diagnostic(LogLevel::Debug, format!("Fetch: {key_url}"));
-        config.push_diagnostic(
-            LogLevel::Debug,
-            format_source_http_request_headers(&config.headers),
-        );
+        config.push_diagnostic(LogLevel::Debug, "Fetching HLS key");
         let mut request = HttpRequest::new(key_url);
         request.headers = config.headers.clone();
         let response = self.http.send(request).await?;
-        for debug_log in &response.debug_logs {
-            config.push_diagnostic(LogLevel::Debug, debug_log.clone());
-        }
-        config.push_diagnostic(LogLevel::Debug, bytes_to_spaced_hex(&response.body));
         Ok(response.body)
     }
 }
 
-fn format_source_http_request_headers(headers: &BTreeMap<String, String>) -> String {
-    let mut lines = vec![
-        "Accept-Encoding: gzip, deflate".to_string(),
-        "Cache-Control: no-cache".to_string(),
-    ];
-    lines.extend(headers.iter().map(|(key, value)| format!("{key}: {value}")));
-    lines.join("\n")
+fn key_location_label(uri: Option<&str>) -> &str {
+    match uri {
+        None => "",
+        // Bare relative file names are useful when diagnosing key rotation.
+        Some(name)
+            if name.contains('.')
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')) =>
+        {
+            name
+        }
+        Some(_) => "<redacted>",
+    }
 }
 
-fn bytes_to_spaced_hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+fn is_skd_uri(uri: &str) -> bool {
+    uri.get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("skd://"))
+}
+
+/// Extracts only the conventional linear identifier, without resolving key material.
+fn skd_kid_hint(uri: &str) -> Option<Vec<u8>> {
+    if uri.contains('#') {
+        return None;
+    }
+    let path = uri.split_once('?').map_or(uri, |(path, _)| path);
+    let prefix = "skd://linear/";
+    if !path.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let kid = &path[prefix.len()..];
+    if kid.len() != 32 || !kid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    hex_to_bytes(kid).ok()
 }
 
 fn encryption_method_compat_name(method: EncryptionMethod) -> &'static str {
@@ -999,6 +1042,33 @@ pub(crate) fn combine_url(base: &str, value: &str) -> String {
         }
         None => value.to_string(),
     }
+}
+
+fn normalize_aes_key(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    if bytes.len() == 16 {
+        return Ok(bytes);
+    }
+    let invalid = || Error::protocol("expected a 16-byte HLS AES key");
+    if bytes.len() > 64 {
+        return Err(invalid());
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| invalid())?
+        .trim_start_matches('\u{feff}')
+        .trim();
+    let hex = strip_hex_prefix(text);
+    if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return hex_to_bytes(hex);
+    }
+    if (22..=24).contains(&text.len()) {
+        let padded = format!("{text:=<24}");
+        if let Ok(value) = base64_decode(&padded)
+            && value.len() == 16
+        {
+            return Ok(value);
+        }
+    }
+    Err(invalid())
 }
 
 fn hex_to_bytes(value: &str) -> Result<Vec<u8>> {

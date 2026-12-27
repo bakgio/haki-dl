@@ -80,6 +80,11 @@ impl MssParser {
             10_000_000,
         )?;
         let duration = parse_optional_i64(attr(root, "Duration"), "Smooth Streaming Duration", 0)?;
+        if timescale <= 0 || duration < 0 {
+            return Err(Error::protocol(
+                "invalid Smooth Streaming timescale or duration",
+            ));
+        }
         let is_live = match attr(root, "IsLive") {
             Some(value) => parse_bool(value)?,
             None => false,
@@ -130,7 +135,7 @@ impl MssParser {
             if let Some(new_stream) = refreshed
                 .streams
                 .iter()
-                .find(|candidate| stream_identity(candidate) == stream_identity(stream))
+                .find(|candidate| same_track(candidate, stream))
                 .or_else(|| {
                     refreshed.streams.iter().find(|candidate| {
                         candidate
@@ -149,6 +154,12 @@ impl MssParser {
                     (stream.playlist.as_mut(), new_stream.playlist.as_ref())
             {
                 existing.media_parts = updated.media_parts.clone();
+                existing.is_live = updated.is_live;
+            } else if !refreshed.is_live
+                && let Some(existing) = &mut stream.playlist
+            {
+                existing.media_parts.clear();
+                existing.is_live = false;
             }
         }
         self.process_stream_urls(streams, config)?;
@@ -190,6 +201,20 @@ impl MssParser {
         streams: &mut Vec<Stream>,
         warnings: &mut Vec<String>,
     ) -> Result<()> {
+        // Fragment timestamps are in the track clock. Convert the presentation
+        // end once, rounding up so a fractional tick cannot hide a final chunk.
+        let timescale = parse_optional_i32(
+            attr(stream_index, "TimeScale"),
+            "StreamIndex TimeScale",
+            root_timescale,
+        )?;
+        if timescale <= 0 {
+            return Err(Error::protocol("invalid Smooth Streaming track timescale"));
+        }
+        let ticks = i128::from(root_duration) * i128::from(timescale);
+        let scale = i128::from(root_timescale);
+        let duration = i64::try_from((ticks + scale - 1) / scale)
+            .map_err(|_| Error::protocol("Smooth Streaming track duration overflow"))?;
         let stream_type = attr(stream_index, "Type").unwrap_or_default();
         let name = attr(stream_index, "Name").map(str::to_string);
         let language = attr(stream_index, "Language")
@@ -265,7 +290,7 @@ impl MssParser {
                     four_cc: four_cc.clone(),
                     codec_private_data,
                     stream_type: stream_type.to_string(),
-                    timescale: root_timescale,
+                    timescale,
                     sampling_rate: parse_optional_i32(
                         attr(quality, "SamplingRate"),
                         "Smooth Streaming SamplingRate",
@@ -286,7 +311,7 @@ impl MssParser {
                         "Smooth Streaming NALUnitLengthField",
                         4,
                     )?,
-                    duration: root_duration,
+                    duration,
                     is_protection: protection.is_some(),
                     protection_system_id: protection
                         .map(|value| value.system_id.clone())
@@ -303,8 +328,8 @@ impl MssParser {
                 base_url,
                 &pattern,
                 bitrate,
-                root_timescale,
-                root_duration,
+                timescale,
+                duration,
                 &mut stream,
             )?;
 
@@ -335,40 +360,48 @@ impl MssParser {
         pattern: &str,
         bitrate: i64,
         root_timescale: i32,
-        root_duration: i64,
+        track_duration: i64,
         stream: &mut Stream,
     ) -> Result<()> {
         let mut current_time = 0_i64;
         let mut segment_index = 0_i64;
         let timescale = f64::from(root_timescale);
-        for chunk in children(stream_index, "c") {
+        let mut chunks = children(stream_index, "c").peekable();
+        let limit = crate::ResourceLimits::default().max_segments_per_stream as i64;
+        while let Some(chunk) = chunks.next() {
             if let Some(value) = attr(chunk, "t") {
                 let start = parse_i64(value, "Smooth Streaming chunk t")?;
                 current_time = start;
             }
             let duration = parse_optional_i64(attr(chunk, "d"), "Smooth Streaming chunk d", 0)?;
             let repeat = parse_optional_i64(attr(chunk, "r"), "Smooth Streaming chunk r", 0)?;
-            let repeat = if repeat > 0 { repeat - 1 } else { repeat };
-            self.push_chunk_segment(
-                stream,
-                base_url,
-                pattern,
-                bitrate,
-                current_time,
-                duration,
-                timescale,
-                segment_index,
-            )?;
-            segment_index += 1;
-            let repeat = if repeat < 0 && duration != 0 {
-                ((root_duration as f64 / duration as f64).ceil() as i64 - 1).max(0)
-            } else if repeat < 0 {
-                0
+            let invalid = || Error::protocol("invalid Smooth Streaming chunk timeline");
+            if duration <= 0 || current_time < 0 {
+                return Err(invalid());
+            }
+            let count = if repeat < 0 {
+                let end = chunks
+                    .peek()
+                    .and_then(|next| attr(*next, "t"))
+                    .map(|t| parse_i64(t, "Smooth Streaming chunk t"))
+                    .transpose()?
+                    .unwrap_or(track_duration);
+                if end == 0 {
+                    1
+                } else {
+                    let span = end
+                        .checked_sub(current_time)
+                        .filter(|v| *v > 0)
+                        .ok_or_else(invalid)?;
+                    (span - 1) / duration + 1
+                }
             } else {
-                repeat
+                repeat.max(1)
             };
-            for _ in 0..repeat {
-                current_time += duration;
+            if count > limit - segment_index {
+                return Err(Error::protocol("too many Smooth Streaming chunks"));
+            }
+            for _ in 0..count {
                 self.push_chunk_segment(
                     stream,
                     base_url,
@@ -380,8 +413,8 @@ impl MssParser {
                     segment_index,
                 )?;
                 segment_index += 1;
+                current_time = current_time.checked_add(duration).ok_or_else(invalid)?;
             }
-            current_time += duration;
         }
         Ok(())
     }
@@ -1066,17 +1099,14 @@ fn apply_default_external_tracks(streams: &mut [Stream]) {
     }
 }
 
-fn stream_identity(stream: &Stream) -> String {
-    format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
-        stream.media_type,
-        stream.group_id,
-        stream.resolution,
-        stream.bandwidth,
-        stream.codecs,
-        stream.language,
-        stream.channels
-    )
+fn same_track(left: &Stream, right: &Stream) -> bool {
+    left.media_type == right.media_type
+        && left.group_id == right.group_id
+        && left.resolution == right.resolution
+        && left.bandwidth == right.bandwidth
+        && left.codecs == right.codecs
+        && left.language == right.language
+        && left.channels == right.channels
 }
 
 fn parse_codecs(four_cc: &str, private_data: &str) -> Option<String> {

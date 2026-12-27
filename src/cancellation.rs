@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Debug, Default)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
+    wakeup: Arc<tokio::sync::Notify>,
 }
 
 impl CancellationToken {
@@ -18,6 +19,30 @@ impl CancellationToken {
     /// Marks the token as cancelled.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.wakeup.notify_waiters();
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        // Register before checking so a concurrent cancellation cannot be missed.
+        let wake = self.wakeup.notified();
+        if !self.is_cancelled() {
+            wake.await;
+        }
+    }
+
+    // Keep cancellation-aware callers small even for nested download schedulers.
+    pub(crate) fn until_cancelled<T>(
+        &self,
+        work: impl std::future::Future<Output = T>,
+    ) -> impl std::future::Future<Output = crate::Result<T>> {
+        let work = Box::pin(work);
+        async move {
+            tokio::select! {
+                biased;
+                _ = self.cancelled() => Err(crate::Error::UserCancelled),
+                value = work => Ok(value),
+            }
+        }
     }
 
     /// Returns whether cancellation has been requested.

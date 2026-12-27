@@ -42,7 +42,7 @@ pub enum Choice {
 
 /// DASH role value.
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum RoleType {
     Subtitle,
     Main,
@@ -163,6 +163,10 @@ pub struct EncryptionInfo {
     pub iv: Option<Vec<u8>>,
     /// Key identifier bytes when known.
     pub kid: Option<Vec<u8>>,
+    /// Raw HLS KEYFORMAT attribute, when present.
+    pub key_format: Option<String>,
+    /// Raw HLS KEYFORMATVERSIONS attribute, when present.
+    pub key_format_versions: Option<String>,
     /// Protection scheme such as cenc/cbcs when known.
     pub scheme: Option<String>,
     /// Raw protection data needed by downstream decryptors.
@@ -172,6 +176,14 @@ pub struct EncryptionInfo {
 }
 
 impl EncryptionInfo {
+    /// Start with a method and no key material or delivery metadata.
+    pub fn new(method: EncryptionMethod) -> Self {
+        Self {
+            method,
+            ..Self::default()
+        }
+    }
+
     /// Returns true when the segment uses encryption.
     pub fn is_encrypted(&self) -> bool {
         self.method != EncryptionMethod::None
@@ -280,6 +292,79 @@ impl MediaPart {
     }
 }
 
+/// Presentation metadata retained across DASH periods.
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DashPeriod {
+    /// Minimum live refresh period from the MPD, in seconds.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub minimum_update_period: Option<f64>,
+    /// Explicit live DVR window, in seconds.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub time_shift_buffer_depth: Option<f64>,
+    /// Dialogue enhancement level, kept separate from template identifiers.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub volume_adjust: Option<String>,
+    /// Manifest period identifier.
+    pub id: Option<String>,
+    /// Original period start in seconds.
+    pub start: f64,
+    /// Advertised or derived period duration in seconds.
+    pub duration: Option<f64>,
+    /// Media time origin in seconds.
+    pub presentation_time_offset: f64,
+    /// Inclusive byte range of a single-file DASH segment index.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub index_range: Option<(u64, u64)>,
+    /// Initialization range advertised alongside the index.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub initialization_range: Option<(u64, u64)>,
+    /// Identifier of this period's representation.
+    pub representation_id: Option<String>,
+    /// Codec declaration for the representation.
+    pub codecs: Option<String>,
+    /// Declared frames per second in this period, before joining video tracks.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub frame_rate: Option<f64>,
+}
+
+/// The original section at a media segment boundary.
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaSection {
+    /// DASH metadata when this boundary starts a period.
+    pub period: Option<DashPeriod>,
+    /// HLS discontinuity sequence or DASH period ordinal.
+    pub id: usize,
+    /// Initialization resource in effect for the section.
+    pub init: Option<MediaSegment>,
+    /// Original (section, source) times in seconds, in segment index order.
+    /// Captured during DASH parsing or before HLS cuts and ad removal.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub segment_times: Vec<(f64, f64)>,
+}
+
 /// Playlist attached to a stream.
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[derive(Clone, Debug, PartialEq)]
@@ -294,6 +379,12 @@ pub struct Playlist {
     pub target_duration: Option<f64>,
     /// Initialization segment.
     pub media_init: Option<MediaSegment>,
+    /// Original section boundaries keyed by the first segment index.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")
+    )]
+    pub sections: std::collections::BTreeMap<i64, MediaSection>,
     /// Discontinuity-separated media parts.
     pub media_parts: Vec<MediaPart>,
 }
@@ -306,12 +397,88 @@ impl Default for Playlist {
             refresh_interval_ms: 15_000.0,
             target_duration: None,
             media_init: None,
+            sections: Default::default(),
             media_parts: Vec::new(),
         }
     }
 }
 
 impl Playlist {
+    /// Start an empty on-demand playlist for a source URL.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Find a segment's section even after range filtering.
+    pub fn section(&self, index: i64) -> Option<&MediaSection> {
+        self.sections.range(..=index).next_back().map(|(_, s)| s)
+    }
+
+    /// Original time within an HLS discontinuity or DASH period and within the presentation.
+    pub fn segment_time(&self, index: i64) -> Option<(f64, f64)> {
+        let (&start, section) = self.sections.range(..=index).next_back()?;
+        // Numbered live templates keep the published sequence number. Their
+        // clock is dense and starts with the first published segment.
+        let start = if start == 0 && self.is_live && section.period.is_some() {
+            self.media_parts.first()?.media_segments.first()?.index
+        } else {
+            start
+        };
+        section
+            .segment_times
+            .get(usize::try_from(index.checked_sub(start)?).ok()?)
+            .copied()
+    }
+
+    /// Record the original segment positions before filtering or trimming this playlist.
+    pub fn capture_vod_timeline(&mut self) {
+        let mut source = 0.0;
+        let mut local = 0.0;
+        let mut previous = None;
+        for part in &self.media_parts {
+            let Some(first) = part.media_segments.first() else {
+                continue;
+            };
+            let Some(section) = self.sections.get_mut(&first.index) else {
+                continue;
+            };
+            if Some(section.id) != previous {
+                local = 0.;
+            }
+            if let Some(period) = &section.period {
+                // A DASH timeline may start late or contain explicit gaps.
+                if !section.segment_times.is_empty() {
+                    continue;
+                }
+                source = period.start;
+            }
+            previous = Some(section.id);
+            section.segment_times.clear();
+            for segment in &part.media_segments {
+                section.segment_times.push((local, source));
+                local += segment.duration;
+                source += segment.duration;
+            }
+        }
+    }
+
+    pub(crate) fn select_initialization(&mut self) {
+        if let Some(first) = self
+            .media_parts
+            .iter()
+            .flat_map(|p| &p.media_segments)
+            .next()
+            && let Some(section) = self.section(first.index)
+        {
+            self.media_init = section.init.clone();
+        } else if !self.sections.is_empty() && self.segments_count() == 0 {
+            self.media_init = None;
+        }
+    }
+
     /// Sum of all media segment durations in seconds.
     pub fn total_duration(&self) -> f64 {
         self.media_parts.iter().map(MediaPart::total_duration).sum()
@@ -356,6 +523,12 @@ pub struct Stream {
     pub group_id: Option<String>,
     /// Language tag when known.
     pub language: Option<String>,
+    /// Channel category from an extended M3U list.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub group_title: Option<String>,
     /// Human-readable stream name when known.
     pub name: Option<String>,
     /// Default flag when known.
@@ -378,6 +551,9 @@ pub struct Stream {
     pub channels: Option<String>,
     /// Stream extension hint when known.
     pub extension: Option<String>,
+    /// All recognized representation and adaptation set roles in preference order.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub roles: Vec<RoleType>,
     /// DASH role when known.
     pub role: Option<RoleType>,
     /// Video range or color range metadata.
@@ -403,6 +579,17 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Create a stream with a stable identifier and an unmodified source URL.
+    pub fn new(id: impl Into<String>, url: impl Into<String>) -> Self {
+        let url = url.into();
+        Self {
+            id: id.into(),
+            original_url: url.clone(),
+            url,
+            ..Self::default()
+        }
+    }
+
     /// Number of media segments in the playlist.
     pub fn segments_count(&self) -> usize {
         self.playlist.as_ref().map_or(0, Playlist::segments_count)

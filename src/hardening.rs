@@ -8,6 +8,23 @@ use crate::error::{Error, Result};
 use crate::event::ProgressEvent;
 use crate::manifest::Stream;
 
+// Hold the permit on the worker so cancelling a waiter cannot overbook the pool.
+pub(crate) async fn parse_manifest<T: Send + 'static>(
+    parse: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = SLOTS
+        .acquire()
+        .await
+        .map_err(|_| Error::protocol("parser shutdown"))?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = permit;
+        parse()
+    })
+    .await
+    .map_err(|_| Error::protocol("manifest parser interrupted"))?
+}
+
 /// Resource limits enforced during planning.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceLimits {

@@ -10,9 +10,14 @@ use crate::config::SubtitleFormat;
 use crate::error::{Error, Result};
 
 #[cfg(windows)]
-const NEWLINE: &str = "\r\n";
+pub(crate) const NEWLINE: &str = "\r\n";
 #[cfg(not(windows))]
-const NEWLINE: &str = "\n";
+pub(crate) const NEWLINE: &str = "\n";
+pub(crate) const EMPTY_SRT: &str = "1\r\n00:00:00,000 --> 00:00:01,000";
+
+mod repair;
+pub(crate) use repair::repair_mapped_timing;
+pub use repair::repair_mux_timing;
 
 /// One subtitle cue with millisecond timestamps.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,7 +58,11 @@ pub struct SubtitleImage {
 
 /// Parses a WebVTT document.
 pub fn parse_webvtt(text: &str, base_timestamp_ms: i64) -> Result<WebVttSubtitle> {
-    if !text.trim().starts_with("WEBVTT") {
+    if !text
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .starts_with("WEBVTT")
+    {
         return Err(Error::subtitle("invalid WebVTT header"));
     }
 
@@ -114,6 +123,20 @@ pub fn format_subtitle(subtitle: &WebVttSubtitle, format: SubtitleFormat) -> Str
     }
 }
 
+pub(crate) fn timestamp_map(line: &str) -> Result<(f64, u64)> {
+    let invalid = || Error::subtitle("invalid WebVTT timestamp map");
+    let fields = line.split_once('=').ok_or_else(invalid)?.1;
+    let value = |key: &str| {
+        fields
+            .split(',')
+            .find_map(|s| s.trim().strip_prefix(key))
+            .ok_or_else(invalid)
+    };
+    let local = parse_timestamp_ms(value("LOCAL:")?)? as f64;
+    let ticks = value("MPEGTS:")?.parse::<u64>().map_err(|_| invalid())?;
+    Ok((local, ticks))
+}
+
 impl WebVttSubtitle {
     /// Adds cues from another subtitle, applying MPEG-TS offset repair and split-cue merging.
     pub fn add_cues_from_one(&mut self, mut other: WebVttSubtitle) {
@@ -123,21 +146,116 @@ impl WebVttSubtitle {
                 continue;
             }
             if let Some(last) = self.cues.last_mut()
-                && cue.start_ms - last.end_ms <= 1
+                && cue.start_ms >= last.start_ms
+                && cue.start_ms.saturating_sub(last.end_ms) <= 1
+                && cue.settings == last.settings
                 && cue.payload == last.payload
             {
-                last.end_ms = cue.end_ms;
+                last.end_ms = last.end_ms.max(cue.end_ms);
                 continue;
             }
             self.cues.push(cue);
         }
     }
 
+    /// Map a WebVTT segment to the selected media clock, in milliseconds.
+    /// Without a media clock, prefer the mapping with the greatest cue overlap
+    /// with the segment. This preserves silence before the first cue.
+    pub fn align_hls(
+        &mut self,
+        text: &str,
+        media_start_ms: Option<i64>,
+        source_start_ms: i64,
+        segment_start_ms: i64,
+        segment_duration_ms: i64,
+    ) -> Result<()> {
+        self.align_hls_with_decode_time(
+            text,
+            media_start_ms,
+            None,
+            source_start_ms,
+            segment_start_ms,
+            segment_duration_ms,
+        )
+    }
+
+    pub(crate) fn align_hls_with_decode_time(
+        &mut self,
+        text: &str,
+        media_start_ms: Option<i64>,
+        decode_ms: Option<i64>,
+        source_start_ms: i64,
+        segment_start_ms: i64,
+        segment_duration_ms: i64,
+    ) -> Result<()> {
+        let origin = media_start_ms.unwrap_or(source_start_ms) as f64;
+        let mut timestamp = 0.0;
+        let mut delta = -origin;
+        if let Some(line) = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("X-TIMESTAMP-MAP"))
+        {
+            let (local, ticks) = timestamp_map(line)?;
+            let first = self.cues.first().map_or(local, |cue| cue.start_ms as f64);
+            const WRAP_MS: f64 = (1_u64 << 33) as f64 / 90.0;
+            timestamp = ticks as f64 / 90.0;
+            timestamp += ((origin + segment_start_ms as f64 - timestamp - first + local) / WRAP_MS)
+                .round()
+                * WRAP_MS;
+            // A reordered video track can present its first frame after the
+            // fragment's decode boundary. Use that boundary only when WebVTT
+            // explicitly maps local zero to it, including clock rollover.
+            let mapped = timestamp - local;
+            if let Some(base) = decode_ms
+                && (mapped - base as f64).abs() <= 0.5
+            {
+                delta = 0.0;
+            } else {
+                delta += mapped;
+            }
+        }
+        let mut offset = delta.round() as i64;
+        if media_start_ms.is_none() {
+            // A cue can run past a cut. Prefer the clock that places its
+            // start in this segment before comparing the duration of overlap.
+            let window = segment_start_ms..segment_start_ms.saturating_add(segment_duration_ms);
+            let overlap = |shift: i64| {
+                self.cues
+                    .iter()
+                    .fold((0usize, 0i128), |(starts, duration), cue| {
+                        let start = cue.start_ms.saturating_add(shift);
+                        let end = cue.end_ms.saturating_add(shift).min(window.end);
+                        let shared = end.saturating_sub(start.max(window.start)).max(0);
+                        (
+                            starts + usize::from(window.contains(&start)),
+                            duration + i128::from(shared),
+                        )
+                    })
+            };
+            let mut best = overlap(offset);
+            for extra in [origin, -timestamp, origin - timestamp] {
+                let candidate = (delta + extra).round() as i64;
+                let score = overlap(candidate);
+                if score > best {
+                    best = score;
+                    offset = candidate;
+                }
+            }
+        }
+        self.cues.retain_mut(|cue| {
+            cue.start_ms = cue.start_ms.saturating_add(offset).max(0);
+            cue.end_ms = cue.end_ms.saturating_add(offset);
+            cue.end_ms > cue.start_ms
+        });
+        self.mpegts_timestamp = 0;
+        Ok(())
+    }
+
     /// Shifts all cues left by the requested amount, saturating at zero.
     pub fn left_shift_ms(&mut self, amount_ms: i64) {
         for cue in &mut self.cues {
-            cue.start_ms = (cue.start_ms - amount_ms).max(0);
-            cue.end_ms = (cue.end_ms - amount_ms).max(0);
+            cue.start_ms = cue.start_ms.saturating_sub(amount_ms).max(0);
+            cue.end_ms = cue.end_ms.saturating_sub(amount_ms).max(0);
         }
     }
 
@@ -148,8 +266,12 @@ impl WebVttSubtitle {
 
     /// Converts cues to SRT text.
     pub fn to_srt(&self) -> String {
+        self.srt_from(0)
+    }
+
+    pub(crate) fn srt_from(&self, offset: usize) -> String {
         let mut output = String::new();
-        for (index, cue) in (1..).zip(self.non_empty_cues()) {
+        for (index, cue) in (offset + 1..).zip(self.non_empty_cues()) {
             output.push_str(&format!("{index}{NEWLINE}"));
             output.push_str(&format!(
                 "{} --> {}{NEWLINE}",
@@ -162,13 +284,13 @@ impl WebVttSubtitle {
         }
         output.push_str(NEWLINE);
         if output.trim().is_empty() {
-            "1\r\n00:00:00,000 --> 00:00:01,000".to_string()
+            EMPTY_SRT.to_string()
         } else {
             output
         }
     }
 
-    fn to_vtt_body(&self) -> String {
+    pub(crate) fn to_vtt_body(&self) -> String {
         let mut output = String::new();
         for cue in self.non_empty_cues() {
             output.push_str(&format!(
@@ -188,7 +310,7 @@ impl WebVttSubtitle {
         output
     }
 
-    fn non_empty_cues(&self) -> impl Iterator<Item = &SubtitleCue> {
+    pub(crate) fn non_empty_cues(&self) -> impl Iterator<Item = &SubtitleCue> {
         self.cues.iter().filter(|cue| !cue.payload.is_empty())
     }
 
@@ -257,47 +379,46 @@ pub(crate) fn extract_wvtt_from_segments_with_console_lines(
     if timescale == 0 {
         return Err(Error::subtitle("missing WVTT timescale"));
     }
-    let mut cues: Vec<SubtitleCue> = Vec::new();
-    let mut console_lines = Vec::new();
+    let mut output = WvttExtraction::default();
     for segment in segments {
-        let mut fragment = WvttFragment::default();
-        collect_wvtt_fragment(segment, &mut fragment)?;
-        if !fragment.saw_mdat && !fragment.saw_tfdt && !fragment.saw_trun {
-            return Err(Error::subtitle("a required WVTT box is missing"));
-        }
-        let Some(raw_payload) = fragment.mdat else {
-            return Err(Error::subtitle("WVTT media data box is missing"));
-        };
-        if fragment.presentations.is_empty() {
+        append_wvtt(&mut output, segment, timescale)?;
+    }
+    Ok(output)
+}
+
+fn append_wvtt(output: &mut WvttExtraction, segment: &[u8], timescale: u32) -> Result<()> {
+    let cues = &mut output.subtitle.cues;
+    let mut fragment = WvttFragment::default();
+    collect_wvtt_fragment(segment, &mut fragment)?;
+    if !fragment.saw_mdat && !fragment.saw_tfdt && !fragment.saw_trun {
+        return Err(Error::subtitle("a required WVTT box is missing"));
+    }
+    let Some(raw_payload) = fragment.mdat else {
+        return Err(Error::subtitle("WVTT media data box is missing"));
+    };
+    if fragment.presentations.is_empty() {
+        return Ok(());
+    }
+    let extracted = parse_wvtt_mdat(
+        &raw_payload,
+        fragment.base_time,
+        fragment.default_duration,
+        &fragment.presentations,
+        timescale,
+        &mut output.console_lines,
+    )?;
+    for cue in extracted {
+        if let Some(last) = cues.last_mut()
+            && last.end_ms == cue.start_ms
+            && last.settings == cue.settings
+            && last.payload == cue.payload
+        {
+            last.end_ms = cue.end_ms;
             continue;
         }
-        let extracted = parse_wvtt_mdat(
-            &raw_payload,
-            fragment.base_time,
-            fragment.default_duration,
-            &fragment.presentations,
-            timescale,
-            &mut console_lines,
-        )?;
-        for cue in extracted {
-            if let Some(last) = cues.last_mut()
-                && last.end_ms == cue.start_ms
-                && last.settings == cue.settings
-                && last.payload == cue.payload
-            {
-                last.end_ms = cue.end_ms;
-                continue;
-            }
-            cues.push(cue);
-        }
+        cues.push(cue);
     }
-    Ok(WvttExtraction {
-        subtitle: WebVttSubtitle {
-            cues,
-            mpegts_timestamp: 0,
-        },
-        console_lines,
-    })
+    Ok(())
 }
 
 /// Extracts WVTT cues from MP4 media segment files.
@@ -311,11 +432,15 @@ pub(crate) async fn extract_wvtt_from_files_with_console_lines(
     paths: &[PathBuf],
     timescale: u32,
 ) -> Result<WvttExtraction> {
-    let mut segments = Vec::with_capacity(paths.len());
-    for path in paths {
-        segments.push(tokio::fs::read(path).await?);
+    if timescale == 0 {
+        return Err(Error::subtitle("missing WVTT timescale"));
     }
-    extract_wvtt_from_segments_with_console_lines(&segments, timescale)
+    let mut output = WvttExtraction::default();
+    for path in paths {
+        let bytes = tokio::fs::read(path).await?;
+        append_wvtt(&mut output, &bytes, timescale)?;
+    }
+    Ok(output)
 }
 
 /// Extracts TTML documents from plain TTML file paths.
@@ -324,12 +449,7 @@ pub async fn extract_ttml_from_files(
     segment_time_ms: i64,
     base_timestamp_ms: i64,
 ) -> Result<WebVttSubtitle> {
-    let mut documents = Vec::with_capacity(paths.len());
-    for (index, path) in paths.iter().enumerate() {
-        let text = tokio::fs::read_to_string(path).await?;
-        documents.push(shift_ttml_document(&text, segment_time_ms, index)?);
-    }
-    extract_ttml_documents(&documents, base_timestamp_ms)
+    read_timed_files(paths, segment_time_ms, base_timestamp_ms, false).await
 }
 
 /// Extracts STPP/TTML documents from MP4 media segment bytes.
@@ -338,21 +458,15 @@ pub fn extract_stpp_from_segments(
     segment_time_ms: i64,
     base_timestamp_ms: i64,
 ) -> Result<WebVttSubtitle> {
-    let mut documents = Vec::new();
+    let mut cues = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
-        let mdats = match collect_named_box_payloads(segment, b"mdat") {
-            Ok(mdats) => mdats,
-            Err(error) if error.to_string().contains("invalid MP4 box size") => continue,
-            Err(error) => return Err(error),
-        };
-        for payload in mdats {
-            let text = String::from_utf8_lossy(&payload);
-            for doc in split_ttml_documents(&text)? {
-                documents.push(shift_ttml_document(&doc, segment_time_ms, index)?);
-            }
-        }
+        append_stpp(
+            &mut cues,
+            segment,
+            segment_time_ms.saturating_mul(index as i64),
+        )?;
     }
-    extract_ttml_documents(&documents, base_timestamp_ms)
+    Ok(finish_ttml(cues, base_timestamp_ms))
 }
 
 /// Extracts STPP/TTML documents from MP4 media segment files.
@@ -361,11 +475,39 @@ pub async fn extract_stpp_from_files(
     segment_time_ms: i64,
     base_timestamp_ms: i64,
 ) -> Result<WebVttSubtitle> {
-    let mut segments = Vec::with_capacity(paths.len());
-    for path in paths {
-        segments.push(tokio::fs::read(path).await?);
+    read_timed_files(paths, segment_time_ms, base_timestamp_ms, true).await
+}
+
+async fn read_timed_files(
+    paths: &[PathBuf],
+    segment_time_ms: i64,
+    base: i64,
+    mp4: bool,
+) -> Result<WebVttSubtitle> {
+    let mut cues = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        let offset = segment_time_ms.saturating_mul(index as i64);
+        if mp4 {
+            append_stpp(&mut cues, &tokio::fs::read(path).await?, offset)?;
+        } else {
+            append_ttml(&mut cues, &tokio::fs::read_to_string(path).await?, offset)?;
+        }
     }
-    extract_stpp_from_segments(&segments, segment_time_ms, base_timestamp_ms)
+    Ok(finish_ttml(cues, base))
+}
+
+fn append_stpp(cues: &mut Vec<TtmlSub>, segment: &[u8], offset: i64) -> Result<()> {
+    let mdats = match collect_named_box_payloads(segment, b"mdat") {
+        Ok(mdats) => mdats,
+        Err(error) if error.to_string().contains("invalid MP4 box size") => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for payload in mdats {
+        for doc in split_ttml_documents(&String::from_utf8_lossy(&payload))? {
+            append_ttml(cues, &doc, offset)?;
+        }
+    }
+    Ok(())
 }
 
 /// Extracts WebVTT-compatible cues from TTML documents.
@@ -373,56 +515,71 @@ pub fn extract_ttml_documents(
     documents: &[String],
     base_timestamp_ms: i64,
 ) -> Result<WebVttSubtitle> {
-    let mut final_subs: Vec<TtmlSub> = Vec::new();
-    for document in documents {
-        if !document.contains("<tt") {
+    let mut cues = Vec::new();
+    for doc in documents {
+        append_ttml(&mut cues, doc, 0)?;
+    }
+    Ok(finish_ttml(cues, base_timestamp_ms))
+}
+
+fn append_ttml(final_subs: &mut Vec<TtmlSub>, document: &str, offset: i64) -> Result<()> {
+    if !document.contains("<tt") {
+        return Ok(());
+    }
+    let document_text = repaired_ttml_document(document);
+    let parsed = roxmltree::Document::parse(document_text.as_ref())
+        .map_err(|error| Error::subtitle(format!("invalid TTML XML: {error}")))?;
+    let clock = TtmlClock::read(parsed.root_element())?;
+    let image_map = collect_ttml_images(&parsed);
+    let paragraph_nodes = collect_ttml_paragraphs(&parsed);
+    for node in paragraph_nodes {
+        let begin = attr_local(node, "begin").unwrap_or_default();
+        let end = attr_local(node, "end").unwrap_or_default();
+        let region = attr_local(node, "region").unwrap_or_default();
+        let contents = ttml_contents(node, &image_map);
+        if contents.is_empty() {
             continue;
         }
-        let document_text = repaired_ttml_document(document);
-        let parsed = roxmltree::Document::parse(document_text.as_ref())
-            .map_err(|error| Error::subtitle(format!("invalid TTML XML: {error}")))?;
-        let image_map = collect_ttml_images(&parsed);
-        let paragraph_nodes = collect_ttml_paragraphs(&parsed);
-        for node in paragraph_nodes {
-            let begin = attr_local(node, "begin").unwrap_or_default();
-            let end = attr_local(node, "end").unwrap_or_default();
-            let region = attr_local(node, "region").unwrap_or_default();
-            let contents = ttml_contents(node, &image_map);
-            if contents.is_empty() {
-                continue;
-            }
-            if begin.trim().is_empty() || end.trim().is_empty() {
-                continue;
-            }
-            let sub = TtmlSub {
-                begin,
-                end,
-                region,
-                contents,
-            };
-            if let Some(last) = final_subs.last_mut()
-                && last.end == sub.begin
-                && last.region == sub.region
-                && last.contents == sub.contents
-            {
-                last.end = sub.end;
-                continue;
-            }
-            if !final_subs.contains(&sub) {
-                final_subs.push(sub);
-            }
+        if begin.trim().is_empty() || end.trim().is_empty() {
+            continue;
+        }
+        let sub = TtmlSub {
+            begin: clock
+                .parse(&begin)?
+                .checked_add(offset)
+                .ok_or_else(invalid_time)?,
+            end: clock
+                .parse(&end)?
+                .checked_add(offset)
+                .ok_or_else(invalid_time)?,
+            region,
+            contents,
+        };
+        if let Some(last) = final_subs.last_mut()
+            && last.end == sub.begin
+            && last.region == sub.region
+            && last.contents == sub.contents
+        {
+            last.end = sub.end;
+            continue;
+        }
+        if !final_subs.contains(&sub) {
+            final_subs.push(sub);
         }
     }
+    Ok(())
+}
 
-    let mut grouped: Vec<((String, String), Vec<String>)> = Vec::new();
+fn finish_ttml(final_subs: Vec<TtmlSub>, base_timestamp_ms: i64) -> WebVttSubtitle {
+    let mut grouped: Vec<((i64, i64), Vec<String>)> = Vec::new();
+    let mut positions = BTreeMap::<_, usize>::new();
     for sub in final_subs {
         let key = (sub.begin, sub.end);
-        if let Some((_, contents)) = grouped
-            .iter_mut()
-            .find(|((begin, end), _)| begin == &key.0 && end == &key.1)
-        {
+        if let Some(&index) = positions.get(&key) {
+            let contents = &mut grouped[index].1;
             contents.extend(sub.contents);
         } else {
+            positions.insert(key, grouped.len());
             grouped.push((key, sub.contents));
         }
     }
@@ -430,8 +587,8 @@ pub fn extract_ttml_documents(
     let mut cues = Vec::new();
     for ((begin, end), payloads) in grouped {
         cues.push(SubtitleCue {
-            start_ms: parse_timestamp_ms(&begin)?,
-            end_ms: parse_timestamp_ms(&end)?,
+            start_ms: begin,
+            end_ms: end,
             payload: payloads.join(NEWLINE),
             settings: String::new(),
         });
@@ -443,7 +600,7 @@ pub fn extract_ttml_documents(
     if base_timestamp_ms != 0 {
         subtitle.apply_base_timestamp(base_timestamp_ms);
     }
-    Ok(subtitle)
+    subtitle
 }
 
 /// Writes image subtitle payloads to numbered PNG files and rewrites cue payloads to file names.
@@ -451,23 +608,33 @@ pub async fn write_image_pngs(
     subtitle: &mut WebVttSubtitle,
     directory: &Path,
 ) -> Result<Vec<SubtitleImage>> {
-    tokio::fs::create_dir_all(directory).await?;
+    write_image_pngs_from(subtitle, directory, &mut 0).await
+}
+
+pub(crate) async fn write_image_pngs_from(
+    subtitle: &mut WebVttSubtitle,
+    directory: &Path,
+    next: &mut usize,
+) -> Result<Vec<SubtitleImage>> {
     let mut images = Vec::new();
-    let mut next_index = 0_usize;
     for (cue_index, cue) in subtitle.cues.iter_mut().enumerate() {
         let Some(encoded) = cue.payload.strip_prefix("Base64::") else {
             continue;
         };
-        let mut path;
-        loop {
-            path = directory.join(format!("{next_index}.png"));
-            next_index += 1;
-            if !tokio::fs::try_exists(&path).await? {
-                break;
-            }
+        if images.is_empty() {
+            tokio::fs::create_dir_all(directory).await?;
         }
         let bytes = base64_decode(encoded.trim())?;
-        tokio::fs::write(&path, bytes).await?;
+        let temp = crate::file_path::staging(directory).await?;
+        tokio::fs::write(&temp, &bytes).await?;
+        let path = loop {
+            let candidate = directory.join(format!("{next}.png"));
+            *next += 1;
+            if !tokio::fs::try_exists(&candidate).await? {
+                break candidate;
+            }
+        };
+        crate::file_path::publish(temp, &path).await?;
         cue.payload = path
             .file_name()
             .and_then(|value| value.to_str())
@@ -479,12 +646,8 @@ pub async fn write_image_pngs(
 }
 
 fn parse_vtt_cue(time_line: &str, payload: &str) -> Result<SubtitleCue> {
-    let split = Regex::new(r"\s+").map_err(|error| Error::subtitle(error.to_string()))?;
     let normalized = time_line.replace("-->", " ");
-    let parts = split
-        .split(&normalized)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
+    let parts = normalized.split_whitespace().collect::<Vec<_>>();
     if parts.len() < 2 {
         return Err(Error::subtitle("invalid WebVTT cue timeline"));
     }
@@ -505,8 +668,11 @@ fn remove_zero_width_spaces(text: &str) -> String {
 }
 
 fn remove_vtt_class_tags(text: &str) -> Result<String> {
-    let regex =
-        Regex::new(r"(?s)<c\..*?>(.*?)</c>").map_err(|error| Error::subtitle(error.to_string()))?;
+    static CLASS: std::sync::LazyLock<std::result::Result<Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?s)<c\..*?>(.*?)</c>"));
+    let regex = CLASS
+        .as_ref()
+        .map_err(|error| Error::subtitle(error.to_string()))?;
     if !regex.is_match(text) {
         return Ok(text.to_string());
     }
@@ -524,35 +690,38 @@ fn remove_vtt_class_tags(text: &str) -> Result<String> {
     Ok(lines.join(NEWLINE).trim_end().to_string())
 }
 
-fn parse_timestamp_ms(value: &str) -> Result<i64> {
+pub(crate) fn parse_timestamp_ms(value: &str) -> Result<i64> {
     let value = value.trim().replace(',', ".");
     if let Some(seconds) = value.strip_suffix('s') {
-        let seconds = seconds
-            .parse::<f64>()
-            .map_err(|_| Error::subtitle("invalid subtitle seconds timestamp"))?;
-        return Ok((seconds * 1000.0).round() as i64);
+        return seconds_ms(seconds.parse().map_err(|_| invalid_time())?);
     }
     let (time_part, millis) = match value.split_once('.') {
         Some((left, right)) => {
-            let mut fraction = right.to_string();
-            while fraction.len() < 3 {
-                fraction.push('0');
+            if right.is_empty() || !right.bytes().all(|v| v.is_ascii_digit()) {
+                return Err(invalid_time());
             }
-            let millis = fraction
-                .parse::<i64>()
-                .map_err(|_| Error::subtitle("invalid subtitle millisecond timestamp"))?;
+            let millis = right
+                .bytes()
+                .chain(std::iter::repeat(b'0'))
+                .take(3)
+                .fold(0_i64, |n, b| n * 10 + i64::from(b - b'0'));
             (left, millis)
         }
         None => (value.as_str(), 0),
     };
-    let mut total = millis;
-    for (power, part) in time_part.split(':').rev().enumerate() {
-        let component = part
-            .parse::<i64>()
-            .map_err(|_| Error::subtitle("invalid subtitle timestamp"))?;
-        total += component * 60_i64.pow(power as u32) * 1000;
+    let invalid = || Error::subtitle("invalid subtitle timestamp");
+    let mut seconds = 0_i64;
+    for part in time_part.split(':') {
+        let component = part.parse::<i64>().map_err(|_| invalid())?;
+        seconds = seconds
+            .checked_mul(60)
+            .and_then(|v| v.checked_add(component))
+            .ok_or_else(invalid)?;
     }
-    Ok(total)
+    seconds
+        .checked_mul(1000)
+        .and_then(|v| v.checked_add(millis))
+        .ok_or_else(invalid)
 }
 
 fn format_vtt_time(milliseconds: i64) -> String {
@@ -814,6 +983,20 @@ fn collect_named_box_payloads(data: &[u8], target: &[u8; 4]) -> Result<Vec<Vec<u
     Ok(payloads)
 }
 
+pub(crate) fn track_language(data: &[u8]) -> Option<String> {
+    let mdhd = find_first_full_box(data, b"mdhd")?;
+    let pos = match mdhd.first()? {
+        0 => 20,
+        1 => 32,
+        _ => return None,
+    };
+    let bits = u16::from_be_bytes(mdhd.get(pos..pos + 2)?.try_into().ok()?);
+    let code = [10, 5, 0].map(|shift| ((bits >> shift) & 31) as u8 + 0x60);
+    code.iter()
+        .all(u8::is_ascii_lowercase)
+        .then(|| String::from_utf8_lossy(&code).into_owned())
+}
+
 fn find_first_full_box(data: &[u8], target: &[u8; 4]) -> Option<Vec<u8>> {
     let mut offset = 4_usize;
     while offset + 4 <= data.len() {
@@ -907,8 +1090,8 @@ fn add_signed_u64(value: u64, offset: i64) -> Result<u64> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TtmlSub {
-    begin: String,
-    end: String,
+    begin: i64,
+    end: i64,
     region: String,
     contents: Vec<String>,
 }
@@ -922,36 +1105,90 @@ fn split_ttml_documents(text: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-fn shift_ttml_document(text: &str, segment_time_ms: i64, index: usize) -> Result<String> {
-    if segment_time_ms == 0 {
-        return Ok(text.to_string());
+fn invalid_time() -> Error {
+    Error::subtitle("invalid subtitle time or rate")
+}
+
+fn seconds_ms(value: f64) -> Result<i64> {
+    let ms = value * 1000.0;
+    if !ms.is_finite() || ms.abs() >= i64::MAX as f64 {
+        return Err(invalid_time());
     }
-    let offset = segment_time_ms.saturating_mul(index as i64);
-    let regex = Regex::new(r#"(begin|end)="(\d{2}:\d{2}:\d{2}\.\d{3})""#)
-        .map_err(|error| Error::subtitle(error.to_string()))?;
-    let mut output = String::with_capacity(text.len());
-    let mut last = 0_usize;
-    for capture in regex.captures_iter(text) {
-        let Some(full) = capture.get(0) else {
-            continue;
-        };
-        let Some(name) = capture.get(1) else {
-            continue;
-        };
-        let Some(value) = capture.get(2) else {
-            continue;
-        };
-        output.push_str(&text[last..full.start()]);
-        output.push_str(name.as_str());
-        output.push_str("=\"");
-        output.push_str(&format_vtt_time(
-            parse_timestamp_ms(value.as_str())? + offset,
-        ));
-        output.push('"');
-        last = full.end();
+    Ok(ms.round() as i64)
+}
+
+struct TtmlClock {
+    frames: f64,
+    ticks: f64,
+    subframes: f64,
+}
+
+impl TtmlClock {
+    fn read(root: roxmltree::Node<'_, '_>) -> Result<Self> {
+        fn rate(s: &str) -> Result<f64> {
+            s.trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(f64::from)
+                .ok_or_else(invalid_time)
+        }
+        let nominal = attr_local(root, "frameRate");
+        let mut frames = nominal.as_deref().map(rate).transpose()?.unwrap_or(30.);
+        if let Some(mult) = attr_local(root, "frameRateMultiplier") {
+            let mut fields = mult.split_whitespace();
+            frames *= rate(fields.next().ok_or_else(invalid_time)?)?
+                / rate(fields.next().ok_or_else(invalid_time)?)?;
+            if fields.next().is_some() {
+                return Err(invalid_time());
+            }
+        }
+        let subframes = attr_local(root, "subFrameRate")
+            .as_deref()
+            .map(rate)
+            .transpose()?
+            .unwrap_or(1.);
+        let ticks = attr_local(root, "tickRate")
+            .as_deref()
+            .map(rate)
+            .transpose()?
+            .unwrap_or(if nominal.is_some() {
+                frames * subframes
+            } else {
+                1.
+            });
+        Ok(Self {
+            frames,
+            ticks,
+            subframes,
+        })
     }
-    output.push_str(&text[last..]);
-    Ok(output)
+
+    fn parse(&self, value: &str) -> Result<i64> {
+        let value = value.trim();
+        if value.matches(':').count() == 3 {
+            let (time, frame) = value.rsplit_once(':').ok_or_else(invalid_time)?;
+            let (f, sub) = frame.split_once('.').unwrap_or((frame, "0"));
+            let count = |v: &str| v.parse::<u32>().map(f64::from).map_err(|_| invalid_time());
+            let frames = count(f)? + count(sub)? / self.subframes;
+            return parse_timestamp_ms(time)?
+                .checked_add(seconds_ms(frames / self.frames)?)
+                .ok_or_else(invalid_time);
+        }
+        for (unit, scale) in [
+            ("ms", 0.001),
+            ("s", 1.),
+            ("h", 3600.),
+            ("m", 60.),
+            ("f", 1. / self.frames),
+            ("t", 1. / self.ticks),
+        ] {
+            if let Some(n) = value.strip_suffix(unit) {
+                return seconds_ms(n.parse::<f64>().map_err(|_| invalid_time())? * scale);
+            }
+        }
+        parse_timestamp_ms(value)
+    }
 }
 
 fn collect_ttml_images(document: &roxmltree::Document<'_>) -> BTreeMap<String, String> {
@@ -991,43 +1228,139 @@ fn ttml_contents(node: roxmltree::Node<'_, '_>, images: &BTreeMap<String, String
         }
     }
 
-    let mut contents = Vec::new();
-    for child in node.children() {
+    // Text and spans form one inline flow. Only a break creates a new line.
+    // Walk iteratively so deeply nested input does not recurse on the stack.
+    let mut output = InlineText::default();
+    let mut parents = Vec::new();
+    let mut inherited = InlineStyle::default();
+    for ancestor in node
+        .ancestors()
+        .skip(1)
+        .filter(|n| n.is_element())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        inherited.apply(ancestor);
+    }
+    for child in node.descendants() {
+        while parents
+            .last()
+            .is_some_and(|(parent, _)| Some(*parent) != child.parent())
+        {
+            parents.pop();
+        }
+        let mut style = parents.last().map_or(inherited, |(_, style)| *style);
         if child.is_text() {
-            let text = child.text().unwrap_or_default().trim();
-            if !text.is_empty() {
-                contents.push(text.to_string());
-            }
+            output.push(child.text().unwrap_or_default(), style);
+        } else if child.is_element() && child.tag_name().name() == "br" {
+            output.line_break(style);
         } else if child.is_element() {
-            let text = text_from_ttml_element(child);
-            if text.is_empty() {
-                continue;
-            }
-            if matches!(
-                attr_local(child, "fontStyle").as_deref(),
-                Some("italic" | "oblique")
-            ) {
-                contents.push(format!("<i>{text}</i>"));
-            } else {
-                contents.push(text);
-            }
+            style.apply(child);
+            parents.push((child, style));
         }
     }
-    contents
+    output.set_tags(InlineStyle::default(), false);
+    if output.text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![output.text]
+    }
 }
 
-fn text_from_ttml_element(node: roxmltree::Node<'_, '_>) -> String {
-    let mut output = String::new();
-    for child in node.children() {
-        if child.is_text() {
-            output.push_str(child.text().unwrap_or_default().trim());
-        } else if child.is_element() && child.tag_name().name() == "br" {
-            output.push_str(NEWLINE);
-        } else if child.is_element() {
-            output.push_str(&text_from_ttml_element(child));
+#[derive(Clone, Copy, Default)]
+struct InlineStyle {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    preserve: bool,
+}
+
+impl InlineStyle {
+    fn apply(&mut self, node: roxmltree::Node<'_, '_>) {
+        for attr in node.attributes() {
+            match attr.name() {
+                "fontWeight" => self.bold = attr.value() == "bold",
+                "fontStyle" => self.italic = matches!(attr.value(), "italic" | "oblique"),
+                "textDecoration" => {
+                    for value in attr.value().split_whitespace() {
+                        match value {
+                            "underline" => self.underline = true,
+                            "none" | "noUnderline" => self.underline = false,
+                            _ => {}
+                        }
+                    }
+                }
+                "space" if attr.namespace() == Some("http://www.w3.org/XML/1998/namespace") => {
+                    self.preserve = attr.value() == "preserve"
+                }
+                _ => {}
+            }
         }
     }
-    output
+}
+
+#[derive(Default)]
+struct InlineText {
+    text: String,
+    open: Vec<usize>,
+    pending_space: bool,
+    line_has_text: bool,
+}
+
+impl InlineText {
+    fn set_tags(&mut self, style: InlineStyle, space: bool) {
+        const TAGS: [(&str, &str); 3] = [("<b>", "</b>"), ("<i>", "</i>"), ("<u>", "</u>")];
+        let active = [style.bold, style.italic, style.underline];
+        let next = (0..TAGS.len()).filter(|&i| active[i]);
+        let common = self
+            .open
+            .iter()
+            .copied()
+            .zip(next.clone())
+            .take_while(|(a, b)| a == b)
+            .count();
+        for i in self.open.drain(common..).rev() {
+            self.text.push_str(TAGS[i].1);
+        }
+        if space {
+            self.text.push(' ');
+        }
+        for i in next.skip(common) {
+            self.text.push_str(TAGS[i].0);
+            self.open.push(i);
+        }
+    }
+
+    fn line_break(&mut self, style: InlineStyle) {
+        self.set_tags(style, false);
+        self.text.push_str(NEWLINE);
+        self.line_has_text = false;
+        self.pending_space = false;
+    }
+
+    fn push(&mut self, text: &str, style: InlineStyle) {
+        let mut first = true;
+        for c in text.chars() {
+            if !style.preserve && matches!(c, ' ' | '\n' | '\r' | '\t') {
+                self.pending_space = self.line_has_text;
+                continue;
+            }
+            if c == '\n' {
+                self.line_break(style);
+                continue;
+            }
+            if first {
+                self.set_tags(style, self.pending_space);
+                first = false;
+            } else if self.pending_space {
+                self.text.push(' ');
+            }
+            self.pending_space = false;
+            self.line_has_text = true;
+            self.text.push(c);
+        }
+    }
 }
 
 fn attr_local(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {

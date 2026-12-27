@@ -33,47 +33,85 @@ pub(crate) async fn probe_ffmpeg_media_infos(binary: &Path, file: &Path) -> Resu
     if file.as_os_str().is_empty() || tokio::fs::metadata(file).await.is_err() {
         return Ok(Vec::new());
     }
-    let output = tokio::process::Command::new(binary)
-        .arg("-hide_banner")
-        .arg("-i")
-        .arg(file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|error| Error::compatibility(error.to_string()))?;
+    probe_input(binary, file).await
+}
+
+pub(crate) async fn probe_input(binary: &Path, file: &Path) -> Result<Vec<MediaInfo>> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new(binary)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .arg("-hide_banner")
+            .arg("-i")
+            .arg(file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .map_err(|_| Error::compatibility("media probe timed out"))?
+    .map_err(|error| Error::compatibility(error.to_string()))?;
     parse_ffmpeg_media_infos(&String::from_utf8_lossy(&output.stderr))
 }
 
+pub(crate) async fn supports_dolby_vision(binary: &Path) -> bool {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new(binary)
+            .arg("-version")
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await;
+    let Ok(Ok(output)) = output else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|s| s.trim().strip_prefix("libavformat"))
+            .filter_map(|s| s.trim().split('.').next()?.parse::<u32>().ok())
+            .any(|v| v >= 63)
+}
+
 fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
-    let stream_re = regex::Regex::new(r"^  Stream #.*")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let id_re = regex::Regex::new(r"#0:\d(\[0x\w+?\])")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let type_re = regex::Regex::new(r": (\w+): (.*)")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let base_re = regex::Regex::new(r"(.*?)(,|$)")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let replace_re =
-        regex::Regex::new(r" / 0x\w+").map_err(|error| Error::compatibility(error.to_string()))?;
-    let resolution_re = regex::Regex::new(r"\d{2,}x\d+")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let bitrate_re =
-        regex::Regex::new(r"\d+ kb/s").map_err(|error| Error::compatibility(error.to_string()))?;
-    let fps_re = regex::Regex::new(r"(\d+(\.\d+)?) fps")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let dovi_re =
-        regex::Regex::new(r"DOVI configuration record.*profile: (\d).*compatibility id: (\d)")
-            .map_err(|error| Error::compatibility(error.to_string()))?;
-    let start_re = regex::Regex::new(r"Duration.*?start: (\d+\.?\d{0,3})")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
+    macro_rules! pattern {
+        ($text:literal) => {{
+            static RE: std::sync::LazyLock<std::result::Result<regex::Regex, regex::Error>> =
+                std::sync::LazyLock::new(|| regex::Regex::new($text));
+            RE.as_ref()
+                .map_err(|e| Error::compatibility(e.to_string()))?
+        }};
+    }
+    let stream_re = pattern!(r"^\s*Stream #.*");
+    let id_re = pattern!(r"#0:\d+(\[0x\w+?\])");
+    let type_re = pattern!(r": (\w+): (.*)");
+    let base_re = pattern!(r"(.*?)(,|$)");
+    let replace_re = pattern!(r" / 0x\w+");
+    let resolution_re = pattern!(r"\d{2,}x\d+");
+    let bitrate_re = pattern!(r"\d+ kb/s");
+    let fps_re = pattern!(r"(\d+(\.\d+)?) fps");
+    let dovi_re = pattern!(r"DOVI configuration record.*?profile:\s*(\d+)");
+    let start_re = pattern!(r"Duration.*?start: (-?\d+(?:\.\d+)?)");
     let start_time_millis = start_re
         .captures(output)
         .and_then(|captures| captures.get(1))
         .and_then(|capture| parse_seconds_to_millis(capture.as_str()));
 
     let mut infos = Vec::new();
-    for line in output.lines().filter(|line| stream_re.is_match(line)) {
+    let mut lines = output.lines().peekable();
+    while let Some(line) = lines.next() {
+        if !stream_re.is_match(line) {
+            continue;
+        }
+        let mut profile = None;
+        while let Some(extra) = lines.next_if(|next| !stream_re.is_match(next)) {
+            if let Some(value) = dovi_re.captures(extra).and_then(|c| c.get(1)) {
+                profile = Some(value.as_str());
+            }
+        }
         let captures = type_re.captures(line);
         let media_type = captures
             .as_ref()
@@ -94,7 +132,7 @@ fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
         }) || media_type
             .as_deref()
             .is_some_and(|value| value.contains("dvvideo"))
-            || (dovi_re.is_match(output) && media_type.as_deref() == Some("Video"));
+            || (profile.is_some() && media_type.as_deref() == Some("Video"));
         let hdr = text
             .as_deref()
             .is_some_and(|value| value.contains("/bt2020/"));
@@ -103,7 +141,10 @@ fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
                 .captures(line)
                 .and_then(|captures| captures.get(1))
                 .map(|capture| capture.as_str().to_string()),
-            text: text.clone(),
+            text: text.as_ref().map(|value| match profile {
+                Some(p) => format!("{value}, DOVI profile: {p}"),
+                None => value.clone(),
+            }),
             base_info,
             bitrate: text.as_deref().and_then(|text| {
                 bitrate_re
@@ -136,17 +177,7 @@ fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
     Ok(infos)
 }
 
-fn parse_seconds_to_millis(value: &str) -> Option<i64> {
-    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    let whole_ms = whole.trim().parse::<i64>().ok()?.checked_mul(1000)?;
-    let mut frac = 0_i64;
-    let mut scale = 100_i64;
-    for ch in fraction.chars().take(3) {
-        if !ch.is_ascii_digit() {
-            break;
-        }
-        frac += i64::from(ch as u8 - b'0') * scale;
-        scale /= 10;
-    }
-    whole_ms.checked_add(frac)
+pub(crate) fn parse_seconds_to_millis(value: &str) -> Option<i64> {
+    let ms = value.trim().parse::<f64>().ok()? * 1000.0;
+    (ms.is_finite() && ms >= i64::MIN as f64 && ms < i64::MAX as f64).then(|| ms.round() as i64)
 }

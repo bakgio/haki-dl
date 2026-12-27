@@ -7,28 +7,34 @@ pub(crate) fn hls_attribute(line: &str, key: &str) -> Result<Option<String>> {
         return Ok(line.get(start..).map(str::to_string));
     }
 
-    let quoted = format!("{key}=\"");
-    if let Some(index) = line.find(&quoted) {
-        let start = index + quoted.len();
-        let tail = line
-            .get(start..)
-            .ok_or_else(|| Error::protocol(format!("{key} attribute is invalid")))?;
-        let end = tail
-            .find('"')
-            .ok_or_else(|| Error::protocol(format!("{key} attribute is invalid")))?;
-        return Ok(tail.get(..end).map(str::to_string));
+    let attributes = if line.starts_with('#') {
+        line.split_once(':').map_or(line, |(_, attrs)| attrs)
+    } else {
+        line
+    };
+    // A quoted URI or codec list can contain commas and attribute-like text.
+    let mut quoted = false;
+    for field in attributes.split(|c| {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        c == ',' && !quoted
+    }) {
+        let Some((name, value)) = field.split_once('=') else {
+            continue;
+        };
+        if name.trim() != key {
+            continue;
+        }
+        let value = value.trim();
+        let value = match value.strip_prefix('"') {
+            Some(inner) => inner
+                .strip_suffix('"')
+                .ok_or_else(|| Error::protocol(format!("{key} attribute is invalid")))?,
+            None => value,
+        };
+        return Ok(Some(value.to_string()));
     }
-
-    let unquoted = format!("{key}=");
-    if let Some(index) = line.find(&unquoted) {
-        let start = index + unquoted.len();
-        let tail = line
-            .get(start..)
-            .ok_or_else(|| Error::protocol(format!("{key} attribute is invalid")))?;
-        let end = tail.find(',').unwrap_or(tail.len());
-        return Ok(tail.get(..end).map(str::to_string));
-    }
-
     Ok(None)
 }
 

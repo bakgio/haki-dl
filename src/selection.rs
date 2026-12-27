@@ -9,7 +9,9 @@ use time::OffsetDateTime;
 
 use crate::config::{CustomRange, StreamFilter};
 use crate::error::{Error, Result};
-use crate::manifest::{MediaSegment, MediaType, Stream, compare_streams_compatible};
+use crate::manifest::{
+    ExtractorType, MediaType, Stream, audio_channel_order, compare_streams_compatible,
+};
 
 /// Applies compatibility ordering to a stream list.
 pub fn order_streams(streams: &mut [Stream]) {
@@ -18,17 +20,24 @@ pub fn order_streams(streams: &mut [Stream]) {
 
 /// Selects the default automatic stream set: best basic stream, best audio per language, and all subtitles.
 pub fn auto_select_streams(streams: &[Stream]) -> Vec<Stream> {
+    auto_select_for_extractor(streams, None)
+}
+
+/// Selects streams with protocol-specific audio grouping when the extractor is known.
+/// For HLS, the selected variant's audio group breaks ties between equal bitrates.
+pub fn auto_select_for_extractor(
+    streams: &[Stream],
+    extractor: Option<ExtractorType>,
+) -> Vec<Stream> {
     if streams.len() <= 1 {
         return streams.to_vec();
     }
     let mut selected = Vec::new();
-    let mut basic_streams = streams
+    let basic = streams
         .iter()
-        .filter(|stream| media_is_video(stream))
-        .cloned()
-        .collect::<Vec<_>>();
-    order_streams(&mut basic_streams);
-    if let Some(stream) = basic_streams.first() {
+        .filter(|s| media_is_video(s))
+        .min_by(|a, b| compare_streams_compatible(a, b));
+    if let Some(stream) = basic {
         selected.push(stream.clone());
     }
 
@@ -36,13 +45,29 @@ pub fn auto_select_streams(streams: &[Stream]) -> Vec<Stream> {
     let mut audios = streams
         .iter()
         .filter(|stream| stream.media_type == Some(MediaType::Audio))
-        .cloned()
         .collect::<Vec<_>>();
-    order_streams(&mut audios);
+    let linked_group = basic
+        .filter(|_| extractor == Some(ExtractorType::Hls))
+        .and_then(|video| video.audio_id.as_deref());
+    audios.sort_by_key(|audio| {
+        std::cmp::Reverse((
+            audio.bandwidth,
+            linked_group.is_some() && audio.group_id.as_deref() == linked_group,
+            audio_channel_order(audio),
+        ))
+    });
     for stream in audios {
-        let language = stream.language.clone().unwrap_or_default();
+        let language = if extractor == Some(ExtractorType::MpegDash) {
+            stream
+                .language
+                .as_deref()
+                .unwrap_or("und")
+                .to_ascii_lowercase()
+        } else {
+            stream.language.clone().unwrap_or_default()
+        };
         if audio_languages.insert(language) {
-            selected.push(stream);
+            selected.push(stream.clone());
         }
     }
 
@@ -74,21 +99,25 @@ pub fn interactive_default_streams(streams: &[Stream]) -> Vec<Stream> {
         return Vec::new();
     };
     let mut selected = vec![first.clone()];
-    if let Some(audio_id) = &first.audio_id
-        && let Some(audio) = streams.iter().find(|stream| {
-            stream.media_type == Some(MediaType::Audio)
-                && stream.group_id.as_deref() == Some(audio_id.as_str())
-        })
-    {
-        selected.push(audio.clone());
+    for (kind, linked) in [
+        (MediaType::Audio, &first.audio_id),
+        (MediaType::Subtitles, &first.subtitle_id),
+    ] {
+        if let Some(group) = linked {
+            let mut candidates = streams.iter().filter(|s| s.media_type == Some(kind));
+            if let Some(track) = candidates
+                .clone()
+                .find(|s| s.group_id.as_ref() == Some(group))
+                .or_else(|| candidates.next())
+            {
+                selected.push(track.clone());
+            }
+        }
     }
-    if let Some(subtitle_id) = &first.subtitle_id
-        && let Some(subtitle) = streams.iter().find(|stream| {
-            stream.media_type == Some(MediaType::Subtitles)
-                && stream.group_id.as_deref() == Some(subtitle_id.as_str())
-        })
-    {
-        selected.push(subtitle.clone());
+    // A linked group already selected the audio default, even if the
+    // matching rendition wasn't first in the surviving list.
+    if first.audio_id.is_some() && media_is_video(first) {
+        return unique_streams(selected);
     }
     if let Some(fallback) = streams
         .iter()
@@ -114,7 +143,18 @@ pub fn filter_keep(streams: &[Stream], filter: Option<&StreamFilter>) -> Result<
     let Some(filter) = filter else {
         return Ok(Vec::new());
     };
+    Ok(apply_for_choice(
+        matching_streams(streams, filter)?,
+        &filter.for_choice,
+    ))
+}
+
+pub(crate) fn matching_streams(streams: &[Stream], filter: &StreamFilter) -> Result<Vec<Stream>> {
     let mut inputs = streams.to_vec();
+    if let Some(pattern) = &filter.period {
+        let regex = Regex::new(pattern).map_err(|error| Error::config(error.to_string()))?;
+        inputs.retain_mut(|s| retain_periods(s, &regex, true));
+    }
     inputs = filter_regex(inputs, |stream| stream.group_id.as_deref(), &filter.id)?;
     inputs = filter_regex(
         inputs,
@@ -148,18 +188,18 @@ pub fn filter_keep(streams: &[Stream], filter: Option<&StreamFilter>) -> Result<
     if let Some(max) = filter.segment_count_max
         && inputs.iter().all(|stream| stream.segments_count() > 0)
     {
-        inputs.retain(|stream| i64_from_usize(stream.segments_count()) < max);
+        inputs.retain(|stream| i64_from_usize(stream.segments_count()) <= max);
     }
     if let Some(min) = filter.segment_count_min
         && inputs.iter().all(|stream| stream.segments_count() > 0)
     {
-        inputs.retain(|stream| i64_from_usize(stream.segments_count()) > min);
+        inputs.retain(|stream| i64_from_usize(stream.segments_count()) >= min);
     }
     if let Some(min) = filter.playlist_duration_min {
-        inputs.retain(|stream| stream.total_duration().is_some_and(|value| value > min));
+        inputs.retain(|stream| stream.total_duration().is_some_and(|value| value >= min));
     }
     if let Some(max) = filter.playlist_duration_max {
-        inputs.retain(|stream| stream.total_duration().is_some_and(|value| value < max));
+        inputs.retain(|stream| stream.total_duration().is_some_and(|value| value <= max));
     }
     if let Some(min) = filter.bandwidth_min {
         inputs.retain(|stream| stream.bandwidth.is_some_and(|value| value >= min));
@@ -168,9 +208,9 @@ pub fn filter_keep(streams: &[Stream], filter: Option<&StreamFilter>) -> Result<
         inputs.retain(|stream| stream.bandwidth.is_some_and(|value| value <= max));
     }
     if let Some(role) = filter.role {
-        inputs.retain(|stream| stream.role == Some(role));
+        inputs.retain(|stream| stream.role == Some(role) || stream.roles.contains(&role));
     }
-    Ok(apply_for_choice(inputs, &filter.for_choice))
+    Ok(inputs)
 }
 
 /// Drops streams matching a filter.
@@ -179,15 +219,58 @@ pub fn filter_drop(streams: &[Stream], filter: Option<&StreamFilter>) -> Result<
         return Ok(streams.to_vec());
     };
     let selected = filter_keep(streams, Some(filter))?;
-    let selected_ids = selected
+    let Some(pattern) = &filter.period else {
+        return Ok(streams
+            .iter()
+            .filter(|s| !selected.contains(s))
+            .cloned()
+            .collect());
+    };
+    let regex = Regex::new(pattern).map_err(|e| Error::config(e.to_string()))?;
+    let mut output = streams.to_vec();
+    output.retain_mut(|s| {
+        let mut matched = s.clone();
+        !retain_periods(&mut matched, &regex, true)
+            || !selected.contains(&matched)
+            || retain_periods(s, &regex, false)
+    });
+    Ok(output)
+}
+
+fn retain_periods(stream: &mut Stream, regex: &Regex, keep: bool) -> bool {
+    let Some(p) = stream
+        .playlist
+        .as_mut()
+        .filter(|p| p.sections.values().any(|sec| sec.period.is_some()))
+    else {
+        return stream
+            .period_id
+            .as_ref()
+            .is_some_and(|id| regex.is_match(id))
+            == keep;
+    };
+    let sections = &p.sections;
+    p.media_parts.retain(|part| {
+        let id = part
+            .media_segments
+            .first()
+            .and_then(|first| sections.range(..=first.index).next_back())
+            .and_then(|(_, sec)| sec.period.as_ref()?.id.as_deref());
+        id.is_some_and(|id| regex.is_match(id)) == keep
+    });
+    p.select_initialization();
+    let Some(first) = p
+        .media_parts
         .iter()
-        .map(drop_display_identity)
-        .collect::<BTreeSet<_>>();
-    Ok(streams
-        .iter()
-        .filter(|stream| !selected_ids.contains(&drop_display_identity(stream)))
-        .cloned()
-        .collect())
+        .flat_map(|part| &part.media_segments)
+        .next()
+    else {
+        return false;
+    };
+    stream.period_id = p
+        .section(first.index)
+        .and_then(|s| s.period.as_ref()?.id.clone());
+    true
 }
 
 /// Applies media-type-specific keep and drop filters.
@@ -227,11 +310,11 @@ pub fn apply_stream_filters(
         selected.extend(apply_keep_filters_to_group(&basic, select_video)?);
         selected.extend(apply_keep_filters_to_group(&audios, select_audio)?);
         selected.extend(apply_keep_filters_to_group(&subtitles, select_subtitle)?);
-    } else {
-        selected.extend(basic);
-        selected.extend(audios);
-        selected.extend(subtitles);
+        return Ok(selected);
     }
+    selected.extend(basic);
+    selected.extend(audios);
+    selected.extend(subtitles);
     Ok(unique_streams(selected))
 }
 
@@ -245,47 +328,48 @@ pub fn apply_custom_range(streams: &mut [Stream], custom_range: Option<&CustomRa
         let Some(playlist) = &mut stream.playlist else {
             continue;
         };
-        let all_segments = playlist
-            .media_parts
-            .iter()
-            .flat_map(|part| part.media_segments.iter().cloned())
-            .collect::<Vec<_>>();
+        let mut elapsed = 0.0;
+        let mut started = false;
+        let sections = &playlist.sections;
         for part in &mut playlist.media_parts {
-            let new_segments = match custom_range {
-                CustomRange::Segment {
-                    start_index,
-                    end_index,
-                    ..
-                } => part
-                    .media_segments
-                    .iter()
-                    .filter(|segment| segment.index >= *start_index && segment.index <= *end_index)
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                CustomRange::Time {
-                    start_seconds,
-                    end_seconds,
-                    ..
-                } => part
-                    .media_segments
-                    .iter()
-                    .filter(|segment| {
-                        let before = duration_before_index(&all_segments, segment.index);
-                        before >= *start_seconds && before <= *end_seconds
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            };
-            if let Some(first) = new_segments.first() {
-                skipped_duration += part
-                    .media_segments
-                    .iter()
-                    .filter(|segment| segment.index < first.index)
-                    .map(|segment| segment.duration)
-                    .sum::<f64>();
-            }
-            part.media_segments = new_segments;
+            part.media_segments.retain(|segment| {
+                // Cuts must not shift later segments into the removed interval.
+                if let Some((&base, section)) = sections.range(..=segment.index).next_back()
+                    && let Some(offset) = segment
+                        .index
+                        .checked_sub(base)
+                        .and_then(|v| usize::try_from(v).ok())
+                    && let Some(&(_, source)) = section.segment_times.get(offset)
+                {
+                    elapsed = source;
+                }
+                let keep = match custom_range {
+                    CustomRange::Segment {
+                        start_index,
+                        end_index,
+                        ..
+                    } => segment.index >= *start_index && segment.index <= *end_index,
+                    CustomRange::Time {
+                        start_seconds,
+                        end_seconds,
+                        ..
+                    } => elapsed >= *start_seconds && elapsed <= *end_seconds,
+                };
+                if keep && !started {
+                    skipped_duration = elapsed;
+                    started = true;
+                }
+                elapsed += segment.duration;
+                if !started {
+                    skipped_duration = elapsed;
+                }
+                keep
+            });
         }
+        playlist.select_initialization();
+        playlist
+            .media_parts
+            .retain(|part| !part.media_segments.is_empty());
         stream.skipped_duration = Some(skipped_duration);
     }
 }
@@ -303,10 +387,22 @@ pub fn clean_ad_segments(streams: &mut [Stream], keywords: &[String]) -> Result<
         let Some(playlist) = &mut stream.playlist else {
             continue;
         };
+        let matches = |url: &str| regexes.iter().any(|regex| regex.is_match(url));
         for part in &mut playlist.media_parts {
-            part.media_segments
-                .retain(|segment| regexes.iter().all(|regex| !regex.is_match(&segment.url)));
+            let init = part
+                .media_segments
+                .first()
+                .and_then(|first| playlist.sections.range(..=first.index).next_back())
+                .map_or(playlist.media_init.as_ref(), |(_, section)| {
+                    section.init.as_ref()
+                });
+            if init.is_some_and(|s| matches(&s.url)) {
+                part.media_segments.clear();
+            } else {
+                part.media_segments.retain(|segment| !matches(&segment.url));
+            }
         }
+        playlist.select_initialization();
         playlist
             .media_parts
             .retain(|part| !part.media_segments.is_empty());
@@ -327,6 +423,39 @@ pub fn valid_file_name(input: &str, replacement: &str, filter_slash: bool) -> St
     output.trim_matches('.').to_string()
 }
 
+// Leave room for temporary suffixes on filesystems with 255-byte components.
+// Hash the entire original name so equal prefixes still produce distinct paths.
+pub(crate) fn bounded_name(stem: &str, suffix: &str, budget: usize) -> String {
+    use md5::{Digest, Md5};
+    let full = format!("{stem}{suffix}");
+    if full.len() <= budget {
+        return full;
+    }
+    let digest = format!("{:x}", Md5::digest(full.as_bytes()));
+    let tag = &digest[..8];
+    let (base, tail) = if suffix.len() + 9 <= budget {
+        (stem, suffix)
+    } else {
+        (full.as_str(), "")
+    };
+    let mut end = budget.saturating_sub(tail.len() + 9);
+    while !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}_{tag}{tail}", &base[..end])
+}
+
+fn bounded_stem(name: &str, stream: &Stream, budget: usize) -> String {
+    let (stem, suffix) = stream
+        .language
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .and_then(|lang| name.strip_suffix(lang))
+        .and_then(|base| base.strip_suffix(['.', '_', '-']))
+        .map_or((name, ""), |stem| (stem, &name[stem.len()..]));
+    bounded_name(stem, suffix, budget)
+}
+
 /// Derives a save name from a local path or URL.
 pub fn save_name_from_input(input: &str, add_suffix: bool) -> String {
     save_name_from_input_with_suffix(input, suffix_now(), add_suffix)
@@ -334,22 +463,26 @@ pub fn save_name_from_input(input: &str, add_suffix: bool) -> String {
 
 /// Derives a save name using an explicit suffix for deterministic planning and tests.
 pub fn save_name_from_input_with_suffix(input: &str, suffix: String, add_suffix: bool) -> String {
-    let base = if Path::new(input).exists() {
-        Path::new(input)
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_string()
+    // Local file names can contain literal percent escapes and fragment markers.
+    let decoded;
+    let path = if input.contains("://") {
+        decoded = uri_local_path(input);
+        &decoded
     } else {
-        let path = uri_local_path(input);
-        Path::new(&path)
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_string()
+        input
     };
+    let base = Path::new(path)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
     if add_suffix {
-        valid_file_name(&format!("{base}_{suffix}"), "_", false)
+        let name = valid_file_name(&format!("{base}_{suffix}"), "_", false);
+        let suffix = format!("_{suffix}");
+        if let Some(stem) = name.strip_suffix(&suffix) {
+            bounded_name(stem, &suffix, 200)
+        } else {
+            bounded_name(&name, "", 200)
+        }
     } else {
         valid_file_name(&format!("{base}_"), "_", false)
     }
@@ -390,7 +523,7 @@ fn file_uri_path(rest: &str) -> String {
     path
 }
 
-fn percent_decode_lossy(input: &str) -> String {
+pub(crate) fn percent_decode_lossy(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -468,7 +601,8 @@ pub fn format_save_pattern(
         result = result.replace(from, &to);
     }
     result = result.replace("__", "_").replace("..", ".");
-    valid_file_name(result.trim_matches('_').trim_matches('.'), "_", false)
+    let name = valid_file_name(result.trim_matches('_').trim_matches('.'), "_", false);
+    bounded_stem(&name, stream, 232)
 }
 
 /// Returns a collision-free output path using stream metadata attempts before copy suffixes.
@@ -482,9 +616,28 @@ pub fn handle_file_collision_with_reserved(
     stream: &Stream,
     reserved: &HashSet<PathBuf>,
 ) -> PathBuf {
-    if !original_path.exists() && !reserved.contains(original_path) {
-        return original_path.to_path_buf();
+    output_candidates(original_path, stream)
+        .find(|path| !reserved.contains(path) && !path.exists())
+        .unwrap_or_else(|| original_path.to_owned())
+}
+
+pub(crate) async fn available_output(
+    original: &Path,
+    stream: &Stream,
+    reserved: &HashSet<PathBuf>,
+) -> Result<PathBuf> {
+    for path in output_candidates(original, stream) {
+        if !reserved.contains(&path) && !tokio::fs::try_exists(&path).await? {
+            return Ok(path);
+        }
     }
+    Err(Error::config("no available output name"))
+}
+
+fn output_candidates<'a>(
+    original_path: &'a Path,
+    stream: &'a Stream,
+) -> impl Iterator<Item = PathBuf> + 'a {
     let dir = original_path.parent().unwrap_or_else(|| Path::new(""));
     let name = original_path
         .file_stem()
@@ -495,29 +648,37 @@ pub fn handle_file_collision_with_reserved(
         .and_then(|value| value.to_str())
         .map(|value| format!(".{value}"))
         .unwrap_or_default();
-    for candidate in collision_attempts(name, &ext, stream) {
-        let path = dir.join(candidate);
-        if !path.exists() && !reserved.contains(&path) {
-            return path;
-        }
-    }
-    let mut output = original_path.to_path_buf();
-    while output.exists() || reserved.contains(&output) {
-        let stem = output
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default();
-        let ext = output
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(|value| format!(".{value}"))
-            .unwrap_or_default();
-        output = dir.join(format!("{stem}.copy{ext}"));
-    }
-    output
+    let extension = ext.clone();
+    let candidate = move |stem: &str| {
+        let file = if ext.len() > 200 {
+            bounded_name(stem, &ext, 240)
+        } else {
+            format!("{}{ext}", bounded_stem(stem, stream, 240 - ext.len()))
+        };
+        dir.join(file)
+    };
+    let first = if original_path.file_name().is_none_or(|n| n.len() <= 240) {
+        original_path.to_path_buf()
+    } else {
+        candidate(name)
+    };
+    let variants = std::iter::once_with(move || collision_attempts(name, stream))
+        .flatten()
+        .map(move |stem| candidate(&valid_file_name(&stem, "_", true)));
+    let copies = (1usize..).map(move |count| {
+        // Preserve repeated copy suffixes while they fit. Bound the suffix
+        // itself even if a large batch reserves the same output name.
+        let suffix = if count <= 240 / ".copy".len() {
+            ".copy".repeat(count)
+        } else {
+            format!(".copy{count}")
+        };
+        dir.join(bounded_name(name, &format!("{suffix}{extension}"), 240))
+    });
+    std::iter::once(first).chain(variants).chain(copies)
 }
 
-fn apply_keep_filters_to_group(
+pub(crate) fn apply_keep_filters_to_group(
     streams: &[Stream],
     filters: &[StreamFilter],
 ) -> Result<Vec<Stream>> {
@@ -525,7 +686,7 @@ fn apply_keep_filters_to_group(
     for filter in filters {
         selected.extend(filter_keep(streams, Some(filter))?);
     }
-    Ok(selected)
+    Ok(unique_streams(selected))
 }
 
 fn apply_drop_filters_to_group(
@@ -569,185 +730,95 @@ fn filter_regex_owned(
         .collect())
 }
 
-fn apply_for_choice(mut streams: Vec<Stream>, choice: &str) -> Vec<Stream> {
+pub(crate) fn apply_for_choice(streams: Vec<Stream>, choice: &str) -> Vec<Stream> {
     if choice.is_empty() || choice == "all" {
         return streams;
     }
-    if choice == "best" {
-        streams.truncate(1);
-        return streams;
+    let worst = choice.starts_with("worst");
+    let limit = choice
+        .trim_start_matches(if worst { "worst" } else { "best" })
+        .parse::<usize>()
+        .unwrap_or(1);
+    let mut groups = Vec::<Vec<Stream>>::new();
+    let mut positions = std::collections::BTreeMap::new();
+    for stream in streams {
+        let language = stream
+            .language
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let index = *positions.entry(language).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(stream);
     }
-    if choice == "worst" {
-        return streams.into_iter().rev().take(1).collect::<Vec<_>>();
-    }
-    if let Some(number) = choice
-        .strip_prefix("best")
-        .and_then(|value| value.parse::<usize>().ok())
-    {
-        streams.truncate(number);
-        return streams;
-    }
-    if let Some(number) = choice
-        .strip_prefix("worst")
-        .and_then(|value| value.parse::<usize>().ok())
-    {
-        let len = streams.len();
-        return streams
-            .into_iter()
-            .skip(len.saturating_sub(number))
-            .collect();
-    }
-    streams.truncate(1);
-    streams
+    groups
+        .into_iter()
+        .flat_map(|mut group| {
+            group.sort_by(|a, b| {
+                if worst {
+                    a.bandwidth.cmp(&b.bandwidth)
+                } else {
+                    b.bandwidth.cmp(&a.bandwidth)
+                }
+            });
+            group.into_iter().take(limit)
+        })
+        .collect()
 }
 
 fn unique_streams(streams: Vec<Stream>) -> Vec<Stream> {
-    let mut seen = BTreeSet::new();
     let mut output = Vec::new();
     for stream in streams {
-        if seen.insert(display_identity(&stream)) {
+        // IDs and displayed labels can be shared by different renditions.
+        if !output.contains(&stream) {
             output.push(stream);
         }
     }
     output
 }
 
-fn duration_before_index(segments: &[MediaSegment], index: i64) -> f64 {
-    segments
-        .iter()
-        .filter(|segment| segment.index < index)
-        .map(|segment| segment.duration)
-        .sum()
-}
-
 fn media_is_video(stream: &Stream) -> bool {
     stream.media_type.is_none() || stream.media_type == Some(MediaType::Video)
 }
 
-fn display_identity(stream: &Stream) -> String {
-    format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}",
-        stream.media_type,
-        stream.group_id,
-        stream.language,
-        stream.name,
-        stream.codecs,
-        stream.bandwidth,
-        stream.resolution,
-        stream.frame_rate,
-        stream.channels,
-        stream.video_range,
-        stream.characteristics,
-        stream.role,
-        stream.segments_count(),
-        stream.total_duration().unwrap_or_default()
-    )
-}
-
-fn drop_display_identity(stream: &Stream) -> String {
-    let segments = segments_count_label(stream.segments_count());
-    let duration = stream.total_duration().unwrap_or_default();
-    match stream.media_type {
-        Some(MediaType::Audio) => format!(
-            "audio|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}",
-            encrypted_method_names(stream),
-            stream.group_id,
-            stream.bandwidth.map(|value| value / 1000),
-            stream.name,
-            stream.codecs,
-            stream.language,
-            stream.channels.as_ref().map(|value| format!("{value}CH")),
-            stream.role,
-            segments,
-            duration,
-        ),
-        Some(MediaType::Subtitles) => format!(
-            "subtitles|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}",
-            encrypted_method_names(stream),
-            stream.group_id,
-            stream.language,
-            stream.name,
-            stream.codecs,
-            stream.characteristics,
-            stream.role,
-            segments,
-            duration,
-        ),
-        _ => format!(
-            "video|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}",
-            encrypted_method_names(stream),
-            stream.resolution,
-            stream.bandwidth.map(|value| value / 1000),
-            stream.group_id,
-            stream.frame_rate,
-            stream.codecs,
-            stream.video_range,
-            stream.role,
-            segments,
-            duration,
-        ),
-    }
-}
-
-fn segments_count_label(count: usize) -> String {
-    match count {
-        0 => String::new(),
-        1 => "1 Segment".to_string(),
-        value => format!("{value} Segments"),
-    }
-}
-
-fn encrypted_method_names(stream: &Stream) -> Vec<String> {
-    let mut methods = BTreeSet::new();
-    if let Some(playlist) = &stream.playlist {
-        for method in playlist
-            .media_parts
-            .iter()
-            .flat_map(|part| part.media_segments.iter())
-            .map(|segment| segment.encryption.method)
-            .filter(|method| *method != crate::manifest::EncryptionMethod::None)
-        {
-            methods.insert(format!("{method:?}"));
-        }
-    }
-    methods.into_iter().collect()
-}
-
-fn collision_attempts(name: &str, ext: &str, stream: &Stream) -> Vec<String> {
+fn collision_attempts(name: &str, stream: &Stream) -> Vec<String> {
     let mut attempts = Vec::new();
     if stream.media_type == Some(MediaType::Video) {
         if let Some(resolution) = &stream.resolution {
-            attempts.push(format!("{name}.{resolution}{ext}"));
+            attempts.push(format!("{name}.{resolution}"));
         }
         if let Some(bandwidth) = stream.bandwidth {
-            attempts.push(format!(
-                "{name}.{:.1}Mbps{ext}",
-                bandwidth as f64 / 1_000_000.0
-            ));
+            attempts.push(format!("{name}.{:.1}Mbps", bandwidth as f64 / 1_000_000.0));
         }
         if let (Some(resolution), Some(bandwidth)) = (&stream.resolution, stream.bandwidth) {
             attempts.push(format!(
-                "{name}.{resolution}.{:.1}Mbps{ext}",
+                "{name}.{resolution}.{:.1}Mbps",
                 bandwidth as f64 / 1_000_000.0
             ));
         }
     } else if stream.media_type == Some(MediaType::Audio) {
         if let Some(language) = &stream.language {
-            attempts.push(format!("{name}.{language}{ext}"));
+            attempts.push(format!("{name}.{language}"));
         }
         if let Some(channels) = &stream.channels {
-            attempts.push(format!("{name}.{channels}ch{ext}"));
+            attempts.push(format!("{name}.{channels}ch"));
         }
         if let (Some(language), Some(channels)) = (&stream.language, &stream.channels) {
-            attempts.push(format!("{name}.{language}.{channels}ch{ext}"));
+            attempts.push(format!("{name}.{language}.{channels}ch"));
         }
         if let Some(bandwidth) = stream.bandwidth {
-            attempts.push(format!("{name}.{}kbps{ext}", bandwidth / 1000));
+            attempts.push(format!("{name}.{}kbps", bandwidth / 1000));
         }
     } else if stream.media_type == Some(MediaType::Subtitles)
         && let Some(language) = &stream.language
     {
-        attempts.push(format!("{name}.{language}{ext}"));
+        attempts.push(format!("{name}.{language}"));
     }
     attempts
 }

@@ -1,5 +1,7 @@
 //! Source and segment loading utilities.
 
+pub(crate) mod encoding;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +29,8 @@ pub enum LoadedSourceKind {
     HttpLiveTs,
     /// Direct binary input that is not a supported streaming manifest.
     BinaryData,
+    /// Extended M3U channel list.
+    Iptv,
 }
 
 impl LoadedSourceKind {
@@ -36,13 +40,14 @@ impl LoadedSourceKind {
             Self::Hls => ExtractorType::Hls,
             Self::Dash => ExtractorType::MpegDash,
             Self::Mss => ExtractorType::Mss,
-            Self::HttpLiveTs => ExtractorType::HttpLive,
+            Self::Iptv | Self::HttpLiveTs => ExtractorType::HttpLive,
             Self::BinaryData => ExtractorType::HttpLive,
         }
     }
 
     fn raw_file_name(self) -> &'static str {
         match self {
+            Self::Iptv => "raw.m3u",
             Self::Hls => "raw.m3u8",
             Self::Dash => "raw.mpd",
             Self::Mss => "raw.ism",
@@ -110,6 +115,17 @@ impl SourceLoader {
         input: &str,
         config: &mut ParserConfig,
     ) -> Result<LoadedSource> {
+        self.load_for_session(input, config)
+            .await
+            .map(|(loaded, _)| loaded)
+    }
+
+    pub(crate) async fn load_for_session(
+        &self,
+        input: &str,
+        config: &mut ParserConfig,
+    ) -> Result<(LoadedSource, Option<crate::http::DirectResponse>)> {
+        let mut direct = None;
         let (mut text, original_url, final_url, mut debug_logs) = if input.starts_with("file:") {
             let path = file_uri_to_path(input);
             (
@@ -119,7 +135,9 @@ impl SourceLoader {
                 Vec::new(),
             )
         } else if input.starts_with("http://") || input.starts_with("https://") {
-            let response = self.get_web_source(input, &config.headers).await?;
+            let response = self
+                .get_web_source(input, &config.headers, &mut direct)
+                .await?;
             (response.0, input.to_string(), response.1, response.2)
         } else if tokio::fs::metadata(input).await.is_ok() {
             let path = tokio::fs::canonicalize(input).await?;
@@ -135,6 +153,7 @@ impl SourceLoader {
             return Err(Error::http("source input could not be loaded"));
         };
 
+        crate::validate_manifest_size(text.len(), &crate::ResourceLimits::default())?;
         if text.trim().is_empty() {
             return Err(Error::http("source input was empty"));
         }
@@ -150,14 +169,17 @@ impl SourceLoader {
             }
         }
         debug_logs.retain(|line| !line.trim().is_empty());
-        Ok(LoadedSource {
-            kind,
-            text,
-            original_url,
-            final_url,
-            raw_files,
-            debug_logs,
-        })
+        Ok((
+            LoadedSource {
+                kind,
+                text,
+                original_url,
+                final_url,
+                raw_files,
+                debug_logs,
+            },
+            direct,
+        ))
     }
 
     /// Loads one segment-like byte source.
@@ -183,14 +205,21 @@ impl SourceLoader {
         &self,
         url: &str,
         headers: &BTreeMap<String, String>,
+        direct: &mut Option<crate::http::DirectResponse>,
     ) -> Result<(String, String, Vec<String>)> {
         let mut request = HttpRequest::new(url);
         request.headers = headers.clone();
-        let response = self.http.send_source(request).await?;
+        let (mut response, mut incoming) = self.http.probe_source(request).await?;
         let mut debug_logs = response.debug_logs.clone();
         if is_mpeg2_ts_buffer(&response.body) {
             debug_logs.push("Detected MPEG-TS stream".to_string());
-            return Ok((HTTP_LIVE_TS_MARKER.to_string(), url.to_string(), debug_logs));
+            incoming.prefix = std::mem::take(&mut response.body);
+            *direct = Some(incoming);
+            return Ok((
+                HTTP_LIVE_TS_MARKER.to_string(),
+                response.final_url,
+                debug_logs,
+            ));
         }
         if let Some(encoding) = response.headers.get("content-encoding")
             && !encoding.trim().is_empty()
@@ -198,11 +227,20 @@ impl SourceLoader {
             debug_logs.push(format!("Detected compression: {encoding}"));
         }
         let charset = response_charset(&response);
-        if charset.is_some() || has_text_bom(&response.body) {
-            let text = decode_text_bytes(&response.body, charset.as_deref())?;
+        let media = crate::http::binary_mime(
+            response.headers.get("content-type").map(String::as_str),
+            &response.body,
+        );
+        let charset = charset.as_deref().filter(|_| !media);
+        if let Some(text) = encoding::decode(&response.body, charset) {
             return Ok((text, response.final_url, debug_logs));
         }
-        if looks_like_binary(&sample(&response.body)) {
+        if media
+            || (charset.is_none()
+                && looks_like_binary(&response.body[..response.body.len().min(4096)]))
+        {
+            incoming.prefix = std::mem::take(&mut response.body);
+            *direct = Some(incoming);
             debug_logs.push("Heuristic detection: binary data".to_string());
             return Ok((
                 BINARY_DATA_MARKER.to_string(),
@@ -210,13 +248,22 @@ impl SourceLoader {
                 debug_logs,
             ));
         }
-        let text = decode_text_bytes(&response.body, charset.as_deref())?;
+        let text = decode_with_label(charset.unwrap_or("utf-8"), &response.body);
         Ok((text, response.final_url, debug_logs))
     }
 }
 
 async fn read_source_text_file(path: &std::path::Path) -> Result<String> {
-    decode_text_bytes(&tokio::fs::read(path).await?, None)
+    use tokio::io::AsyncReadExt;
+    let limits = crate::ResourceLimits::default();
+    let file = tokio::fs::File::open(path).await?;
+    let mut bytes = Vec::new();
+    file.take(limits.max_manifest_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    crate::validate_manifest_size(bytes.len(), &limits)?;
+    Ok(encoding::decode(&bytes, None)
+        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Writes retained raw files under a target directory.
@@ -246,7 +293,11 @@ fn n_utf8_text_file_bytes(text: &str) -> Vec<u8> {
 fn detect_source_kind(text: &str) -> Result<LoadedSourceKind> {
     let trimmed = text.trim();
     if trimmed.starts_with("#EXTM3U") {
-        Ok(LoadedSourceKind::Hls)
+        Ok(if crate::iptv::is_channel_list(trimmed) {
+            LoadedSourceKind::Iptv
+        } else {
+            LoadedSourceKind::Hls
+        })
     } else if trimmed.contains("</MPD>") && trimmed.contains("<MPD") {
         Ok(LoadedSourceKind::Dash)
     } else if trimmed.contains("</SmoothStreamingMedia>")
@@ -269,31 +320,6 @@ fn response_charset(response: &HttpResponse) -> Option<String> {
         .and_then(|value| content_type_charset(value))
 }
 
-fn decode_text_bytes(bytes: &[u8], charset: Option<&str>) -> Result<String> {
-    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-        return Ok(String::from_utf8_lossy(&bytes[3..]).to_string());
-    }
-    if bytes.starts_with(&[0xff, 0xfe]) {
-        return decode_utf16(&bytes[2..], false);
-    }
-    if bytes.starts_with(&[0xfe, 0xff]) {
-        return decode_utf16(&bytes[2..], true);
-    }
-    match charset {
-        Some("utf-16") => decode_utf16_auto(bytes),
-        Some("utf-16le") => decode_utf16(bytes, false),
-        Some("utf-16be") => decode_utf16(bytes, true),
-        Some(label) => Ok(decode_with_label(label, bytes)),
-        None => Ok(String::from_utf8_lossy(bytes).to_string()),
-    }
-}
-
-fn has_text_bom(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0xef, 0xbb, 0xbf])
-        || bytes.starts_with(&[0xff, 0xfe])
-        || bytes.starts_with(&[0xfe, 0xff])
-}
-
 fn decode_with_label(label: &str, bytes: &[u8]) -> String {
     match encoding_rs::Encoding::for_label(label.as_bytes()) {
         Some(encoding) => {
@@ -304,7 +330,7 @@ fn decode_with_label(label: &str, bytes: &[u8]) -> String {
     }
 }
 
-fn content_type_charset(content_type: &str) -> Option<String> {
+pub(crate) fn content_type_charset(content_type: &str) -> Option<String> {
     content_type.split(';').find_map(|part| {
         let (key, value) = part.trim().split_once('=')?;
         if key.eq_ignore_ascii_case("charset") {
@@ -315,38 +341,7 @@ fn content_type_charset(content_type: &str) -> Option<String> {
     })
 }
 
-fn decode_utf16_auto(bytes: &[u8]) -> Result<String> {
-    if bytes.starts_with(&[0xff, 0xfe]) {
-        return decode_utf16(&bytes[2..], false);
-    }
-    if bytes.starts_with(&[0xfe, 0xff]) {
-        return decode_utf16(&bytes[2..], true);
-    }
-    decode_utf16(bytes, false)
-}
-
-fn decode_utf16(bytes: &[u8], big_endian: bool) -> Result<String> {
-    let mut units = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let unit = if big_endian {
-            u16::from_be_bytes([pair[0], pair[1]])
-        } else {
-            u16::from_le_bytes([pair[0], pair[1]])
-        };
-        units.push(unit);
-    }
-    let mut text = String::from_utf16_lossy(&units);
-    if bytes.len() & 1 != 0 {
-        text.push(char::REPLACEMENT_CHARACTER);
-    }
-    Ok(text)
-}
-
-fn sample(bytes: &[u8]) -> Vec<u8> {
-    bytes.iter().take(4096).copied().collect()
-}
-
-fn looks_like_binary(data: &[u8]) -> bool {
+pub(crate) fn looks_like_binary(data: &[u8]) -> bool {
     if data.is_empty() {
         return false;
     }
@@ -398,7 +393,7 @@ fn valid_utf8_sequence(seq: &[u8]) -> bool {
     seq.iter().skip(1).all(|byte| byte & 0xc0 == 0x80)
 }
 
-fn is_mpeg2_ts_buffer(buffer: &[u8]) -> bool {
+pub(crate) fn is_mpeg2_ts_buffer(buffer: &[u8]) -> bool {
     const PACKET_SIZE: usize = 188;
     if buffer.len() < PACKET_SIZE {
         return false;

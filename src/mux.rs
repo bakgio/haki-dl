@@ -290,19 +290,27 @@ pub fn merge_extension(format: MergeOutputFormat) -> &'static str {
     }
 }
 
-/// Combines files by byte concatenation, copying a single input directly.
+/// Combines files in order, publishing the result only if the destination is free.
 pub async fn combine_files(files: &[PathBuf], output_path: &Path) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    if let Some(parent) = output_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    if files.len() == 1 {
-        tokio::fs::copy(&files[0], output_path).await?;
-        return Ok(());
-    }
-    let mut output = tokio::fs::File::create(output_path).await?;
+    let staging = stage_files(files, output_path).await?;
+    Ok(crate::file_path::publish(staging, output_path).await?)
+}
+
+pub(crate) async fn stage_files(
+    files: &[PathBuf],
+    output_path: &Path,
+) -> Result<tempfile::TempPath> {
+    use tokio::io::AsyncWriteExt;
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    tokio::fs::create_dir_all(parent).await?;
+    let staging = crate::file_path::staging(parent).await?;
+    let mut output = tokio::fs::File::create(&staging).await?;
     for path in files {
         if path.as_os_str().is_empty() {
             continue;
@@ -310,7 +318,9 @@ pub async fn combine_files(files: &[PathBuf], output_path: &Path) -> Result<()> 
         let mut input = tokio::fs::File::open(path).await?;
         tokio::io::copy(&mut input, &mut output).await?;
     }
-    Ok(())
+    output.flush().await?;
+    drop(output);
+    Ok(staging)
 }
 
 /// Partially combines large file lists into grouped temporary TS files and deletes grouped inputs.
@@ -328,19 +338,93 @@ pub async fn partial_combine_files(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
             continue;
         }
         let output = parent.join(format!("T{index:04}.ts"));
-        combine_files(chunk, &output).await?;
-        for path in chunk {
-            if tokio::fs::try_exists(path).await? {
-                tokio::fs::remove_file(path).await?;
+        if let Err(error) = combine_files(chunk, &output).await {
+            // No inputs have been retired yet. Roll back only our own groups.
+            for path in new_files {
+                let _ = tokio::fs::remove_file(path).await;
             }
+            return Err(error);
         }
         new_files.push(output);
+    }
+    for path in files {
+        if tokio::fs::try_exists(path).await? {
+            tokio::fs::remove_file(path).await?;
+        }
     }
     Ok(new_files)
 }
 
 /// Builds the ffmpeg per-stream merge command line.
 pub fn plan_ffmpeg_merge(request: FfmpegMergeRequest<'_>) -> Result<MuxCommandPlan> {
+    plan_merge_input(request, None, &[])
+}
+
+fn append_video_tags<'a>(
+    command: &mut String,
+    infos: impl Iterator<Item = &'a MediaInfo>,
+    format: MuxFormat,
+) {
+    for (index, tag) in video_tags(infos, format) {
+        command.push_str(&format!(" -tag:v:{index} {tag}"));
+    }
+}
+
+pub(crate) fn video_tags<'a>(
+    infos: impl Iterator<Item = &'a MediaInfo>,
+    format: MuxFormat,
+) -> Vec<(usize, &'static str)> {
+    let mut tags = Vec::new();
+    for (index, info) in infos
+        .filter(|info| {
+            info.media_type
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("video"))
+        })
+        .enumerate()
+    {
+        let codec = info
+            .base_info
+            .as_deref()
+            .or(info.text.as_deref())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !["hevc", "hev1", "hvc1", "dvhe", "dvh1"]
+            .iter()
+            .any(|tag| codec.starts_with(tag))
+        {
+            continue;
+        }
+        let profile = info
+            .text
+            .as_deref()
+            .and_then(|s| s.split_once("profile:"))
+            .and_then(|(_, s)| {
+                s.trim_start()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            });
+        let dv_tag = info.dolby_vision
+            && profile != Some(8)
+            && (profile == Some(5) || codec.contains("dvhe") || codec.contains("dvh1"));
+        let tag = match format {
+            MuxFormat::Mp4 if dv_tag => "dvh1",
+            MuxFormat::Mp4 => "hvc1",
+            MuxFormat::Mkv if info.dolby_vision => "hvc1",
+            _ => continue,
+        };
+        tags.push((index, tag));
+    }
+    tags
+}
+
+pub(crate) fn plan_merge_input(
+    request: FfmpegMergeRequest<'_>,
+    local: Option<&str>,
+    infos: &[MediaInfo],
+) -> Result<MuxCommandPlan> {
     let FfmpegMergeRequest {
         binary,
         files,
@@ -361,7 +445,9 @@ pub fn plan_ffmpeg_merge(request: FfmpegMergeRequest<'_>) -> Result<MuxCommandPl
         .map(Path::to_path_buf)
         .ok_or_else(|| Error::mux("input file has no parent directory"))?;
     let mut command = String::from("-loglevel warning -nostdin ");
-    if use_concat_demuxer {
+    if let Some(url) = local {
+        command.push_str(&format!(" -i \"{url}\""));
+    } else if use_concat_demuxer {
         let concat_list_path = concat_list_path
             .ok_or_else(|| Error::mux("ffmpeg concat demuxer requires a concat list path"))?;
         let concat_list_path = absolute_output_base_path(concat_list_path)?;
@@ -438,6 +524,7 @@ pub fn plan_ffmpeg_merge(request: FfmpegMergeRequest<'_>) -> Result<MuxCommandPl
                 command.push_str(" -movflags +faststart");
             }
             command.push_str(" -c copy -y");
+            append_video_tags(&mut command, infos.iter(), MuxFormat::Mp4);
             if use_aac_filter {
                 command.push_str(" -bsf:a aac_adtstoasc");
             }
@@ -504,12 +591,37 @@ pub fn plan_ffmpeg_mux(
     date_info: bool,
     date_string: Option<&str>,
 ) -> Result<MuxCommandPlan> {
+    plan_timed_ffmpeg_mux(
+        binary,
+        files,
+        output_base_path,
+        format,
+        date_info,
+        date_string,
+        &[],
+    )
+}
+
+pub(crate) fn plan_timed_ffmpeg_mux(
+    binary: impl Into<PathBuf>,
+    files: &[OutputFile],
+    output_base_path: &Path,
+    format: MuxFormat,
+    date_info: bool,
+    date_string: Option<&str>,
+    delays: &[(PathBuf, i64)],
+) -> Result<MuxCommandPlan> {
     let mut command = String::from("-loglevel warning -nostdin -y -dn ");
     for file in files {
+        if let Some((_, delay)) = delays.iter().find(|(path, _)| path == &file.file_path) {
+            command.push_str(&format!(" -itsoffset {:.3}", *delay as f64 / 1000.));
+        }
         command.push_str(&format!(" -i \"{}\" ", file.file_path.display()));
     }
     for index in 0..files.len() {
-        command.push_str(&format!(" -map {index} "));
+        command.push_str(&format!(
+            " -map {index}:v? -map {index}:a? -map {index}:s? "
+        ));
     }
     let has_srt = files
         .iter()
@@ -526,36 +638,50 @@ pub fn plan_ffmpeg_mux(
     }
     command.push_str(" -map_metadata -1 ");
     let mut stream_index = 0_usize;
+    let (mut video_count, mut audio_count, mut subtitle_count) = (0, 0, 0);
     for file in files {
         let (language, description) = mux_language_and_description(file);
-        command.push_str(&format!(
-            " -metadata:s:{stream_index} language=\"{}\" ",
-            language
-        ));
-        if let Some(description) = &description
-            && !description.is_empty()
-        {
-            command.push_str(&format!(
-                " -metadata:s:{stream_index} title=\"{description}\" "
-            ));
+        let mut count = 0;
+        for info in &file.media_infos {
+            match info.media_type.as_deref() {
+                Some("Video") => video_count += 1,
+                Some("Audio") => audio_count += 1,
+                Some("Subtitle" | "Subtitles") => subtitle_count += 1,
+                _ => continue,
+            }
+            count += 1;
         }
-        stream_index += file.media_infos.len().max(1);
+        // Unprobed callers may only have manifest-level stream information.
+        if count == 0 {
+            match file.media_type {
+                Some(MediaType::Audio) => audio_count += 1,
+                Some(MediaType::Subtitles) => subtitle_count += 1,
+                _ => video_count += 1,
+            }
+            count = 1;
+        }
+        for _ in 0..count {
+            command.push_str(&format!(
+                " -metadata:s:{stream_index} language=\"{}\" ",
+                language
+            ));
+            if let Some(title) = description.as_ref().filter(|v| !v.is_empty()) {
+                command.push_str(&format!(" -metadata:s:{stream_index} title=\"{title}\" "));
+            }
+            stream_index += 1;
+        }
     }
-    if files.iter().any(|file| {
-        file.media_type != Some(MediaType::Audio) && file.media_type != Some(MediaType::Subtitles)
-    }) {
+    if video_count > 0 {
         command.push_str(" -disposition:v:0 default ");
     }
-    let audio_count = files
-        .iter()
-        .filter(|file| file.media_type == Some(MediaType::Audio))
-        .count();
+    if subtitle_count > 0 {
+        command.push_str(" -disposition:s 0 ");
+    }
     if audio_count > 0 {
         command.push_str(" -disposition:a:0 default ");
         for index in 1..audio_count {
             command.push_str(&format!(" -disposition:a:{index} 0 "));
         }
-        command.push_str(" -disposition:s 0 ");
     }
     if date_info {
         let generated_date;
@@ -568,6 +694,11 @@ pub fn plan_ffmpeg_mux(
         };
         command.push_str(&format!(" -metadata date=\"{}\" ", date_string));
     }
+    append_video_tags(
+        &mut command,
+        files.iter().flat_map(|file| &file.media_infos),
+        format,
+    );
     command.push_str(" -ignore_unknown -copy_unknown ");
     let output_base_path = absolute_output_base_path(output_base_path)?;
     let output_path = path_with_appended_extension(&output_base_path, mux_extension(format));
@@ -592,20 +723,20 @@ pub fn plan_mkvmerge_mux(
     let mut audio_default_seen = false;
     for file in files {
         let (language, description) = mux_language_and_description(file);
-        command.push_str(&format!(" --language 0:\"{}\" ", language));
+        command.push_str(&format!(" --language -1:\"{}\" ", language));
         if file.media_type == Some(MediaType::Subtitles) {
-            command.push_str(" --default-track 0:no ");
+            command.push_str(" --default-track -1:no ");
         }
         if file.media_type == Some(MediaType::Audio) {
             if audio_default_seen {
-                command.push_str(" --default-track 0:no ");
+                command.push_str(" --default-track -1:no ");
             }
             audio_default_seen = true;
         }
         if let Some(description) = &description
             && !description.is_empty()
         {
-            command.push_str(&format!(" --track-name 0:\"{description}\" "));
+            command.push_str(&format!(" --track-name -1:\"{description}\" "));
         }
         command.push_str(&format!(" \"{}\" ", file.file_path.display()));
     }
@@ -631,7 +762,7 @@ fn mux_language_and_description(file: &OutputFile) -> (String, Option<String>) {
     (language, description)
 }
 
-fn convert_language_code(value: &str) -> String {
+pub(crate) fn convert_language_code(value: &str) -> String {
     let normalized = value.trim();
     let lower = normalized.to_ascii_lowercase();
     if let Some(language) = language_code_map(lower.as_str()) {

@@ -1,10 +1,13 @@
 //! HLS manifest parsing.
 
+pub(crate) mod variables;
+
 use crate::attribute::{hls_attribute, non_empty_hls_attribute};
 use crate::config::LogLevel;
 use crate::datetime::parse_manifest_timestamp;
 use crate::error::{Error, Result};
 use crate::http::DefaultHttpClient;
+use crate::live::refresh_request;
 use crate::manifest::{
     EncryptionInfo, EncryptionMethod, ExtractorType, KeySource, MediaPart, MediaSegment, MediaType,
     Playlist, Stream,
@@ -15,6 +18,7 @@ use crate::processor::{
     KeyProcessor, ParserConfig, UrlProcessor, resolve_media_url,
 };
 use crate::source::SourceLoader;
+use std::time::Duration;
 
 const ALLOW_HLS_MULTI_EXT_MAP_WARNING: &str = "Multiple #EXT-X-MAP tags are now allowed for detection. However, this software may not handle them correctly. Please manually verify the content's integrity";
 
@@ -72,26 +76,44 @@ impl HlsParser {
         url: &str,
         config: &ParserConfig,
     ) -> Result<HlsManifest> {
+        self.parse_for_selection(raw_text.into(), url, config, false)
+            .await
+    }
+
+    pub(crate) async fn parse_for_selection(
+        &self,
+        raw_text: std::borrow::Cow<'_, str>,
+        url: &str,
+        config: &ParserConfig,
+        prefer_first_audio_format: bool,
+    ) -> Result<HlsManifest> {
         let mut effective_config = config.clone();
         if effective_config.url.is_empty() {
             effective_config.url = url.to_string();
         }
         push_allow_hls_multi_ext_map_warning(&effective_config);
-        let text = preprocess_hls_text(raw_text, &effective_config)?;
-        let text = text.as_str();
-        if !text.starts_with("#EXTM3U") {
-            return Err(Error::protocol("HLS input must start with #EXTM3U"));
-        }
-        if is_master_playlist(text) {
-            let streams = self.parse_master(text, url, &effective_config)?;
+        let (text, variables, master) =
+            prepare_text(raw_text, url, &effective_config, None).await?;
+        if master {
+            let streams = self
+                .parse_master(&text, url, &effective_config, prefer_first_audio_format)
+                .await?;
+            config.diagnostics.master.set(url, variables)?;
             Ok(HlsManifest {
                 streams,
                 is_master: true,
                 requires_binary_merge: false,
             })
         } else {
+            // A standalone playlist is a primary stream, not an audio rendition.
+            if effective_config.custom_hls_scope == crate::CustomHlsScope::Audio {
+                effective_config.custom_method = None;
+                effective_config.custom_key = None;
+                effective_config.custom_iv = None;
+            }
+            config.diagnostics.master.set(url, Default::default())?;
             let playlist = self
-                .parse_media_playlist(text, url, &effective_config)
+                .parse_media_playlist(&text, url, &effective_config)
                 .await?;
             let extension = if playlist.media_init.is_some() {
                 "mp4"
@@ -118,7 +140,8 @@ impl HlsParser {
         streams: &mut [Stream],
         config: &mut ParserConfig,
     ) -> Result<bool> {
-        self.fetch_playlists_inner(streams, config, false).await
+        self.fetch_playlists_inner(streams, config, false, None)
+            .await
     }
 
     async fn fetch_playlists_inner(
@@ -126,34 +149,72 @@ impl HlsParser {
         streams: &mut [Stream],
         config: &mut ParserConfig,
         force_refresh: bool,
+        limit: Option<Duration>,
     ) -> Result<bool> {
-        let master_url = config.url.clone();
         let mut requires_binary_merge = false;
-        for stream in streams {
-            if !force_refresh && stream.playlist.is_some() {
+        let mut refreshed = false;
+        let mut index = 0;
+        while index < streams.len() {
+            let stream = &mut streams[index];
+            index += 1;
+            if !force_refresh && !refreshed && stream.playlist.is_some() {
                 continue;
             }
-            let loaded = match self.source_loader.load_source(&stream.url, config).await {
+            let master_url = config.url.clone();
+            let mut child = config.clone();
+            let loaded = match refresh_request(
+                limit,
+                self.source_loader.load_source(&stream.url, &mut child),
+            )
+            .await?
+            {
                 Ok(loaded) => loaded,
-                Err(error) if should_refresh_from_master(&master_url, stream) => {
+                Err(error) if !refreshed && should_refresh_from_master(&master_url, stream) => {
                     config.push_diagnostic(
                         LogLevel::Warn,
                         "Can not load m3u8. Try refreshing url from master url...",
                     );
-                    if self
-                        .refresh_stream_url_from_master(stream, &master_url, config)
+                    if !self
+                        .refresh_urls_from_master(streams, &master_url, config, limit)
                         .await?
                     {
-                        self.source_loader.load_source(&stream.url, config).await?
-                    } else {
                         return Err(error);
                     }
+                    // Even an earlier, reachable sibling may have rotated or
+                    // imported old master variables. Restart once as a set.
+                    refreshed = true;
+                    requires_binary_merge = false;
+                    index = 0;
+                    continue;
                 }
                 Err(error) => return Err(error),
             };
             push_allow_hls_multi_ext_map_warning(config);
+            let apply = match config.custom_hls_scope {
+                crate::CustomHlsScope::All => true,
+                crate::CustomHlsScope::Audio => {
+                    stream.media_type == Some(MediaType::Audio) || audio_only_variant(stream)
+                }
+                crate::CustomHlsScope::Video => {
+                    matches!(stream.media_type, None | Some(MediaType::Video))
+                        && !audio_only_variant(stream)
+                }
+            };
+            let parent = config.diagnostics.master.get(&config.url)?;
+            let (media, _, _) =
+                prepare_text(loaded.text.into(), &loaded.final_url, &child, Some(parent)).await?;
+            let mut scoped;
+            let effective = if apply {
+                &child
+            } else {
+                scoped = child.clone();
+                scoped.custom_method = None;
+                scoped.custom_key = None;
+                scoped.custom_iv = None;
+                &scoped
+            };
             let playlist = self
-                .parse_media_playlist(&loaded.text, &loaded.final_url, config)
+                .parse_media_playlist(&media, &loaded.final_url, effective)
                 .await?;
             requires_binary_merge |= playlist_has_unknown_encryption(&playlist);
             if stream.media_type == Some(MediaType::Subtitles) {
@@ -173,6 +234,8 @@ impl HlsParser {
             }
             match &mut stream.playlist {
                 Some(existing) if existing.media_init.is_some() => {
+                    existing.media_init = playlist.media_init;
+                    existing.sections = playlist.sections;
                     existing.media_parts = playlist.media_parts;
                     existing.is_live = playlist.is_live;
                     existing.refresh_interval_ms = playlist.refresh_interval_ms;
@@ -190,13 +253,34 @@ impl HlsParser {
         streams: &mut [Stream],
         config: &mut ParserConfig,
     ) -> Result<bool> {
-        self.fetch_playlists_inner(streams, config, true).await
+        self.fetch_playlists_inner(streams, config, true, None)
+            .await
     }
 
-    fn parse_master(&self, text: &str, url: &str, config: &ParserConfig) -> Result<Vec<Stream>> {
+    pub(crate) async fn refresh_live_playlists(
+        &self,
+        streams: &mut [Stream],
+        config: &mut ParserConfig,
+        limit: Duration,
+    ) -> Result<bool> {
+        self.fetch_playlists_inner(streams, config, true, Some(limit))
+            .await
+    }
+
+    async fn parse_master(
+        &self,
+        text: &str,
+        url: &str,
+        config: &ParserConfig,
+        prefer_first_audio_format: bool,
+    ) -> Result<Vec<Stream>> {
         let mut streams = Vec::new();
+        let mut audio_formats = std::collections::BTreeMap::new();
         let mut pending_variant: Option<Stream> = None;
-        for line in text.lines().filter(|line| !line.is_empty()) {
+        for (index, line) in text.lines().filter(|line| !line.is_empty()).enumerate() {
+            if index % 512 == 511 {
+                tokio::task::yield_now().await;
+            }
             if let Some(value) = line.strip_prefix("#EXT-X-STREAM-INF:") {
                 let average_bandwidth = hls_attribute(value, "AVERAGE-BANDWIDTH")?;
                 let bandwidth_value = if average_bandwidth.as_deref().is_none_or(str::is_empty) {
@@ -209,10 +293,7 @@ impl HlsParser {
                     "HLS bandwidth",
                 )?);
                 let audio_id = non_empty_hls_attribute(value, "AUDIO")?;
-                let mut codecs = hls_attribute(value, "CODECS")?;
-                if codecs.is_some() && audio_id.is_some() {
-                    codecs = codecs.and_then(|value| value.split(',').next().map(str::to_string));
-                }
+                let codecs = hls_attribute(value, "CODECS")?;
                 let frame_rate = match hls_attribute(value, "FRAME-RATE")? {
                     Some(value) if !value.is_empty() => {
                         Some(parse_manifest_f64(&value, "HLS frame rate")?)
@@ -239,6 +320,22 @@ impl HlsParser {
                 continue;
             } else if let Some(mut stream) = pending_variant.take() {
                 stream.url = self.process_url(line, url, config)?;
+                if stream.audio_id.is_some()
+                    && let Some(codecs) = stream.codecs.take()
+                {
+                    // For identical video bytes, a larger combined bitrate can
+                    // simply mean a different audio format. Keep the source's
+                    // first format for automatic selection, ranking links within it.
+                    if prefer_first_audio_format && let Some(format) = single_audio_codec(&codecs) {
+                        let first = audio_formats
+                            .entry(stream.url.clone())
+                            .or_insert_with(|| format.to_owned());
+                        if !first.eq_ignore_ascii_case(format) {
+                            continue;
+                        }
+                    }
+                    stream.codecs = Some(video_codecs(codecs));
+                }
                 stream.id = stream.url.clone();
                 streams.push(stream);
             }
@@ -265,6 +362,25 @@ impl HlsParser {
             return Ok(None);
         };
         let stream_url = self.process_url(&uri, url, config)?;
+        // Use explicit rendition metadata only. The variant's aggregate
+        // bandwidth does not describe an individual rendition.
+        let (codecs, bandwidth) = if matches!(media_type, Some(MediaType::Audio | MediaType::Video))
+        {
+            let codecs = non_empty_hls_attribute(value, "CODECS")?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let codecs = if media_type == Some(MediaType::Video) {
+                codecs.map(video_codecs)
+            } else {
+                codecs
+            };
+            let bandwidth = non_empty_hls_attribute(value, "BANDWIDTH")?
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|&v| v > 0);
+            (codecs, bandwidth)
+        } else {
+            (None, None)
+        };
         let characteristics =
             non_empty_hls_attribute(value, "CHARACTERISTICS")?.and_then(|value| {
                 value
@@ -276,6 +392,8 @@ impl HlsParser {
         Ok(Some(Stream {
             id: stream_url.clone(),
             media_type,
+            codecs,
+            bandwidth,
             group_id: hls_attribute(value, "GROUP-ID")?,
             language: non_empty_hls_attribute(value, "LANGUAGE")?,
             name: non_empty_hls_attribute(value, "NAME")?,
@@ -295,31 +413,40 @@ impl HlsParser {
         url: &str,
         config: &ParserConfig,
     ) -> Result<Playlist> {
-        let allow_multi_map = config
-            .custom_parser_args
-            .get("AllowHlsMultiExtMap")
-            .is_some_and(|value| value == "true");
+        let vod = text
+            .lines()
+            .any(|line| matches!(line.trim(), "#EXT-X-ENDLIST" | "#EXT-X-PLAYLIST-TYPE:VOD"));
+        let allow_multi_map = vod
+            || config
+                .custom_parser_args
+                .get("AllowHlsMultiExtMap")
+                .is_some_and(|value| value == "true");
         let mut playlist = Playlist {
             url: url.to_string(),
             ..Playlist::default()
         };
         let mut parts: Vec<MediaPart> = Vec::new();
+        let mut section_id = 0usize;
+        let mut current_init = None;
         let mut current_segments: Vec<MediaSegment> = Vec::new();
+        let mut segment_count = 0usize;
         let mut pending_segment = MediaSegment::default();
         let mut expect_segment = false;
         let mut is_endlist = false;
         let mut segment_index = 0_i64;
         let mut current_encryption = initial_encryption(config);
         let mut last_key_line = String::new();
-        let mut last_range_next = None;
+        let mut previous_range: Option<(String, i64)> = None;
+        let mut pending_range = None;
         let mut provider_ad_removed = false;
         let mut inside_provider_ad = false;
 
-        for line in text.lines().filter(|line| !line.is_empty()) {
+        for (index, line) in text.lines().filter(|line| !line.is_empty()).enumerate() {
+            if index % 512 == 511 {
+                tokio::task::yield_now().await;
+            }
             if let Some(value) = line.strip_prefix("#EXT-X-BYTERANGE:") {
-                let range = parse_byte_range(value, last_range_next)?;
-                pending_segment.expected_length = Some(range.0);
-                pending_segment.start_range = Some(range.1);
+                pending_range = Some(value);
                 expect_segment = true;
             } else if let Some(value) = line.strip_prefix("#EXT-X-PLAYLIST-TYPE:") {
                 is_endlist = value.trim().ends_with("VOD");
@@ -335,7 +462,7 @@ impl HlsParser {
                 continue;
             }
             if let Some(value) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
-                playlist.target_duration = Some(parse_manifest_f64(value, "HLS target duration")?);
+                playlist.target_duration = segment_duration(value).filter(|v| *v > 0.0);
             } else if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
                 segment_index = parse_i64(value.trim(), "HLS media sequence")?;
             } else if let Some(value) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
@@ -344,18 +471,34 @@ impl HlsParser {
                     return Err(Error::protocol("invalid HLS program date time"));
                 }
                 pending_segment.program_date_time = Some(value.to_string());
-            } else if line.starts_with("#EXT-X-DISCONTINUITY") {
-                if provider_ad_removed && let Some(part) = parts.pop() {
-                    current_segments = part.media_segments;
+            } else if let Some(value) = line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:") {
+                section_id = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| Error::protocol("invalid HLS discontinuity sequence"))?;
+            } else if line == "#EXT-X-DISCONTINUITY" {
+                // An ad-only discontinuity is folded back into its preceding
+                // section. Restore the map as well as the segment list.
+                if provider_ad_removed && current_segments.is_empty() {
                     provider_ad_removed = false;
-                    continue;
+                    if let Some(part) = parts.pop() {
+                        current_segments = part.media_segments;
+                        if let Some(section) = current_segments
+                            .first()
+                            .and_then(|first| playlist.sections.get(&first.index))
+                        {
+                            section_id = section.id;
+                            current_init.clone_from(&section.init);
+                        }
+                        continue;
+                    }
                 }
+                section_id = section_id.saturating_add(1);
                 if !current_segments.is_empty() {
                     parts.push(MediaPart {
                         media_segments: current_segments,
                     });
                     current_segments = Vec::new();
-                    last_range_next = None;
                 }
             } else if line.starts_with("#EXT-X-KEY:") {
                 if line != last_key_line {
@@ -363,13 +506,14 @@ impl HlsParser {
                 }
                 last_key_line = line.to_string();
             } else if let Some(value) = line.strip_prefix("#EXTINF:") {
-                let (duration, title) = parse_extinf(value)?;
-                pending_segment.duration = duration;
-                pending_segment.title = title;
+                pending_segment.duration =
+                    segment_duration(value.split(',').next().unwrap_or_default()).unwrap_or(-1.0);
                 pending_segment.index = segment_index;
                 apply_encryption(&mut pending_segment, &current_encryption, segment_index);
                 expect_segment = true;
-                segment_index += 1;
+                segment_index = segment_index
+                    .checked_add(1)
+                    .ok_or_else(|| Error::protocol("HLS sequence overflow"))?;
             } else if line.starts_with("#EXT-X-ENDLIST") {
                 if !current_segments.is_empty() {
                     parts.push(MediaPart {
@@ -379,31 +523,39 @@ impl HlsParser {
                 }
                 is_endlist = true;
             } else if let Some(value) = line.strip_prefix("#EXT-X-MAP:") {
-                if playlist.media_init.is_none() || provider_ad_removed {
-                    playlist.media_init = Some(self.parse_map(
-                        value,
-                        url,
-                        config,
-                        &current_encryption,
-                        segment_index,
-                    )?);
-                } else {
+                let init =
+                    self.parse_map(value, url, config, &current_encryption, segment_index)?;
+                if current_init.as_ref() != Some(&init) {
                     if !current_segments.is_empty() {
                         parts.push(MediaPart {
-                            media_segments: current_segments,
+                            media_segments: std::mem::take(&mut current_segments),
                         });
-                        current_segments = Vec::new();
-                        last_range_next = None;
                     }
-                    if !allow_multi_map {
+                    if current_init.is_some() && !provider_ad_removed && !allow_multi_map {
                         is_endlist = true;
                         break;
                     }
+                    playlist.media_init = Some(init.clone());
                 }
+                current_init = Some(init);
             } else if line.starts_with('#') {
                 continue;
             } else if expect_segment {
                 let segment_url = self.process_url(line, url, config)?;
+                // Only the preceding media range on this object can supply
+                // an implicit offset. An intervening map is a separate resource.
+                previous_range = if let Some(value) = pending_range.take() {
+                    let offset = previous_range
+                        .as_ref()
+                        .filter(|(previous, _)| previous == &segment_url)
+                        .map(|(_, end)| *end);
+                    let (length, start) = parse_byte_range(value, offset)?;
+                    pending_segment.start_range = Some(start);
+                    pending_segment.expected_length = Some(length);
+                    Some((segment_url.clone(), start + length))
+                } else {
+                    None
+                };
                 pending_segment.url = segment_url;
                 if is_provider_ad_segment(&pending_segment.url) {
                     segment_index = segment_index.saturating_sub(1);
@@ -412,22 +564,53 @@ impl HlsParser {
                     expect_segment = false;
                     continue;
                 }
-                if let (Some(start), Some(length)) =
-                    (pending_segment.start_range, pending_segment.expected_length)
-                {
-                    last_range_next = Some(start + length);
+                if current_segments.is_empty() {
+                    playlist.sections.insert(
+                        pending_segment.index,
+                        crate::manifest::MediaSection {
+                            id: section_id,
+                            init: current_init.clone(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                provider_ad_removed = false;
+                segment_count += 1;
+                if segment_count > crate::ResourceLimits::default().max_segments_per_stream {
+                    return Err(Error::protocol("HLS playlist exceeds the segment limit"));
                 }
                 current_segments.push(pending_segment);
                 pending_segment = MediaSegment::default();
                 expect_segment = false;
             }
         }
-        if !is_endlist {
+        if !current_segments.is_empty() || !is_endlist {
             parts.push(MediaPart {
                 media_segments: current_segments,
             });
         }
+        let segments = || parts.iter().flat_map(|p| &p.media_segments);
+        if segments().any(|s| s.duration < 0.0) {
+            let estimate = playlist
+                .target_duration
+                .or_else(|| segments().map(|s| s.duration).find(|d| *d > 0.0))
+                .ok_or_else(|| {
+                    Error::protocol("invalid HLS segment duration and no valid fallback")
+                })?;
+            for s in parts
+                .iter_mut()
+                .flat_map(|p| &mut p.media_segments)
+                .filter(|s| s.duration < 0.0)
+            {
+                s.duration = estimate;
+            }
+            config.push_diagnostic(
+                LogLevel::Warn,
+                "Invalid HLS segment durations were estimated from the playlist. Recording duration may be approximate.",
+            );
+        }
         playlist.media_parts = parts;
+        playlist.select_initialization();
         playlist.is_live = !is_endlist;
         if playlist.is_live {
             playlist.refresh_interval_ms =
@@ -486,31 +669,58 @@ impl HlsParser {
         resolve_media_url(ExtractorType::Hls, value, url, config, &processors)
     }
 
-    async fn refresh_stream_url_from_master(
+    async fn refresh_urls_from_master(
         &self,
-        stream: &mut Stream,
+        streams: &mut [Stream],
         master_url: &str,
-        config: &ParserConfig,
+        config: &mut ParserConfig,
+        limit: Option<Duration>,
     ) -> Result<bool> {
         if master_url.is_empty() {
             return Ok(false);
         }
         let mut master_config = config.clone();
-        let loaded = self
-            .source_loader
-            .load_source(master_url, &mut master_config)
-            .await?;
-        let refreshed = self.parse_master(&loaded.text, &loaded.final_url, &master_config)?;
-        if let Some(replacement) = refreshed
-            .into_iter()
-            .find(|candidate| stream_refresh_identity_matches(stream, candidate))
+        let loaded = match refresh_request(
+            limit,
+            self.source_loader
+                .load_source(master_url, &mut master_config),
+        )
+        .await?
         {
-            let old_url = stream.url.clone();
-            config.push_diagnostic(LogLevel::Debug, format!("{old_url} => {}", replacement.url));
-            stream.url = replacement.url;
-            return Ok(true);
+            Err(first) if !config.original_url.is_empty() && master_url != config.original_url => {
+                refresh_request(
+                    limit,
+                    self.source_loader
+                        .load_source(&config.original_url, &mut master_config),
+                )
+                .await?
+                .map_err(|_| first)?
+            }
+            other => other?,
+        };
+        let (text, vars, _) =
+            prepare_text(loaded.text.into(), &loaded.final_url, &master_config, None).await?;
+        let refreshed = self
+            .parse_master(&text, &loaded.final_url, &master_config, false)
+            .await?;
+        let mut replacements = Vec::with_capacity(streams.len());
+        let mut used = std::collections::BTreeSet::new();
+        for stream in streams.iter() {
+            let Some(replacement) = refreshed_rendition(stream, &refreshed) else {
+                return Ok(false);
+            };
+            if !used.insert(&replacement.url) {
+                return Ok(false);
+            }
+            replacements.push(&replacement.url);
         }
-        Ok(false)
+        config.diagnostics.master.set(&loaded.final_url, vars)?;
+        config.url = loaded.final_url;
+        for (stream, url) in streams.iter_mut().zip(replacements) {
+            stream.url.clone_from(url);
+        }
+        config.push_diagnostic(LogLevel::Debug, "Refreshed HLS rendition URLs");
+        Ok(true)
     }
 }
 
@@ -522,6 +732,48 @@ fn push_allow_hls_multi_ext_map_warning(config: &ParserConfig) {
     {
         config.push_diagnostic(LogLevel::Warn, ALLOW_HLS_MULTI_EXT_MAP_WARNING);
     }
+}
+
+async fn prepare_text(
+    raw: std::borrow::Cow<'_, str>,
+    url: &str,
+    config: &ParserConfig,
+    parent: Option<std::sync::Arc<variables::Variables>>,
+) -> Result<(String, variables::Variables, bool)> {
+    fn prepare(
+        raw: std::borrow::Cow<'_, str>,
+        url: &str,
+        config: &ParserConfig,
+        parent: Option<&variables::Variables>,
+    ) -> Result<(String, variables::Variables, bool)> {
+        let text = if parent.is_some() {
+            raw.into_owned()
+        } else {
+            preprocess_hls_text(&raw, config)?
+        };
+        let master = is_master_playlist(&text);
+        if parent.is_some() && (!text.starts_with("#EXTM3U") || master) {
+            return Err(Error::protocol(
+                "expected an HLS media playlist for selected stream",
+            ));
+        }
+        if !text.starts_with("#EXTM3U") {
+            return Err(Error::protocol("HLS input must start with #EXTM3U"));
+        }
+        let (text, variables) = variables::expand(text, url, parent)?;
+        Ok((text, variables, master))
+    }
+
+    // Avoid a task round trip for short live updates. Large playlists share
+    // the same bounded blocking pool as DASH and Smooth Streaming.
+    if raw.len() < 64 * 1024 {
+        return prepare(raw, url, config, parent.as_deref());
+    }
+    let raw = raw.into_owned();
+    let config = config.clone();
+    let url = url.to_owned();
+    crate::hardening::parse_manifest(move || prepare(raw.into(), &url, &config, parent.as_deref()))
+        .await
 }
 
 fn preprocess_hls_text(raw_text: &str, config: &ParserConfig) -> Result<String> {
@@ -541,9 +793,42 @@ fn should_refresh_from_master(master_url: &str, stream: &Stream) -> bool {
     !master_url.is_empty() && master_url != stream.url
 }
 
+fn refreshed_rendition<'a>(stream: &Stream, refreshed: &'a [Stream]) -> Option<&'a Stream> {
+    let candidates = refreshed
+        .iter()
+        .filter(|c| stream_refresh_identity_matches(stream, c));
+    let mut exact = candidates
+        .clone()
+        .filter(|c| c.bandwidth == stream.bandwidth);
+    if let Some(first) = exact.next() {
+        // Only a stable URL can resolve an ambiguous exact match.
+        return if first.url == stream.url || exact.clone().next().is_none() {
+            Some(first)
+        } else {
+            exact.find(|c| c.url == stream.url)
+        };
+    }
+
+    // Same displayed kbps, with at most 0.1% drift even for audio.
+    let old = stream.bandwidth.filter(|n| *n > 0)?;
+    let mut close = candidates.filter(|c| {
+        c.bandwidth.is_some_and(|new| {
+            new > 0
+                && old / 1000 == new / 1000
+                && old.abs_diff(new) <= old.min(new).unsigned_abs() / 1000
+        })
+    });
+    let first = close.next()?;
+    close.next().is_none().then_some(first)
+}
+
 fn stream_refresh_identity_matches(left: &Stream, right: &Stream) -> bool {
     left.media_type == right.media_type
         && left.group_id == right.group_id
+        && left.audio_id == right.audio_id
+        && left.video_id == right.video_id
+        && left.subtitle_id == right.subtitle_id
+        && left.characteristics == right.characteristics
         && left.language == right.language
         && left.name == right.name
         && left.codecs == right.codecs
@@ -551,18 +836,84 @@ fn stream_refresh_identity_matches(left: &Stream, right: &Stream) -> bool {
         && left.frame_rate == right.frame_rate
         && left.channels == right.channels
         && left.video_range == right.video_range
-        && left.bandwidth == right.bandwidth
 }
 
 fn is_master_playlist(text: &str) -> bool {
-    text.contains("#EXT-X-STREAM-INF")
+    text.lines()
+        .any(|line| line.trim_start().starts_with("#EXT-X-STREAM-INF:"))
+}
+
+// CODECS has no presentation order. Keep multiple video formats and avoid
+// guessing when none of the identifiers are recognized as video.
+fn video_codecs(codecs: String) -> String {
+    const VIDEO: &[&str] = &[
+        "avc1", "avc3", "hvc1", "hev1", "dvh1", "dvhe", "dva1", "dvav", "av01", "vp8", "vp08",
+        "vp9", "vp09", "vvc1", "vvi1", "mp4v",
+    ];
+    let video = codecs
+        .split(',')
+        .map(str::trim)
+        .filter(|codec| {
+            let id = codec.split('.').next().unwrap_or_default();
+            VIDEO.iter().any(|v| v.eq_ignore_ascii_case(id))
+        })
+        .collect::<Vec<_>>();
+    if video.is_empty() {
+        codecs
+    } else {
+        video.join(",")
+    }
+}
+
+fn is_audio_codec(codec: &str) -> bool {
+    const AUDIO: &[&str] = &[
+        "mp4a", "ac-3", "ec-3", "ec+3", "alac", "flac", "opus", "mp3", "dtsc", "dtse", "dtsh",
+        "dtsl", "mha1", "mha2", "mhm1", "mhm2",
+    ];
+    let id = codec.trim().split('.').next().unwrap_or_default();
+    AUDIO.iter().any(|audio| audio.eq_ignore_ascii_case(id))
+}
+
+fn single_audio_codec(codecs: &str) -> Option<&str> {
+    let mut audio = codecs
+        .split(',')
+        .map(str::trim)
+        .filter(|c| is_audio_codec(c));
+    let first = audio.next()?;
+    audio.next().is_none().then_some(first)
+}
+
+// Infer the scope only for unambiguous, standalone audio variants.
+// Mixed or unspecified codec lists retain the primary video scope.
+fn audio_only_variant(stream: &Stream) -> bool {
+    stream.media_type.is_none()
+        && stream.resolution.is_none()
+        && stream.frame_rate.is_none()
+        && stream.video_range.is_none()
+        && stream.video_id.is_none()
+        && stream.audio_id.is_none()
+        && stream
+            .codecs
+            .as_deref()
+            .is_some_and(|codecs| codecs.split(',').all(is_audio_codec))
 }
 
 fn deduplicate_master_streams(streams: Vec<Stream>) -> Vec<Stream> {
     let mut seen = std::collections::BTreeSet::new();
     streams
         .into_iter()
-        .filter(|stream| seen.insert(stream.url.clone()))
+        .filter(|stream| {
+            // A shared video playlist can advertise several combinations of
+            // renditions. Keep the first declaration for each set of links.
+            let variant = stream.media_type.is_none().then(|| {
+                (
+                    stream.audio_id.clone(),
+                    stream.video_id.clone(),
+                    stream.subtitle_id.clone(),
+                )
+            });
+            seen.insert((stream.url.clone(), variant))
+        })
         .collect()
 }
 
@@ -604,10 +955,10 @@ fn default_iv(segment_index: i64) -> Vec<u8> {
     value.to_be_bytes().to_vec()
 }
 
-fn parse_extinf(value: &str) -> Result<(f64, Option<String>)> {
-    let (duration, _) = value.split_once(',').unwrap_or((value, ""));
-    let duration = parse_manifest_f64(duration, "#EXTINF duration")?;
-    Ok((duration, None))
+fn segment_duration(value: &str) -> Option<f64> {
+    parse_manifest_f64(value, "HLS duration")
+        .ok()
+        .filter(|v| (0.0..=i64::MAX as f64 / 10_000_000.0).contains(v))
 }
 
 fn parse_i64(value: &str, field: &str) -> Result<i64> {
@@ -617,10 +968,6 @@ fn parse_i64(value: &str, field: &str) -> Result<i64> {
 }
 
 fn parse_byte_range(value: &str, fallback_start: Option<i64>) -> Result<(i64, i64)> {
-    if value.split('@').nth(2).is_some() {
-        let start = fallback_start.ok_or_else(|| Error::protocol("byte range start is missing"))?;
-        return Ok((0, start));
-    }
     let (length, start) = match value.split_once('@') {
         Some((length, start)) => (length.trim(), Some(start.trim())),
         None => (value.trim(), None),
@@ -634,6 +981,9 @@ fn parse_byte_range(value: &str, fallback_start: Option<i64>) -> Result<(i64, i6
             .map_err(|_| Error::protocol("byte range start is invalid"))?,
         None => fallback_start.ok_or_else(|| Error::protocol("byte range start is missing"))?,
     };
+    if length <= 0 || start < 0 || start.checked_add(length).is_none() {
+        return Err(Error::protocol("invalid HLS byte range"));
+    }
     Ok((length, start))
 }
 

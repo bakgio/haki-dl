@@ -53,11 +53,12 @@ async fn write_hls_fixture(workspace: &Path) -> haki_dl::Result<PathBuf> {
         &playlist,
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-VERSION:3\n",
+            "#EXT-X-VERSION:8\n",
+            "#EXT-X-DEFINE:NAME=\"prefix\",VALUE=\"segment\"\n",
             "#EXT-X-TARGETDURATION:1\n",
             "#EXT-X-MEDIA-SEQUENCE:0\n",
             "#EXTINF:1.000,\n",
-            "segment-0.ts\n",
+            "{$prefix}-0.ts\n",
             "#EXT-X-ENDLIST\n",
         ),
     )

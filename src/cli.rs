@@ -1,4 +1,55 @@
-//! CLI option parsing.
+//! Command-line usage and option parsing.
+//!
+//! Run `haki-dl [OPTIONS] <INPUT>` with a manifest URL, local path, or direct
+//! media URL. Use `--help` to list options for the installed build and
+//! `--morehelp` to see the syntax for a specific option.
+//!
+//! ```sh
+//! haki-dl --help
+//! haki-dl --morehelp select-video
+//! ```
+//!
+//! [`CLI_SCHEMA`] maps flags and aliases to their defaults and Rust API fields.
+//! Use [`parse_args`] to parse a request or [`run_cli`] to run the command.
+//! Both functions expect arguments after the executable name.
+//!
+//! # Saved defaults
+//!
+//! The CLI reads `haki-dl/config.conf` under `%APPDATA%` on Windows or
+//! `$XDG_CONFIG_HOME` (default `~/.config`) on other platforms. Pass
+//! `--config FILE` to choose another file or `--no-config` to skip it.
+//! Use one or more options per line, quote values containing spaces, and
+//! begin comments with `#`. Explicit options override single-value defaults.
+//! Use `@FILE` to expand a quoted argument list (up to 32 levels and 1 MiB).
+//! Paths resolve from the working directory. Use `--` before a literal input
+//! beginning with `-` or `@`. For local `mux`, explicit imports replace saved imports.
+//! Library calls to [`parse_args`] only read explicitly requested files.
+//!
+//! # Selecting media
+//!
+//! Inspect a recording with `--vod-list-parts`, then use `--vod-drop-parts 0,2-4`
+//! to exclude sections across tracks. For live streams, `--live-catchup 00:02:00`
+//! starts two minutes back within the available window. Catch-up requires
+//! reliable timestamps. With a recording limit the end stays fixed across
+//! refreshes. Whole segments that overlap the requested interval are kept.
+//!
+//! # Local files
+//!
+//! Use `doctor --json` to inspect installed tools. Use `concat` to join bytes,
+//! `merge` to combine ordered segments with FFmpeg, or `mux` to package tracks.
+//! Preview file operations with `--dry-run`. Existing files are protected unless
+//! you pass `--overwrite`. File tools write progress to stderr and the result path
+//! to stdout. Each command supports `--help`.
+//!
+//! Directory inputs use natural file order. Use `-i DIR --pattern "*.ts"`
+//! to choose files explicitly. Automatic discovery includes subtitles for
+//! muxing and recognizes numbered track folders with one recording part.
+//! Multi-part recordings need manifest timing information. Use the original
+//! manifest or select one part. A failed required or explicitly configured
+//! tool probe makes `doctor` exit unsuccessfully, including in JSON mode.
+
+mod defaults;
+mod tools;
 
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
@@ -17,7 +68,7 @@ use crate::config::{
 use crate::console::ConsoleRenderer;
 use crate::error::{Error, Result};
 use crate::event::ProgressEvent;
-use crate::manifest::{RoleType, StreamSelector};
+use crate::manifest::RoleType;
 use crate::mux::{MuxFormat, MuxImport};
 
 static CTRL_C_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -87,6 +138,110 @@ pub const CLI_SCHEMA: &[CliOptionSchema] = &[
         "required",
         "DownloadRequest::input",
         CliApiBinding::RequestField,
+    ),
+    schema_row(
+        "config",
+        &["--config"],
+        CliSchemaValueKind::Scalar,
+        "user default",
+        "cli::run_cli",
+        CliApiBinding::CliOnly,
+    ),
+    schema_row(
+        "no_config",
+        &["--no-config"],
+        CliSchemaValueKind::Flag,
+        "false",
+        "cli::run_cli",
+        CliApiBinding::CliOnly,
+    ),
+    schema_row(
+        "cookies",
+        &["--cookies"],
+        CliSchemaValueKind::Scalar,
+        "none",
+        "DownloadOptions::cookies",
+        CliApiBinding::OptionField,
+    ),
+    schema_row(
+        "http_version",
+        &["--http-version"],
+        CliSchemaValueKind::Scalar,
+        "1.1",
+        "DownloadOptions::http_version",
+        CliApiBinding::OptionField,
+    ),
+    schema_row(
+        "interface",
+        &["--interface"],
+        CliSchemaValueKind::Scalar,
+        "none",
+        "DownloadOptions::interface",
+        CliApiBinding::OptionField,
+    ),
+    schema_row(
+        "custom_hls_scope",
+        &["--custom-hls-scope"],
+        CliSchemaValueKind::Scalar,
+        "ALL",
+        "DownloadOptions::custom_hls_scope",
+        CliApiBinding::OptionField,
+    ),
+    schema_row(
+        "ffmpeg_concat_mode",
+        &["--ffmpeg-concat-mode"],
+        CliSchemaValueKind::Scalar,
+        "LOCAL_HTTP",
+        "DownloadOptions::ffmpeg_concat_mode",
+        CliApiBinding::OptionField,
+    ),
+    schema_row(
+        "live_idle_timeout",
+        &["--live-idle-timeout"],
+        CliSchemaValueKind::Scalar,
+        "disabled",
+        "DownloadOptions::live_idle_timeout",
+        CliApiBinding::OptionField,
+    ),
+    schema_row(
+        "live_catchup",
+        &["--live-catchup"],
+        CliSchemaValueKind::Scalar,
+        "none",
+        "DownloadOptions::live_catchup",
+        CliApiBinding::OptionField,
+    ),
+    schema_row(
+        "vod_list_parts",
+        &["--vod-list-parts"],
+        CliSchemaValueKind::Flag,
+        "false",
+        "DownloadOptions::vod_list_parts",
+        CliApiBinding::OptionField,
+    ),
+    schema_row(
+        "vod_select_parts",
+        &["--vod-select-parts"],
+        CliSchemaValueKind::Flag,
+        "auto",
+        "DownloadOptions::vod_select_parts",
+        CliApiBinding::OptionField,
+    ),
+    schema_row(
+        "vod_drop_parts",
+        &["--vod-drop-parts"],
+        CliSchemaValueKind::Scalar,
+        "none",
+        "DownloadOptions::vod_drop_parts",
+        CliApiBinding::OptionField,
+    ),
+    schema_row(
+        "generate_completion",
+        &["--generate-completion"],
+        CliSchemaValueKind::Scalar,
+        "none",
+        "cli::run_cli",
+        CliApiBinding::CliOnly,
     ),
     schema_row(
         "tmp_dir",
@@ -854,10 +1009,8 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    Parser::new(args.into_iter().map(Into::into).collect())
-        .parse()
-        .await?
-        .into_public()
+    let tokens = defaults::merge(args.into_iter().map(Into::into).collect(), false).await?;
+    Parser::new(tokens).parse().await?.into_public()
 }
 
 /// Runs the current CLI shell.
@@ -868,6 +1021,22 @@ where
 {
     let tokens = args.into_iter().map(Into::into).collect::<Vec<_>>();
     let detected_language = pre_scan_ui_language(&tokens);
+    let tokens = match defaults::merge(tokens, true).await {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            render_standalone_cli_error(&error, detected_language);
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(result) = tools::dispatch(&tokens).await {
+        return match result {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("{}", cli_error_text(&error, detected_language));
+                ExitCode::FAILURE
+            }
+        };
+    }
     match Parser::new(tokens.clone()).parse().await {
         Ok(ParsedCliResult::Public(CliParseResult::Request(request))) => {
             let mut request = *request;
@@ -876,24 +1045,31 @@ where
             let stderr_redirected = !std::io::stderr().is_terminal();
             apply_terminal_defaults(&mut request.options, stdout_redirected, stderr_redirected);
             let renderer = Arc::new(Mutex::new(ConsoleRenderer::new(&request.options)));
-            install_console_cancel_handler(&request.cancellation_token, Arc::clone(&renderer));
-            if stdout_redirected || stderr_redirected {
+            let _signals =
+                install_console_cancel_handler(&request.cancellation_token, Arc::clone(&renderer));
+            if (stdout_redirected || stderr_redirected) && request.options.no_ansi_color {
                 render_cli_notice(
                     &renderer,
                     LogLevel::Info,
                     "Output is redirected, ANSI colors are cleared.",
                 );
             }
-            attach_console_progress_callback(&mut request, Arc::clone(&renderer));
+            let (send, writer) =
+                attach_console_progress_callback(&mut request, Arc::clone(&renderer));
             let log_level = request.options.log_level;
-            match DownloadClient::new().prepare(request) {
-                Ok(session) => match Box::pin(session.start()).await {
-                    Ok(_) => ExitCode::SUCCESS,
-                    Err(error) => {
-                        render_cli_error(&renderer, &error, language, log_level);
-                        ExitCode::from(2)
-                    }
-                },
+            let result = match DownloadClient::new().prepare(request) {
+                Ok(session) => Box::pin(session.run()).await,
+                Err(error) => Err(error),
+            };
+            // A background update check may retain a callback after the session.
+            // Close explicitly and drain terminal output before displaying errors.
+            let _ = send.send(None).await;
+            let rendered = writer
+                .await
+                .unwrap_or_else(|_| Err(Error::config("console writer stopped")));
+            match result.and(rendered) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(Error::UserCancelled) => ExitCode::from(130),
                 Err(error) => {
                     render_cli_error(&renderer, &error, language, log_level);
                     ExitCode::from(2)
@@ -931,23 +1107,38 @@ where
     }
 }
 
+struct ConsoleSignals(Arc<Mutex<ConsoleRenderer>>);
+
+impl Drop for ConsoleSignals {
+    fn drop(&mut self) {
+        if let Some(lock) = CTRL_C_STATE.get()
+            && let Ok(mut state) = lock.lock()
+            && state
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(&s.renderer, &self.0))
+        {
+            *state = None;
+        }
+    }
+}
+
 fn install_console_cancel_handler(
     cancellation_token: &CancellationToken,
     renderer: Arc<Mutex<ConsoleRenderer>>,
-) {
+) -> ConsoleSignals {
     let state_lock = CTRL_C_STATE.get_or_init(|| Mutex::new(None));
     if let Ok(mut state) = state_lock.lock() {
         *state = Some(ConsoleSignalState {
             cancellation_token: cancellation_token.clone(),
-            renderer,
+            renderer: Arc::clone(&renderer),
         });
     }
-    if CTRL_C_HANDLER_INSTALLED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    if ctrlc::set_handler(handle_console_cancel).is_err() {
+    if !CTRL_C_HANDLER_INSTALLED.swap(true, Ordering::SeqCst)
+        && ctrlc::set_handler(handle_console_cancel).is_err()
+    {
         CTRL_C_HANDLER_INSTALLED.store(false, Ordering::SeqCst);
     }
+    ConsoleSignals(renderer)
 }
 
 fn handle_console_cancel() {
@@ -955,31 +1146,87 @@ fn handle_console_cancel() {
         && let Ok(state) = state_lock.lock()
         && let Some(state) = state.as_ref()
     {
+        if state.cancellation_token.is_cancelled() {
+            restore_console_cursor();
+            std::process::exit(130);
+        }
         state.cancellation_token.cancel();
-        if let Ok(mut renderer) = state.renderer.lock() {
+        if let Ok(mut renderer) = state.renderer.try_lock() {
             let _ = renderer.render_stdout(&ProgressEvent::Warning {
-                message: "Force Exit...".to_string(),
+                message: "Cancelling... Press Ctrl+C again to force exit.".to_string(),
             });
         }
     }
     restore_console_cursor();
-    std::process::exit(0);
 }
 
 fn attach_console_progress_callback(
     request: &mut DownloadRequest,
     renderer: Arc<Mutex<ConsoleRenderer>>,
+) -> (
+    tokio::sync::mpsc::Sender<Option<ProgressEvent>>,
+    tokio::task::JoinHandle<Result<()>>,
 ) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(crate::ResourceLimits::default().max_event_queue);
+    // Wait for input asynchronously so the writer cannot monopolize a
+    // blocking thread that the downloader needs for filesystem work.
+    let writer = tokio::spawn(async move {
+        let mut batch = Vec::with_capacity(64);
+        while rx.recv_many(&mut batch, 64).await != 0 {
+            let renderer = Arc::clone(&renderer);
+            let (reusable, drained) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut renderer = renderer
+                    .lock()
+                    .map_err(|_| Error::config("console renderer state is unavailable"))?;
+                let mut drained = false;
+                for event in batch.drain(..) {
+                    let Some(event) = event else {
+                        drained = true;
+                        break;
+                    };
+                    renderer.render_stdout(&event)?;
+                }
+                Ok((batch, drained))
+            })
+            .await
+            .map_err(|_| Error::config("console writer stopped"))??;
+            if drained {
+                break;
+            }
+            batch = reusable;
+        }
+        Ok(())
+    });
     let existing_callback = request.progress_callback.take();
+    let sender = tx.clone();
     request.progress_callback = Some(ProgressCallback::new(move |event: &ProgressEvent| {
         if let Some(callback) = &existing_callback {
             callback.emit(event)?;
         }
-        renderer
-            .lock()
-            .map_err(|_| Error::config("console renderer state is unavailable"))?
-            .render_stdout(event)
+        // The renderer ignores segment lifecycle events. Only coalesce
+        // transient screen samples after delivering every event to the API.
+        match event {
+            ProgressEvent::SegmentQueued { .. }
+            | ProgressEvent::SegmentStarted { .. }
+            | ProgressEvent::SegmentRetry { .. }
+            | ProgressEvent::SegmentFinished { .. } => return Ok(()),
+            ProgressEvent::SegmentProgress(_) | ProgressEvent::AggregateProgress(_)
+                if sender.capacity() < 128 =>
+            {
+                return Ok(());
+            }
+            ProgressEvent::StreamProgress(p)
+                if p.total_segments != Some(p.completed_segments) && sender.capacity() < 128 =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+        sender
+            .try_send(Some(event.clone()))
+            .map_err(|_| Error::config("console writer unavailable or too slow"))
     }));
+    (tx, writer)
 }
 
 fn render_cli_error(
@@ -1148,11 +1395,7 @@ fn apply_terminal_defaults(
     stdout_redirected: bool,
     stderr_redirected: bool,
 ) {
-    if stdout_redirected || stderr_redirected {
-        if options.force_ansi_console && !options.no_ansi_color {
-            return;
-        }
-        options.force_ansi_console = true;
+    if (stdout_redirected || stderr_redirected) && !options.force_ansi_console {
         options.no_ansi_color = true;
     }
 }
@@ -1237,6 +1480,12 @@ impl Parser {
 
     async fn parse(mut self) -> Result<ParsedCliResult> {
         while let Some(raw_token) = self.take_token() {
+            if raw_token == "--" {
+                while let Some(literal) = self.take_token() {
+                    self.set_input(literal, None)?;
+                }
+                break;
+            }
             let (token, inline_value) = split_inline_option(raw_token);
             let option_name = token.clone();
             match option_name.as_str() {
@@ -1267,6 +1516,50 @@ impl Parser {
                         text: morehelp_text(&topic, self.options.ui_language),
                         topic: Some(topic),
                     }));
+                }
+                "--generate-completion" => {
+                    let shell = self.value(token, inline_value)?;
+                    if !shell.eq_ignore_ascii_case("powershell") {
+                        return Err(Error::config("only powershell completion is supported"));
+                    }
+                    return Ok(ParsedCliResult::Public(CliParseResult::Help {
+                        text: defaults::completion(),
+                    }));
+                }
+                "--cookies" => {
+                    self.options.cookies = Some(PathBuf::from(self.value(token, inline_value)?))
+                }
+                "--interface" => self.options.interface = Some(self.value(token, inline_value)?),
+                "--http-version" => {
+                    self.options.http_version = self.value(token, inline_value)?.parse()?
+                }
+                "--ffmpeg-concat-mode" => {
+                    self.options.ffmpeg_concat_mode = self.value(token, inline_value)?.parse()?
+                }
+                "--custom-hls-scope" => {
+                    self.options.custom_hls_scope = self.value(token, inline_value)?.parse()?
+                }
+                "--live-idle-timeout" => {
+                    let secs = self
+                        .value(token, inline_value)?
+                        .parse::<u32>()
+                        .map_err(|_| {
+                            Error::config("expected positive seconds for --live-idle-timeout")
+                        })?;
+                    self.options.live_idle_timeout = Some(Duration::from_secs(u64::from(secs)));
+                }
+                "--live-catchup" => {
+                    self.options.live_catchup = Some(self.value(token, inline_value)?.parse()?)
+                }
+                "--vod-list-parts" => {
+                    self.options.vod_list_parts = self.bool_value(inline_value)?
+                }
+                "--vod-select-parts" => {
+                    self.options.vod_select_parts = Some(self.bool_value(inline_value)?)
+                }
+                "--vod-drop-parts" => {
+                    self.options.vod_drop_parts =
+                        crate::vod::parse_part_ids(&self.value(token, inline_value)?)?
                 }
                 "--tmp-dir" => {
                     self.options.tmp_dir = Some(PathBuf::from(self.value(token, inline_value)?))
@@ -1322,6 +1615,9 @@ impl Parser {
                 "-H" | "--header" => {
                     for value in self.values_one_or_more(token, inline_value)? {
                         if let Some((name, value)) = parse_header(&value) {
+                            self.options
+                                .headers
+                                .retain(|key, _| !key.eq_ignore_ascii_case(&name));
                             self.options.headers.insert(name, value);
                         }
                     }
@@ -1338,6 +1634,7 @@ impl Parser {
                         parse_custom_proxy(&self.value(token, inline_value)?)?
                 }
                 "--http-request-timeout" => {
+                    self.options.http_request_timeout_explicit = true;
                     self.options.http_request_timeout = parse_seconds_duration(
                         &self.value(token, inline_value)?,
                         "--http-request-timeout",
@@ -1648,9 +1945,7 @@ impl Parser {
             None => return Err(Error::config("input is required")),
         };
         let mut options = self.options;
-        if !options.mux_imports.is_empty() && options.mux_after_done.is_none() {
-            return Err(Error::config("--mux-import requires --mux-after-done"));
-        }
+        options.validate()?;
         if options.use_shaka_packager {
             options.decryption_engine = DecryptionEngine::ShakaPackager;
         }
@@ -1661,13 +1956,7 @@ impl Parser {
             options.binary_merge = true;
         }
 
-        let stream_selector = if options.sub_only {
-            StreamSelector::SubtitlesOnly
-        } else if options.auto_select {
-            StreamSelector::Auto
-        } else {
-            StreamSelector::default()
-        };
+        let stream_selector = options.selector();
         Ok(ParsedCliResult::Public(CliParseResult::Request(Box::new(
             DownloadRequest::new(input)
                 .with_options(options)
@@ -1997,41 +2286,7 @@ fn is_invalid_file_name_char(ch: char) -> bool {
 }
 
 fn parse_speed_limit(value: &str) -> Result<u64> {
-    let (number, unit) = find_speed_limit_match(value)
-        .ok_or_else(|| Error::config("--max-speed must contain a number ending with M or K"))?;
-    let multiplier = match unit {
-        'M' => 1024.0 * 1024.0,
-        'K' => 1024.0,
-        _ => return Err(Error::config("--max-speed unit is invalid")),
-    };
-    if number.is_empty() {
-        return Err(Error::config("--max-speed requires a numeric value"));
-    }
-    let parsed = parse_f64(number, "--max-speed")?;
-    if parsed < 0.0 {
-        return Err(Error::config("--max-speed must not be negative"));
-    }
-    Ok((parsed * multiplier) as u64)
-}
-
-fn find_speed_limit_match(value: &str) -> Option<(&str, char)> {
-    let mut start = None;
-    for (index, ch) in value.char_indices() {
-        if ch.is_ascii_digit() || ch == '.' {
-            if start.is_none() {
-                start = Some(index);
-            }
-            continue;
-        }
-        if let Some(number_start) = start {
-            let unit = ch.to_ascii_uppercase();
-            if unit == 'M' || unit == 'K' {
-                return value.get(number_start..index).map(|number| (number, unit));
-            }
-            start = None;
-        }
-    }
-    None
+    crate::config::speed_limit(value, false)
 }
 
 fn parse_custom_range(value: &str) -> Result<Option<CustomRange>> {
@@ -2107,7 +2362,8 @@ fn parse_duration(value: &str, option: &str) -> Result<Duration> {
     if !seconds.is_finite() {
         return Err(Error::config(format!("{option} duration is invalid")));
     }
-    Ok(Duration::from_secs_f64(seconds.max(0.0)))
+    Duration::try_from_secs_f64(seconds.max(0.0))
+        .map_err(|_| Error::config(format!("{option} duration is invalid")))
 }
 
 fn parse_seconds_duration(value: &str, option: &str) -> Result<Duration> {
@@ -2115,7 +2371,8 @@ fn parse_seconds_duration(value: &str, option: &str) -> Result<Duration> {
     if !seconds.is_finite() || seconds < 0.0 {
         return Err(Error::config(format!("{option} duration is invalid")));
     }
-    Ok(Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds)
+        .map_err(|_| Error::config(format!("{option} duration is invalid")))
 }
 
 fn parse_duration_seconds(value: &str, option: &str) -> Result<f64> {
@@ -2280,6 +2537,7 @@ fn parse_stream_filter(value: &str) -> Result<StreamFilter> {
         channels,
         range,
         url,
+        period: validate_filter_regex(params.get("period")?, "period")?,
         segment_count_min: parse_optional_i64(params.get("segsMin")?, "segsMin")?,
         segment_count_max: parse_optional_i64(params.get("segsMax")?, "segsMax")?,
         playlist_duration_min: parse_optional_hms(params.get("plistDurMin")?, "plistDurMin")?,
@@ -2455,15 +2713,22 @@ fn first_colon_token(value: &str) -> String {
 }
 
 async fn parse_mux_import(value: &str) -> Result<MuxImport> {
-    let params = ComplexParams::parse(value)?;
-    let path = params.get("path")?.unwrap_or_else(|| value.to_string());
-    let path = PathBuf::from(path);
-    if !tokio::fs::metadata(&path)
+    if tokio::fs::metadata(value).await.is_ok_and(|m| m.is_file()) {
+        return Ok(MuxImport::new(value));
+    }
+    let import = parse_mux_fields(value)?;
+    if !tokio::fs::metadata(&import.path)
         .await
         .is_ok_and(|metadata| metadata.is_file())
     {
         return Err(Error::config("--mux-import path must be an existing file"));
     }
+    Ok(import)
+}
+
+fn parse_mux_fields(value: &str) -> Result<MuxImport> {
+    let params = ComplexParams::parse(value)?;
+    let path = params.get("path")?.unwrap_or_else(|| value.to_string());
     let mut import = MuxImport::new(path);
     import.language = params.get("lang")?;
     import.name = params.get("name")?;
@@ -2680,6 +2945,9 @@ fn pre_scan_ui_language(tokens: &[String]) -> Option<UiLanguage> {
     let mut index = 0_usize;
     while index < tokens.len() {
         let token = &tokens[index];
+        if token == "--" {
+            break;
+        }
         let (name, inline_value) = split_inline_option(token.clone());
         if name == "--ui-language" {
             let value = match inline_value {
@@ -2713,7 +2981,8 @@ fn morehelp_text(topic: &str, _language: Option<UiLanguage>) -> String {
 fn help_text() -> String {
     [
         format!("Description:\n  haki-dl {}", env!("CARGO_PKG_VERSION")),
-        "Usage:\n  haki-dl <input> [options]".to_string(),
+        "Usage:\n  haki-dl <input> [options]\n  haki-dl <concat|merge|mux|doctor> [options]"
+            .to_string(),
         "Arguments:\n  <input>  Input Url or File".to_string(),
         format!("Options:\n{}", help_options_text()),
     ]
@@ -2835,9 +3104,22 @@ fn help_option_order(canonical: &str) -> usize {
         "rpc_allow_origin_all" => 75,
         "rpc_queue" => 76,
         "rpc_max_concurrent_downloads" => 77,
-        "morehelp" => 78,
-        "help" => 79,
-        "version" => 80,
+        "config" => 78,
+        "no_config" => 79,
+        "cookies" => 80,
+        "http_version" => 81,
+        "interface" => 82,
+        "custom_hls_scope" => 83,
+        "ffmpeg_concat_mode" => 84,
+        "live_idle_timeout" => 85,
+        "live_catchup" => 86,
+        "vod_list_parts" => 87,
+        "vod_select_parts" => 88,
+        "vod_drop_parts" => 89,
+        "generate_completion" => 90,
+        "morehelp" => 91,
+        "help" => 92,
+        "version" => 93,
         _ => usize::MAX,
     }
 }
@@ -2915,6 +3197,16 @@ fn wrap_help_description(line: &str, width: usize) -> Vec<String> {
 
 fn help_option_value_name(row: &CliOptionSchema) -> Option<&'static str> {
     match row.canonical {
+        "config" => Some("<FILE>"),
+        "cookies" => Some("<FILE>"),
+        "http_version" => Some("<1.1|2>"),
+        "interface" => Some("<INTERFACE>"),
+        "custom_hls_scope" => Some("<ALL|VIDEO|AUDIO>"),
+        "ffmpeg_concat_mode" => Some("<LOCAL_HTTP|PROTOCOL|DEMUXER>"),
+        "live_idle_timeout" => Some("<SEC>"),
+        "live_catchup" => Some("<TIME>"),
+        "vod_drop_parts" => Some("<IDS>"),
+        "generate_completion" => Some("<SHELL>"),
         "tmp_dir" => Some("<tmp-dir>"),
         "save_dir" => Some("<save-dir>"),
         "save_name" => Some("<save-name>"),
@@ -2965,6 +3257,25 @@ fn help_option_value_name(row: &CliOptionSchema) -> Option<&'static str> {
 
 fn help_option_description(row: &CliOptionSchema) -> String {
     let description = match row.canonical {
+        "config" => "Load a configuration file. Explicit command-line options take precedence.",
+        "no_config" => "Ignore the default configuration file. Conflicts with --config.",
+        "cookies" => "Load a Netscape cookie file. Explicit Cookie headers take precedence.",
+        "http_version" => "Prefer HTTP/2 with HTTP/1.1 fallback when set to 2.",
+        "interface" => "Bind outgoing requests to a local IP address or interface name.",
+        "custom_hls_scope" => {
+            "Apply custom HLS method, key and IV only to the selected media type."
+        }
+        "ffmpeg_concat_mode" => {
+            "Read segments via a local HTTP stream, the concat protocol or a file list."
+        }
+        "live_idle_timeout" => "Stop live recording after this many seconds without new segments.",
+        "live_catchup" => {
+            "Start within a live window by HH:mm:ss lookback or ISO timestamp. Overrides --live-take-count."
+        }
+        "vod_list_parts" => "List VOD sections with durations and exit.",
+        "vod_select_parts" => "Prompt for VOD sections. Pass false to suppress the prompt.",
+        "vod_drop_parts" => "Skip VOD sections and matching tracks, for example 0,2-4.",
+        "generate_completion" => "Print a PowerShell completion script.",
         "tmp_dir" => "Set temporary file directory",
         "save_dir" => "Set output directory",
         "save_name" => "Set output filename",
@@ -3036,12 +3347,12 @@ fn help_option_description(row: &CliOptionSchema) -> String {
             "Download only part of the segments. Use \"--morehelp custom-range\" for more details"
         }
         "ad_keyword" => "Set URL keywords (regular expressions) for AD segments",
-        "max_speed" => "Set speed limit, Mbps or Kbps, for example: 15M 100K.",
+        "max_speed" => "Set per-stream speed limit in MiB/s or KiB/s, for example: 15M 100K.",
         "mux_after_done" => {
-            "When all works is done, try to mux the downloaded streams. Use \"--morehelp mux-after-done\" for more details"
+            "Mux the downloaded streams after all tasks finish. Use \"--morehelp mux-after-done\" for more details"
         }
         "mux_import" => {
-            "When MuxAfterDone enabled, allow to import local media files. Use \"--morehelp mux-import\" for more details"
+            "Import local media when muxing. Use \"--morehelp mux-import\" for more details"
         }
         "custom_hls_method" => {
             "Set HLS encryption method (AES_128|AES_128_ECB|CENC|CHACHA20|NONE|SAMPLE_AES|SAMPLE_AES_CTR|UNKNOWN)"
@@ -3093,6 +3404,8 @@ fn help_option_description(row: &CliOptionSchema) -> String {
 
 fn help_option_default(row: &CliOptionSchema) -> Option<String> {
     match row.canonical {
+        "http_version" | "custom_hls_scope" | "ffmpeg_concat_mode" | "vod_select_parts"
+        | "live_idle_timeout" => Some(row.default.to_string()),
         "auto_select"
         | "skip_merge"
         | "skip_download"
@@ -3145,22 +3458,24 @@ fn version_text() -> String {
 
 fn mux_help() -> String {
     [
-        "When all works is done, try to mux the downloaded streams. OPTIONS is a colon separated list of:",
+        "Mux the downloaded streams after all tasks finish. OPTIONS is a colon separated list of:",
         "",
         "* format=FORMAT: set container. mkv, mp4, ts",
         "* muxer=MUXER: set muxer. ffmpeg, mkvmerge, mp4forge (Default: ffmpeg)",
         "* fallback_muxer=MUXER: set fallback muxer for mp4forge. ffmpeg, none (Default: none)",
         "* bin_path=PATH: set binary file path. (Default: auto)",
-        "* skip_sub=BOOL: set whether or not skip subtitle files (Default: false)",
-        "* keep=BOOL: set whether or not keep files. true, false (Default: false)",
+        "* skip_sub=BOOL: skip downloaded subtitles but include imported files (Default: false)",
+        "* keep=BOOL: keep downloaded tracks after success. Imported files are always kept (Default: false)",
         "",
         "Examples: ",
+        "Use -M mp4 as shorthand for -M format=mp4. The mp4forge muxer requires MP4 output.",
+        "Use mkvmerge only with MKV output. Escape colons in values as \\: and quote the whole option when it contains spaces.",
         "# mux to mp4",
         "-M format=mp4",
         "# use mkvmerge, auto detect bin path",
         "-M format=mkv:muxer=mkvmerge",
         "# use mkvmerge, set bin path",
-        "-M format=mkv:muxer=mkvmerge:bin_path=\"C\\:\\Program Files\\MKVToolNix\\mkvmerge.exe\"",
+        "-M \"format=mkv:muxer=mkvmerge:bin_path=C\\:\\Program Files\\MKVToolNix\\mkvmerge.exe\"",
         "# use mp4forge, fall back to ffmpeg if mp4forge cannot mux the selected streams",
         "-M format=mp4:muxer=mp4forge:fallback_muxer=ffmpeg",
         "",
@@ -3170,17 +3485,18 @@ fn mux_help() -> String {
 
 fn import_help() -> String {
     [
-        "When MuxAfterDone enabled, allow to import local media files. OPTIONS is a colon separated list of:",
+        "Use --mux-import with -M or the mux subcommand. Repeat it for each file.",
+        "Supply an existing file directly or separate the following fields with colons.",
+        "* path=PATH selects one local file. Directories are unsupported.",
+        "* lang=CODE sets the optional track language, such as eng or zh-Hans.",
+        "* name=TITLE sets the optional track title shown by the player.",
+        "Quote the entire argument when it contains spaces.",
+        "Escape literal colons as \\: inside values, including the drive letter. Direct paths need no escaping.",
         "",
-        "* path=PATH: set file path",
-        "* lang=CODE: set media language code (not required)",
-        "* name=NAME: set description (not required)",
-        "",
-        "Examples: ",
-        "# import subtitle",
-        "--mux-import path=en-US.srt:lang=eng:name=\"English (Original)\"",
-        "# import audio and subtitle",
-        "--mux-import path=\"D\\:\\media\\atmos.m4a\":lang=eng:name=\"English Description Audio\" --mux-import path=\"D\\:\\media\\eng.vtt\":lang=eng:name=\"English (Description)\"",
+        "Examples:",
+        "--mux-import \"D:\\media\\subtitle.srt\"",
+        "--mux-import \"path=en-US.srt:lang=en-US:name=English (Original)\"",
+        "--mux-import \"path=D\\:\\media\\audio.m4a:lang=eng:name=English Audio\" --mux-import subtitle.srt",
     ]
     .join("\n")
 }
@@ -3189,22 +3505,38 @@ fn select_video_help() -> String {
     [
         "Select video streams by regular expressions. OPTIONS is a colon separated list of:",
         "",
-        "id=REGEX:lang=REGEX:name=REGEX:codecs=REGEX:res=REGEX:frame=REGEX",
-        "segsMin=number:segsMax=number:ch=REGEX:range=REGEX:url=REGEX",
-        "plistDurMin=hms:plistDurMax=hms:bwMin=int:bwMax=int:role=string:for=FOR",
-        "",
-        "* for=FOR: Select type. best[number], worst[number], all (Default: best)",
+        "Use these fields for audio and subtitles too, including --drop-video, --drop-audio and --drop-subtitle.",
+        "* id=REGEX matches the stream or group identifier.",
+        "* lang=REGEX matches the language tag, such as en or en-US.",
+        "* name=REGEX matches the rendition name.",
+        "* codecs=REGEX matches codec labels such as avc1 or hvc1.",
+        "* res=REGEX matches the resolution, for example ^1920x.",
+        "* frame=REGEX matches the frame rate.",
+        "* channel=REGEX matches the audio channel count.",
+        "* range=REGEX matches the video range, such as SDR, PQ or HLG.",
+        "* url=REGEX matches the stream URL.",
+        "* period=REGEX selects individual DASH periods by ID.",
+        "* role=STRING matches a DASH role such as Main, Alternate, Commentary, Dub or ForcedSubtitle.",
+        "Both limits are inclusive. Omit either limit for an open range.",
+        "* segsMin=NUMBER and segsMax=NUMBER limit segment count.",
+        "* plistDurMin=TIME and plistDurMax=TIME limit playlist duration, for example 90s or 1h20m30s.",
+        "* bwMin=NUMBER and bwMax=NUMBER limit bandwidth in Kbps.",
+        "* for=FOR: Choose best[number] or worst[number] by bandwidth per base language, or all (Default: best)",
         "",
         "Examples: ",
         "# select best video",
         "-sv best",
         "# select 4K+HEVC video",
-        "-sv res=\"3840*\":codecs=hvc1:for=best",
-        "# Select best video with duration longer than 1 hour 20 minutes 30 seconds",
+        "-sv res=\"^3840x\":codecs=hvc1:for=best",
+        "# Select best video with duration of at least 1 hour 20 minutes 30 seconds",
         "-sv plistDurMin=\"1h20m30s\":for=best",
         "-sv role=\"main\":for=best",
         "# Select video with bandwidth between 800Kbps and 1Mbps",
         "-sv bwMin=800:bwMax=1000",
+        "# Keep the main DASH period or drop ad periods",
+        "-sv period=^main$:for=best",
+        "-dv period=^ad$:for=all",
+        "-ds segsMax=2:for=all --auto-select",
         "",
     ]
     .join("\n")
@@ -3212,14 +3544,14 @@ fn select_video_help() -> String {
 
 fn select_audio_help() -> String {
     [
-        "Select audio streams by regular expressions. ref --select-video",
+        "Select audio streams by regular expressions. Use --morehelp select-video for all filter options.",
         "",
         "Examples: ",
         "# select all",
         "-sa all",
         "# select best eng audio",
         "-sa lang=en:for=best",
-        "# select best 2, and language is ja or en",
+        "# select the best 2 audio tracks for each language, Japanese and English",
         "-sa lang=\"ja|en\":for=best2",
         "-sa role=\"main\":for=best",
         "",
@@ -3229,7 +3561,7 @@ fn select_audio_help() -> String {
 
 fn select_subtitle_help() -> String {
     [
-        "Select subtitle streams by regular expressions. ref --select-video",
+        "Select subtitle streams by regular expressions. Use --morehelp select-video for all filter options.",
         "",
         "Examples: ",
         "# select all subs",
@@ -3243,9 +3575,15 @@ fn select_subtitle_help() -> String {
 
 fn range_help() -> String {
     [
-        "Download only part of the segments when downloading vod content.",
+        "Download a range of whole VOD segments. Time ranges do not trim individual frames.",
         "",
         "Examples: ",
+        "Use MM:SS or HH:MM:SS. Omit the start to download from the beginning, or omit the end to download to the end.",
+        "A segment is included if its start time falls on or between the boundaries. The last segment can extend beyond the end.",
+        "# Skip segments starting before 26 seconds",
+        "--custom-range 00:26-",
+        "# Include segments starting at or before 26 seconds",
+        "--custom-range -00:26",
         "# Download [0,10], a total of 11 segments",
         "--custom-range 0-10",
         "# Download subsequent segments starting from index 10",

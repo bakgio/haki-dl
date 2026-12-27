@@ -233,7 +233,7 @@ pub async fn initialize_log_file(
     text.push('\n');
     if let Some(command_line) = command_line {
         text.push_str("Task CommandLine: ");
-        text.push_str(command_line);
+        text.push_str(&redact_secrets(command_line));
         text.push('\n');
     }
     text.push('\n');
@@ -252,8 +252,9 @@ pub async fn append_log_file(plan: &LogFilePlan, line: &str) -> Result<()> {
         .append(true)
         .open(path)
         .await?;
-    file.write_all(line.as_bytes()).await?;
-    file.write_all(b"\n").await?;
+    file.write_all(format!("{}\n", redact_secrets(line)).as_bytes())
+        .await?;
+    file.flush().await?;
     Ok(())
 }
 
@@ -333,49 +334,52 @@ pub fn format_duration(duration: Duration) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
-/// Redacts secrets from warning and progress diagnostic text.
-pub fn redact_progress_event(event: ProgressEvent) -> ProgressEvent {
-    match event {
-        ProgressEvent::Log { level, message } => ProgressEvent::Log {
-            level,
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::ExtraLog { message } => ProgressEvent::ExtraLog {
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::MediaInfo { stream_id, lines } => ProgressEvent::MediaInfo {
-            stream_id,
-            lines: lines
-                .into_iter()
-                .map(|line| redact_secrets(&line))
-                .collect(),
-        },
-        ProgressEvent::Warning { message } => ProgressEvent::Warning {
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::DecryptProgress { stream_id, message } => ProgressEvent::DecryptProgress {
-            stream_id,
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::MergeProgress { stream_id, message } => ProgressEvent::MergeProgress {
-            stream_id,
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::SubtitleProgress { stream_id, message } => ProgressEvent::SubtitleProgress {
-            stream_id,
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::MuxProgress { message } => ProgressEvent::MuxProgress {
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::ExternalToolOutput { message } => ProgressEvent::ExternalToolOutput {
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::ConsoleLine { message } => ProgressEvent::ConsoleLine {
-            message: redact_secrets(&message),
-        },
-        other => other,
+/// Redacts known secrets in diagnostic text, labels and URL-based stream identifiers.
+/// Artifact and cleanup paths remain usable by the caller.
+pub fn redact_progress_event(mut event: ProgressEvent) -> ProgressEvent {
+    use crate::decrypt::redact_in_place as mask;
+    use ProgressEvent::*;
+    match &mut event {
+        Log { message, .. }
+        | ExtraLog { message }
+        | Warning { message }
+        | MuxProgress { message }
+        | ExternalToolOutput { message }
+        | ConsoleLine { message } => mask(message),
+        StreamSelected { stream_id }
+        | SegmentQueued { stream_id, .. }
+        | SegmentStarted { stream_id, .. }
+        | SegmentRetry { stream_id, .. }
+        | SegmentFinished { stream_id, .. } => mask(stream_id),
+        StreamProgress(p) => mask(&mut p.stream_id),
+        SegmentProgress(p) => mask(&mut p.stream_id),
+        StreamTaskCreated { stream_id, label } => {
+            mask(stream_id);
+            mask(label);
+        }
+        MediaInfo { stream_id, lines } => {
+            stream_id.iter_mut().chain(lines).for_each(mask);
+        }
+        DecryptProgress { stream_id, message }
+        | MergeProgress { stream_id, message }
+        | SubtitleProgress { stream_id, message } => {
+            stream_id.iter_mut().for_each(mask);
+            mask(message);
+        }
+        LiveRefresh {
+            stream_id, label, ..
+        } => stream_id.iter_mut().chain(label).for_each(mask),
+        LiveServiceInfo {
+            service_provider,
+            service_name,
+            ..
+        } => service_provider
+            .iter_mut()
+            .chain(service_name)
+            .for_each(mask),
+        _ => {}
     }
+    event
 }
 
 /// Summarizes events for callers that do not render terminal progress columns.
@@ -416,6 +420,14 @@ pub fn summarize_events(events: &[ProgressEvent]) -> ProgressSummary {
 
 /// Serializes stream metadata into a stable JSON document.
 pub fn streams_metadata_json(streams: &[Stream]) -> String {
+    metadata_json(streams, true)
+}
+
+pub(crate) fn raw_metadata_json(streams: &[Stream]) -> String {
+    metadata_json(streams, false)
+}
+
+fn metadata_json(streams: &[Stream], selected: bool) -> String {
     if streams.is_empty() {
         return "[]".to_string();
     }
@@ -425,7 +437,7 @@ pub fn streams_metadata_json(streams: &[Stream]) -> String {
             output.push_str(",\n");
         }
         output.push_str("  ");
-        output.push_str(&stream_metadata_json(stream, 2));
+        output.push_str(&stream_metadata_json(stream, 2, selected));
     }
     output.push_str("\n]");
     n_json_line_endings(output)
@@ -440,12 +452,12 @@ pub async fn write_metadata_jsons(
     tokio::fs::create_dir_all(directory).await?;
     let raw = directory.join("meta.json");
     let selected = directory.join("meta_selected.json");
-    write_n_utf8_text_file(&raw, &streams_metadata_json(raw_streams)).await?;
+    write_n_utf8_text_file(&raw, &raw_metadata_json(raw_streams)).await?;
     write_n_utf8_text_file(&selected, &streams_metadata_json(selected_streams)).await?;
     Ok(vec![raw, selected])
 }
 
-fn stream_metadata_json(stream: &Stream, indent: usize) -> String {
+fn stream_metadata_json(stream: &Stream, indent: usize, selected: bool) -> String {
     let mut fields = Vec::new();
     push_option_enum(
         &mut fields,
@@ -453,6 +465,9 @@ fn stream_metadata_json(stream: &Stream, indent: usize) -> String {
         stream.media_type.map(media_type_text),
     );
     push_option_string(&mut fields, "GroupId", stream.group_id.as_deref());
+    if let Some(title) = stream.group_title.as_deref() {
+        push_option_string(&mut fields, "GroupTitle", Some(title));
+    }
     push_option_string(&mut fields, "Language", stream.language.as_deref());
     push_option_string(&mut fields, "Name", stream.name.as_deref());
     push_option_enum(&mut fields, "Default", stream.default.map(choice_text));
@@ -469,6 +484,17 @@ fn stream_metadata_json(stream: &Stream, indent: usize) -> String {
     if let Some(role) = stream.role {
         fields.push(("Role".to_string(), json_string(&role_text(role))));
     }
+    fields.push((
+        "Roles".into(),
+        array_json(
+            &stream
+                .roles
+                .iter()
+                .map(|r| json_string(&role_text(*r)))
+                .collect::<Vec<_>>(),
+            indent + 2,
+        ),
+    ));
     push_option_string(&mut fields, "VideoRange", stream.video_range.as_deref());
     push_option_string(
         &mut fields,
@@ -489,7 +515,10 @@ fn stream_metadata_json(stream: &Stream, indent: usize) -> String {
         json_string(&metadata_stream_url(&stream.original_url)),
     ));
     if let Some(playlist) = &stream.playlist {
-        fields.push(("Playlist".to_string(), playlist_json(playlist, indent + 2)));
+        fields.push((
+            "Playlist".to_string(),
+            playlist_json(playlist, indent + 2, selected),
+        ));
     }
     fields.push((
         "SegmentsCount".to_string(),
@@ -498,7 +527,7 @@ fn stream_metadata_json(stream: &Stream, indent: usize) -> String {
     object_json(&fields, indent)
 }
 
-fn playlist_json(playlist: &Playlist, indent: usize) -> String {
+fn playlist_json(playlist: &Playlist, indent: usize, selected: bool) -> String {
     let mut fields = vec![
         ("Url".to_string(), json_string("")),
         ("IsLive".to_string(), playlist.is_live.to_string()),
@@ -512,16 +541,14 @@ fn playlist_json(playlist: &Playlist, indent: usize) -> String {
         ),
     ];
     push_option_number(&mut fields, "TargetDuration", playlist.target_duration);
-    if let Some(init) = &playlist.media_init {
-        fields.push(("MediaInit".to_string(), segment_json(init, indent + 2)));
-    }
+
     fields.push((
         "MediaParts".to_string(),
         array_json(
             &playlist
                 .media_parts
                 .iter()
-                .map(|part| media_part_json(part, indent + 4))
+                .map(|part| media_part_json(playlist, part, indent + 4, selected))
                 .collect::<Vec<_>>(),
             indent + 2,
         ),
@@ -529,28 +556,88 @@ fn playlist_json(playlist: &Playlist, indent: usize) -> String {
     object_json(&fields, indent)
 }
 
-fn media_part_json(part: &MediaPart, indent: usize) -> String {
-    object_json(
-        &[(
-            "MediaSegments".to_string(),
-            array_json(
-                &part
-                    .media_segments
-                    .iter()
-                    .map(|segment| segment_json(segment, indent + 4))
-                    .collect::<Vec<_>>(),
-                indent + 2,
-            ),
-        )],
-        indent,
-    )
+fn media_part_json(playlist: &Playlist, part: &MediaPart, indent: usize, selected: bool) -> String {
+    let mut fields = Vec::new();
+    let section = part
+        .media_segments
+        .first()
+        .and_then(|seg| playlist.section(seg.index));
+    let init = section.map_or(playlist.media_init.as_ref(), |s| s.init.as_ref());
+    if let Some(init) = init {
+        fields.push((
+            "MediaInit".into(),
+            segment_json(init, indent + 2, None, None),
+        ));
+    }
+    let mut time = None;
+    if let Some(section) = section {
+        if let Some(period) = &section.period {
+            fields.push(("PeriodIndex".into(), section.id.to_string()));
+            push_option_string(&mut fields, "PeriodId", period.id.as_deref());
+            fields.push(("PeriodStart".into(), number_json(period.start)));
+            push_option_number(&mut fields, "PeriodDuration", period.duration);
+            fields.push((
+                "PresentationTimeOffset".into(),
+                number_json(period.presentation_time_offset),
+            ));
+            push_option_string(
+                &mut fields,
+                "RepresentationId",
+                period.representation_id.as_deref(),
+            );
+            push_option_string(&mut fields, "Codecs", period.codecs.as_deref());
+            time = Some(period.presentation_time_offset);
+        } else {
+            fields.push(("DiscontinuitySequence".into(), section.id.to_string()));
+        }
+    }
+    let segments = part
+        .media_segments
+        .iter()
+        .map(|segment| {
+            let timings = playlist.segment_time(segment.index);
+            let presentation =
+                time.map(
+                    |value| match (section.and_then(|s| s.period.as_ref()), timings) {
+                        (Some(period), Some((local, _))) => period.presentation_time_offset + local,
+                        _ => value,
+                    },
+                );
+            // The manifest supplies presentation times. Only selected
+            // metadata also exposes the source positions used for cuts.
+            let positions = if selected && !playlist.is_live {
+                timings
+            } else {
+                None
+            };
+            let entry = segment_json(segment, indent + 4, presentation, positions);
+            if let Some(t) = &mut time {
+                *t += segment.duration;
+            }
+            entry
+        })
+        .collect::<Vec<_>>();
+    fields.push(("MediaSegments".into(), array_json(&segments, indent + 2)));
+    object_json(&fields, indent)
 }
 
-fn segment_json(segment: &MediaSegment, indent: usize) -> String {
+fn segment_json(
+    segment: &MediaSegment,
+    indent: usize,
+    presentation: Option<f64>,
+    times: Option<(f64, f64)>,
+) -> String {
     let mut fields = vec![
         ("Index".to_string(), segment.index.to_string()),
         ("Duration".to_string(), number_json(segment.duration)),
     ];
+    push_option_number(&mut fields, "PresentationTime", presentation);
+    if let Some((local, source)) = times {
+        if presentation.is_none() {
+            fields.push(("HlsTime".into(), number_json(local)));
+        }
+        fields.push(("SourceTime".into(), number_json(source)));
+    }
     push_option_string(&mut fields, "Title", segment.title.as_deref());
     push_option_string(
         &mut fields,
@@ -562,7 +649,7 @@ fn segment_json(segment: &MediaSegment, indent: usize) -> String {
     push_option_number(&mut fields, "ExpectLength", segment.expected_length);
     fields.push((
         "EncryptInfo".to_string(),
-        encryption_json(&segment.encryption, indent + 2),
+        encryption_json(&segment.encryption, indent + 2, segment.index < 0),
     ));
     fields.push((
         "IsEncrypted".to_string(),
@@ -576,12 +663,25 @@ fn segment_json(segment: &MediaSegment, indent: usize) -> String {
     object_json(&fields, indent)
 }
 
-fn encryption_json(encryption: &EncryptionInfo, indent: usize) -> String {
+fn encryption_json(encryption: &EncryptionInfo, indent: usize, init: bool) -> String {
     let mut fields = vec![(
         "Method".to_string(),
         json_string(encryption_method_text(encryption.method)),
     )];
-    push_option_bytes(&mut fields, "Key", encryption.key.as_deref());
+    if init && let Some(id) = &encryption.kid {
+        use std::fmt::Write;
+        let mut hex = String::new();
+        for b in id {
+            let _ = write!(hex, "{b:02x}");
+        }
+        fields.push(("KID".into(), json_string(&hex)));
+    }
+    push_option_string(&mut fields, "KeyFormat", encryption.key_format.as_deref());
+    push_option_string(
+        &mut fields,
+        "KeyFormatVersions",
+        encryption.key_format_versions.as_deref(),
+    );
     push_option_bytes(&mut fields, "IV", encryption.iv.as_deref());
     object_json(&fields, indent)
 }
@@ -644,7 +744,7 @@ async fn write_n_utf8_text_file(path: &Path, text: &str) -> std::io::Result<()> 
     tokio::fs::write(path, bytes).await
 }
 
-fn object_json(fields: &[(String, String)], indent: usize) -> String {
+pub(crate) fn object_json(fields: &[(String, String)], indent: usize) -> String {
     if fields.is_empty() {
         return "{}".to_string();
     }
@@ -666,7 +766,7 @@ fn object_json(fields: &[(String, String)], indent: usize) -> String {
     output
 }
 
-fn array_json(values: &[String], indent: usize) -> String {
+pub(crate) fn array_json(values: &[String], indent: usize) -> String {
     if values.is_empty() {
         return "[]".to_string();
     }
@@ -763,7 +863,7 @@ fn number_json(value: f64) -> String {
     value.to_string()
 }
 
-fn json_string(value: &str) -> String {
+pub(crate) fn json_string(value: &str) -> String {
     format!("\"{}\"", escape_json(value))
 }
 
@@ -776,6 +876,7 @@ fn escape_json(value: &str) -> String {
             '\n' => output.push_str("\\n"),
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
+            c if c.is_ascii_control() => output.push_str(&format!("\\u{:04x}", u32::from(c))),
             _ => output.push(ch),
         }
     }

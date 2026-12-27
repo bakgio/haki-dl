@@ -6,6 +6,7 @@ use aes::Aes128;
 use chacha20::ChaCha20;
 use cipher::block_padding::Pkcs7;
 use cipher::{BlockDecryptMut, KeyInit, KeyIvInit, StreamCipher};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::config::{CustomKey, DecryptionEngine};
 use crate::error::{Error, Result};
@@ -159,7 +160,17 @@ pub async fn decrypt_hls_segment_file(
     iv: Option<&[u8]>,
 ) -> Result<()> {
     let encrypted = tokio::fs::read(path).await?;
-    let decrypted = decrypt_hls_segment_bytes(method, &encrypted, key, iv)?;
+    let decrypted = if encrypted.len() < 64 * 1024 {
+        decrypt_hls_segment_bytes(method, &encrypted, key, iv)?
+    } else {
+        let key = key.map(<[u8]>::to_vec);
+        let iv = iv.map(<[u8]>::to_vec);
+        tokio::task::spawn_blocking(move || {
+            decrypt_hls_segment_bytes(method, &encrypted, key.as_deref(), iv.as_deref())
+        })
+        .await
+        .map_err(|_| Error::decrypt("segment processing interrupted"))??
+    };
     tokio::fs::write(path, decrypted).await?;
     Ok(())
 }
@@ -204,7 +215,17 @@ pub fn custom_keys_to_pairs(keys: &[CustomKey]) -> Vec<String> {
         .collect()
 }
 
-/// Searches a key text file for a line that starts with the requested KID.
+fn matches_key_entry(entry: &str, kid: &str) -> bool {
+    entry.split_once(':').is_some_and(|(id, key)| {
+        !kid.is_empty()
+            && id.eq_ignore_ascii_case(kid)
+            && key.len() == 32
+            && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+/// Searches a key text file for a whole, case-insensitive KID and a 16-byte hex key.
+/// Unreadable files and malformed entries are treated as missing keys.
 pub async fn search_key_text_file(
     path: Option<&Path>,
     kid: Option<&str>,
@@ -221,15 +242,36 @@ pub async fn search_key_text_file(
     if !metadata.is_file() {
         return Ok(None);
     }
-    let Ok(bytes) = tokio::fs::read(path).await else {
+    let Ok(file) = tokio::fs::File::open(path).await else {
         return Ok(None);
     };
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with(kid))
-        .map(str::to_string))
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    // Bound a malformed line independently of the size of the key list.
+    const LINE_LIMIT: u64 = 4096;
+    let mut discarding = false;
+    loop {
+        line.clear();
+        let Ok(count) = (&mut reader)
+            .take(LINE_LIMIT)
+            .read_until(b'\n', &mut line)
+            .await
+        else {
+            return Ok(None);
+        };
+        if count == 0 {
+            return Ok(None);
+        }
+        if discarding || (count as u64 == LINE_LIMIT && !line.ends_with(b"\n")) {
+            discarding = !line.ends_with(b"\n");
+            continue;
+        }
+        if let Ok(entry) = std::str::from_utf8(&line)
+            && matches_key_entry(entry.trim(), kid)
+        {
+            return Ok(Some(entry.trim().to_owned()));
+        }
+    }
 }
 
 /// Reads MP4 protection metadata from initialization bytes.
@@ -254,10 +296,7 @@ pub fn select_key_pair(
         None
     };
     let kid = kid.unwrap_or_default();
-    let mut key_pair = keys
-        .iter()
-        .find(|key| !kid.is_empty() && key.starts_with(kid))
-        .cloned();
+    let mut key_pair = keys.iter().find(|key| matches_key_entry(key, kid)).cloned();
     if kid == ZERO_KID {
         key_pair = keys.first().cloned();
         track_id = Some("1".to_string());
@@ -378,13 +417,28 @@ pub fn plan_external_decrypt(
 /// Redacts keys and common signed URL query values from diagnostics.
 pub fn redact_secrets(input: &str) -> String {
     let mut output = input.to_string();
-    for marker in ["key=", "decryption_key ", "--key "] {
-        output = redact_after_marker(&output, marker);
-    }
-    for query in ["token=", "signature=", "sig=", "Policy=", "Key-Pair-Id="] {
-        output = redact_query_value(&output, query);
-    }
+    redact_in_place(&mut output);
     output
+}
+
+pub(crate) fn redact_in_place(text: &mut String) {
+    for marker in ["key=", "decryption_key ", "--key "] {
+        if text.contains(marker) {
+            *text = redact_after_marker(text, marker);
+        }
+    }
+    for query in [
+        "token=",
+        "signature=",
+        "sig=",
+        "hmac=",
+        "Policy=",
+        "Key-Pair-Id=",
+    ] {
+        if text.contains(query) {
+            *text = redact_query_value(text, query);
+        }
+    }
 }
 
 fn scan_boxes(data: &[u8], info: &mut Mp4ProtectionInfo) {
@@ -544,7 +598,9 @@ fn redact_query_value(input: &str, marker: &str) -> String {
         output.push_str(marker);
         output.push_str("<redacted>");
         let tail = rest.get(index + marker.len()..).unwrap_or_default();
-        let end = tail.find('&').unwrap_or(tail.len());
+        let end = tail
+            .find(|c: char| c == '&' || c.is_whitespace() || c == '"')
+            .unwrap_or(tail.len());
         rest = tail.get(end..).unwrap_or_default();
     }
     output.push_str(rest);
