@@ -2,7 +2,10 @@
 //!
 //! Create a [`DownloadRequest`] from a manifest URL, local path, or direct media
 //! URL. [`DownloadClient::prepare`] creates a session without starting a download.
-//! Call [`DownloadSession::start`] on a Tokio runtime to run it.
+//! On a Tokio runtime, use [`DownloadSession::start`] to collect the ordered
+//! event history or [`DownloadSession::run`] to stream progress without keeping
+//! the history. Call [`DownloadSession::subscribe`] before starting to observe
+//! state changes from another task.
 //!
 //! For automatic stream selection, pass [`StreamSelector::Auto`] to
 //! [`DownloadRequest::with_stream_selector`] before preparing the session.

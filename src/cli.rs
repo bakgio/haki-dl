@@ -1045,7 +1045,8 @@ where
             let stderr_redirected = !std::io::stderr().is_terminal();
             apply_terminal_defaults(&mut request.options, stdout_redirected, stderr_redirected);
             let renderer = Arc::new(Mutex::new(ConsoleRenderer::new(&request.options)));
-            install_console_cancel_handler(&request.cancellation_token, Arc::clone(&renderer));
+            let _signals =
+                install_console_cancel_handler(&request.cancellation_token, Arc::clone(&renderer));
             if (stdout_redirected || stderr_redirected) && request.options.no_ansi_color {
                 render_cli_notice(
                     &renderer,
@@ -1056,8 +1057,9 @@ where
             attach_console_progress_callback(&mut request, Arc::clone(&renderer));
             let log_level = request.options.log_level;
             match DownloadClient::new().prepare(request) {
-                Ok(session) => match Box::pin(session.start()).await {
+                Ok(session) => match Box::pin(session.run()).await {
                     Ok(_) => ExitCode::SUCCESS,
+                    Err(Error::UserCancelled) => ExitCode::from(130),
                     Err(error) => {
                         render_cli_error(&renderer, &error, language, log_level);
                         ExitCode::from(2)
@@ -1100,23 +1102,38 @@ where
     }
 }
 
+struct ConsoleSignals(Arc<Mutex<ConsoleRenderer>>);
+
+impl Drop for ConsoleSignals {
+    fn drop(&mut self) {
+        if let Some(lock) = CTRL_C_STATE.get()
+            && let Ok(mut state) = lock.lock()
+            && state
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(&s.renderer, &self.0))
+        {
+            *state = None;
+        }
+    }
+}
+
 fn install_console_cancel_handler(
     cancellation_token: &CancellationToken,
     renderer: Arc<Mutex<ConsoleRenderer>>,
-) {
+) -> ConsoleSignals {
     let state_lock = CTRL_C_STATE.get_or_init(|| Mutex::new(None));
     if let Ok(mut state) = state_lock.lock() {
         *state = Some(ConsoleSignalState {
             cancellation_token: cancellation_token.clone(),
-            renderer,
+            renderer: Arc::clone(&renderer),
         });
     }
-    if CTRL_C_HANDLER_INSTALLED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    if ctrlc::set_handler(handle_console_cancel).is_err() {
+    if !CTRL_C_HANDLER_INSTALLED.swap(true, Ordering::SeqCst)
+        && ctrlc::set_handler(handle_console_cancel).is_err()
+    {
         CTRL_C_HANDLER_INSTALLED.store(false, Ordering::SeqCst);
     }
+    ConsoleSignals(renderer)
 }
 
 fn handle_console_cancel() {
@@ -1124,15 +1141,18 @@ fn handle_console_cancel() {
         && let Ok(state) = state_lock.lock()
         && let Some(state) = state.as_ref()
     {
+        if state.cancellation_token.is_cancelled() {
+            restore_console_cursor();
+            std::process::exit(130);
+        }
         state.cancellation_token.cancel();
-        if let Ok(mut renderer) = state.renderer.lock() {
+        if let Ok(mut renderer) = state.renderer.try_lock() {
             let _ = renderer.render_stdout(&ProgressEvent::Warning {
-                message: "Force Exit...".to_string(),
+                message: "Cancelling... Press Ctrl+C again to force exit.".to_string(),
             });
         }
     }
     restore_console_cursor();
-    std::process::exit(0);
 }
 
 fn attach_console_progress_callback(
@@ -1868,9 +1888,6 @@ impl Parser {
         };
         let mut options = self.options;
         options.validate()?;
-        if !options.mux_imports.is_empty() && options.mux_after_done.is_none() {
-            return Err(Error::config("--mux-import requires --mux-after-done"));
-        }
         if options.use_shaka_packager {
             options.decryption_engine = DecryptionEngine::ShakaPackager;
         }
@@ -2217,41 +2234,7 @@ fn is_invalid_file_name_char(ch: char) -> bool {
 }
 
 fn parse_speed_limit(value: &str) -> Result<u64> {
-    let (number, unit) = find_speed_limit_match(value)
-        .ok_or_else(|| Error::config("--max-speed must contain a number ending with M or K"))?;
-    let multiplier = match unit {
-        'M' => 1024.0 * 1024.0,
-        'K' => 1024.0,
-        _ => return Err(Error::config("--max-speed unit is invalid")),
-    };
-    if number.is_empty() {
-        return Err(Error::config("--max-speed requires a numeric value"));
-    }
-    let parsed = parse_f64(number, "--max-speed")?;
-    if parsed < 0.0 {
-        return Err(Error::config("--max-speed must not be negative"));
-    }
-    Ok((parsed * multiplier) as u64)
-}
-
-fn find_speed_limit_match(value: &str) -> Option<(&str, char)> {
-    let mut start = None;
-    for (index, ch) in value.char_indices() {
-        if ch.is_ascii_digit() || ch == '.' {
-            if start.is_none() {
-                start = Some(index);
-            }
-            continue;
-        }
-        if let Some(number_start) = start {
-            let unit = ch.to_ascii_uppercase();
-            if unit == 'M' || unit == 'K' {
-                return value.get(number_start..index).map(|number| (number, unit));
-            }
-            start = None;
-        }
-    }
-    None
+    crate::config::speed_limit(value, false)
 }
 
 fn parse_custom_range(value: &str) -> Result<Option<CustomRange>> {
@@ -2327,7 +2310,8 @@ fn parse_duration(value: &str, option: &str) -> Result<Duration> {
     if !seconds.is_finite() {
         return Err(Error::config(format!("{option} duration is invalid")));
     }
-    Ok(Duration::from_secs_f64(seconds.max(0.0)))
+    Duration::try_from_secs_f64(seconds.max(0.0))
+        .map_err(|_| Error::config(format!("{option} duration is invalid")))
 }
 
 fn parse_seconds_duration(value: &str, option: &str) -> Result<Duration> {
@@ -2335,7 +2319,8 @@ fn parse_seconds_duration(value: &str, option: &str) -> Result<Duration> {
     if !seconds.is_finite() || seconds < 0.0 {
         return Err(Error::config(format!("{option} duration is invalid")));
     }
-    Ok(Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds)
+        .map_err(|_| Error::config(format!("{option} duration is invalid")))
 }
 
 fn parse_duration_seconds(value: &str, option: &str) -> Result<f64> {

@@ -100,6 +100,26 @@ async fn explicit_keys_take_precedence_and_progress_omits_material() -> Result<(
     assert!(
         matches!(events.last(), Some(ProgressEvent::DecryptProgress { message, .. }) if message.starts_with("OK "))
     );
+    let signed = "media.ts?seg=1&token=example&hmac=sample";
+    let masked = "media.ts?seg=1&token=<redacted>&hmac=<redacted>";
+    for event in [
+        ProgressEvent::StreamSelected {
+            stream_id: signed.into(),
+        },
+        ProgressEvent::StreamTaskCreated {
+            stream_id: signed.into(),
+            label: signed.into(),
+        },
+        ProgressEvent::ExtraLog {
+            message: format!("After: {signed} end"),
+        },
+    ] {
+        let safe = haki_dl::redact_progress_event(event);
+        let text = format!("{safe:?}");
+        assert!(text.contains(masked));
+        assert!(!text.contains("example") && !text.contains("sample"));
+        assert_eq!(haki_dl::redact_progress_event(safe.clone()), safe);
+    }
     for (kid, detail) in [(Some(OTHER), OTHER), (None, "no KID")] {
         events.clear();
         assert!(

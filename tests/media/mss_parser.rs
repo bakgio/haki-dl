@@ -125,6 +125,32 @@ fn mss_negative_repeat_expands_to_manifest_duration() -> Result<(), Box<dyn Erro
             .as_deref(),
         Some("40000000")
     );
+    for chunks in [
+        r#"<c d="10000000" r="2"/><c t="20000000" d="10000000" r="-1"/>"#,
+        r#"<c d="10000000" r="-1"/><c t="30000000" d="10000000" r="2"/>"#,
+    ] {
+        let shifted = manifest.replace(r#"<c t="0" d="10000000" r="-1"/>"#, chunks);
+        let variant = MssParser::new().parse(
+            &shifted,
+            "http://media.example/path/stream.ism/Manifest",
+            &ParserConfig::default(),
+        )?;
+        assert_eq!(variant.streams[0].playlist.as_ref(), Some(playlist));
+    }
+    for bad in [
+        manifest.replace("TimeScale=\"10000000\"", "TimeScale=\"0\""),
+        manifest.replace("r=\"-1\"", "r=\"300000\""),
+    ] {
+        assert!(
+            MssParser::new()
+                .parse(
+                    &bad,
+                    "http://media.example/Manifest",
+                    &ParserConfig::default()
+                )
+                .is_err()
+        );
+    }
     Ok(())
 }
 

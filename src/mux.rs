@@ -290,19 +290,19 @@ pub fn merge_extension(format: MergeOutputFormat) -> &'static str {
     }
 }
 
-/// Combines files by byte concatenation, copying a single input directly.
+/// Combines files in order, publishing the result only if the destination is free.
 pub async fn combine_files(files: &[PathBuf], output_path: &Path) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    if let Some(parent) = output_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    if files.len() == 1 {
-        tokio::fs::copy(&files[0], output_path).await?;
-        return Ok(());
-    }
-    let mut output = tokio::fs::File::create(output_path).await?;
+    use tokio::io::AsyncWriteExt;
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    tokio::fs::create_dir_all(parent).await?;
+    let staging = crate::file_path::staging(parent).await?;
+    let mut output = tokio::fs::File::create(&staging).await?;
     for path in files {
         if path.as_os_str().is_empty() {
             continue;
@@ -310,7 +310,9 @@ pub async fn combine_files(files: &[PathBuf], output_path: &Path) -> Result<()> 
         let mut input = tokio::fs::File::open(path).await?;
         tokio::io::copy(&mut input, &mut output).await?;
     }
-    Ok(())
+    output.flush().await?;
+    drop(output);
+    Ok(crate::file_path::publish(staging, output_path).await?)
 }
 
 /// Partially combines large file lists into grouped temporary TS files and deletes grouped inputs.
@@ -328,13 +330,19 @@ pub async fn partial_combine_files(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
             continue;
         }
         let output = parent.join(format!("T{index:04}.ts"));
-        combine_files(chunk, &output).await?;
-        for path in chunk {
-            if tokio::fs::try_exists(path).await? {
-                tokio::fs::remove_file(path).await?;
+        if let Err(error) = combine_files(chunk, &output).await {
+            // No inputs have been retired yet. Roll back only our own groups.
+            for path in new_files {
+                let _ = tokio::fs::remove_file(path).await;
             }
+            return Err(error);
         }
         new_files.push(output);
+    }
+    for path in files {
+        if tokio::fs::try_exists(path).await? {
+            tokio::fs::remove_file(path).await?;
+        }
     }
     Ok(new_files)
 }

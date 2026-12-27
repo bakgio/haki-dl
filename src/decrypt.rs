@@ -160,7 +160,17 @@ pub async fn decrypt_hls_segment_file(
     iv: Option<&[u8]>,
 ) -> Result<()> {
     let encrypted = tokio::fs::read(path).await?;
-    let decrypted = decrypt_hls_segment_bytes(method, &encrypted, key, iv)?;
+    let decrypted = if encrypted.len() < 64 * 1024 {
+        decrypt_hls_segment_bytes(method, &encrypted, key, iv)?
+    } else {
+        let key = key.map(<[u8]>::to_vec);
+        let iv = iv.map(<[u8]>::to_vec);
+        tokio::task::spawn_blocking(move || {
+            decrypt_hls_segment_bytes(method, &encrypted, key.as_deref(), iv.as_deref())
+        })
+        .await
+        .map_err(|_| Error::decrypt("segment processing interrupted"))??
+    };
     tokio::fs::write(path, decrypted).await?;
     Ok(())
 }
@@ -407,13 +417,28 @@ pub fn plan_external_decrypt(
 /// Redacts keys and common signed URL query values from diagnostics.
 pub fn redact_secrets(input: &str) -> String {
     let mut output = input.to_string();
-    for marker in ["key=", "decryption_key ", "--key "] {
-        output = redact_after_marker(&output, marker);
-    }
-    for query in ["token=", "signature=", "sig=", "Policy=", "Key-Pair-Id="] {
-        output = redact_query_value(&output, query);
-    }
+    redact_in_place(&mut output);
     output
+}
+
+pub(crate) fn redact_in_place(text: &mut String) {
+    for marker in ["key=", "decryption_key ", "--key "] {
+        if text.contains(marker) {
+            *text = redact_after_marker(text, marker);
+        }
+    }
+    for query in [
+        "token=",
+        "signature=",
+        "sig=",
+        "hmac=",
+        "Policy=",
+        "Key-Pair-Id=",
+    ] {
+        if text.contains(query) {
+            *text = redact_query_value(text, query);
+        }
+    }
 }
 
 fn scan_boxes(data: &[u8], info: &mut Mp4ProtectionInfo) {
@@ -573,7 +598,9 @@ fn redact_query_value(input: &str, marker: &str) -> String {
         output.push_str(marker);
         output.push_str("<redacted>");
         let tail = rest.get(index + marker.len()..).unwrap_or_default();
-        let end = tail.find('&').unwrap_or(tail.len());
+        let end = tail
+            .find(|c: char| c == '&' || c.is_whitespace() || c == '"')
+            .unwrap_or(tail.len());
         rest = tail.get(end..).unwrap_or_default();
     }
     output.push_str(rest);

@@ -34,6 +34,8 @@ const VALUE_OPTIONS: &[&str] = &[
     "--mux-after-done",
     "--live-record-limit",
     "--live-wait-time",
+    "--live-idle-timeout",
+    "--live-catchup",
     "--vod-drop-parts",
     "--live-take-count",
     "--task-start-at",
@@ -107,6 +109,19 @@ fn build_args(data: &[u8]) -> Vec<String> {
 }
 
 fn value_token(bytes: &[u8]) -> String {
+    if let Some(tag @ 240..=255) = bytes.get(1) {
+        let edges = [
+            "1e20",
+            "NaN",
+            "-1",
+            "0",
+            "inf",
+            "0.1K",
+            "1e-40",
+            "18446744073709551616",
+        ];
+        return edges[usize::from(*tag) % edges.len()].to_owned();
+    }
     let mut value = String::new();
     for byte in bytes.iter().skip(1).take(4) {
         let ch = match byte {

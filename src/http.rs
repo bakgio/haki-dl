@@ -185,17 +185,19 @@ impl DefaultHttpClient {
                 if redirected != current_url {
                     redirect_headers(&mut headers, &current_url, &redirected, &mut redirects)?;
                     debug_logs.push(format_response_headers(response.headers()));
-                    debug_logs.push(format!("Fetch: {redirected}"));
+                    debug_logs.push(format!(
+                        "Fetch: {}",
+                        crate::decrypt::redact_secrets(&redirected)
+                    ));
                     debug_logs.push(format_source_http_request_headers(&headers));
                     current_url = redirected;
-                    let _ = response.bytes().await;
                     continue;
                 }
             }
             if !(200..=299).contains(&status) {
-                let _ = response.bytes().await;
                 return Err(Error::http(format!(
-                    "HTTP status {status} for {current_url}"
+                    "HTTP status {status} for {}",
+                    crate::decrypt::redact_secrets(&current_url)
                 )));
             }
             let headers = response_headers(response.headers());
@@ -204,7 +206,7 @@ impl DefaultHttpClient {
                 .await
                 .map_err(|error| Error::http(self.redact_error(error.to_string())))?
                 .to_vec();
-            let body = decode_content_body(body, &headers)?;
+            let body = decode_content_body(body, &headers, None).await?;
             return Ok(HttpResponse {
                 status,
                 final_url: current_url,
@@ -242,17 +244,19 @@ impl DefaultHttpClient {
                 if redirected != current_url {
                     redirect_headers(&mut headers, &current_url, &redirected, &mut redirects)?;
                     debug_logs.push(format_response_headers(response.headers()));
-                    debug_logs.push(format!("Fetch: {redirected}"));
+                    debug_logs.push(format!(
+                        "Fetch: {}",
+                        crate::decrypt::redact_secrets(&redirected)
+                    ));
                     debug_logs.push(format_source_http_request_headers(&headers));
                     current_url = redirected;
-                    let _ = response.bytes().await;
                     continue;
                 }
             }
             if !(200..=299).contains(&status) {
-                let _ = response.bytes().await;
                 return Err(Error::http(format!(
-                    "HTTP status {status} for {current_url}"
+                    "HTTP status {status} for {}",
+                    crate::decrypt::redact_secrets(&current_url)
                 )));
             }
             let mut response = response;
@@ -264,7 +268,12 @@ impl DefaultHttpClient {
                 prefix: Vec::new(),
             };
             let headers = response_headers;
-            let body = decode_content_body(body, &headers)?;
+            let body = decode_content_body(
+                body,
+                &headers,
+                Some(crate::ResourceLimits::default().max_manifest_bytes),
+            )
+            .await?;
             return Ok((
                 HttpResponse {
                     status,
@@ -353,6 +362,7 @@ impl DefaultHttpClient {
     }
 
     fn redact_error(&self, message: String) -> String {
+        let message = crate::decrypt::redact_secrets(&message);
         match &self.proxy_mode {
             ProxyMode::Custom(proxy) => redact_proxy_error_message(proxy, &message),
             ProxyMode::System | ProxyMode::Disabled => message,
@@ -542,7 +552,7 @@ fn format_response_headers(headers: &HeaderMap) -> String {
             text.push('\n');
         }
     }
-    text.trim_end().to_string()
+    crate::decrypt::redact_secrets(text.trim_end())
 }
 
 fn format_source_http_request_headers(headers: &BTreeMap<String, String>) -> String {
@@ -560,28 +570,40 @@ fn format_source_http_request_headers(headers: &BTreeMap<String, String>) -> Str
             }
         )
     }));
-    lines.join("\n")
+    crate::decrypt::redact_secrets(&lines.join("\n"))
 }
 
-fn decode_content_body(body: Vec<u8>, headers: &BTreeMap<String, String>) -> Result<Vec<u8>> {
-    let Some(encoding) = headers.get("content-encoding") else {
+async fn decode_content_body(
+    body: Vec<u8>,
+    headers: &BTreeMap<String, String>,
+    limit: Option<usize>,
+) -> Result<Vec<u8>> {
+    let Some(encoding) = headers.get("content-encoding").cloned() else {
         return Ok(body);
     };
+    tokio::task::spawn_blocking(move || decode_layers(body, &encoding, limit))
+        .await
+        .map_err(|_| Error::http("response decoding interrupted"))?
+}
+
+fn decode_layers(body: Vec<u8>, encoding: &str, limit: Option<usize>) -> Result<Vec<u8>> {
     let mut decoded = body;
     for value in encoding
         .split(',')
         .map(|value| value.trim().to_ascii_lowercase())
+        .rev()
     {
         decoded = match value.as_str() {
             "" | "identity" => decoded,
             "gzip" if decoded.starts_with(&[0x1f, 0x8b]) => {
-                decode_with(GzDecoder::new(&decoded[..]))?
+                decode_with(GzDecoder::new(&decoded[..]), limit)?
             }
             "gzip" => decoded,
-            "deflate" => decode_deflate(decoded)?,
-            "br" => match decode_with(Decompressor::new(&decoded[..], 4096)) {
-                Ok(decoded_body) => decoded_body,
-                Err(_) => decoded,
+            "deflate" => decode_deflate(decoded, limit)?,
+            "br" => match decode_with(Decompressor::new(&decoded[..], 4096), limit) {
+                Ok(body) => body,
+                Err(Error::Io(_)) => decoded,
+                Err(e) => return Err(e),
             },
             _ => decoded,
         };
@@ -589,16 +611,24 @@ fn decode_content_body(body: Vec<u8>, headers: &BTreeMap<String, String>) -> Res
     Ok(decoded)
 }
 
-fn decode_deflate(body: Vec<u8>) -> Result<Vec<u8>> {
-    match decode_with(ZlibDecoder::new(&body[..])) {
-        Ok(decoded) => Ok(decoded),
-        Err(_) => decode_with(DeflateDecoder::new(&body[..])).or(Ok(body)),
+fn decode_deflate(body: Vec<u8>, limit: Option<usize>) -> Result<Vec<u8>> {
+    match decode_with(ZlibDecoder::new(&body[..]), limit) {
+        Err(Error::Io(_)) => match decode_with(DeflateDecoder::new(&body[..]), limit) {
+            Err(Error::Io(_)) => Ok(body),
+            result => result,
+        },
+        result => result,
     }
 }
 
-fn decode_with(mut reader: impl Read) -> Result<Vec<u8>> {
+fn decode_with(reader: impl Read, limit: Option<usize>) -> Result<Vec<u8>> {
     let mut decoded = Vec::new();
-    reader.read_to_end(&mut decoded)?;
+    reader
+        .take(limit.map_or(u64::MAX, |value| value as u64 + 1))
+        .read_to_end(&mut decoded)?;
+    if limit.is_some_and(|max| decoded.len() > max) {
+        return Err(Error::config("manifest exceeds configured size limit"));
+    }
     Ok(decoded)
 }
 
@@ -660,6 +690,10 @@ async fn read_source_probe_body(
         .await
         .map_err(|error| Error::http(transport.redact_error(error.to_string())))?
     {
+        crate::validate_manifest_size(
+            body.len().saturating_add(chunk.len()),
+            &crate::ResourceLimits::default(),
+        )?;
         body.extend_from_slice(&chunk);
     }
     Ok(body)

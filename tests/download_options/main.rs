@@ -128,6 +128,11 @@ async fn explicit_flags_override_file_defaults_and_preserve_quoted_paths() -> Re
 #[tokio::test]
 async fn invalid_options_and_conflicts_are_rejected_before_io() {
     for pair in [
+        ["--max-speed", "-1M"],
+        ["--max-speed", "bad2Mxyz"],
+        ["--http-request-timeout", "1e20"],
+        ["--thread-count", "0"],
+        ["--download-retry-count", "-2"],
         ["--live-idle-timeout", "0"],
         ["--live-catchup", "00:90:00"],
         ["--live-catchup", "00:00:00"],

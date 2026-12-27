@@ -48,13 +48,13 @@ pub(crate) fn check_response(
     response: &Response,
     start: Option<i64>,
     stop: Option<i64>,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let invalid = || Error::http("server returned a different byte range");
     if start.is_none() && stop.is_none() {
         return if response.status() == 206 {
             Err(invalid())
         } else {
-            Ok(())
+            Ok(None)
         };
     }
     let from = u64::try_from(start.unwrap_or(0)).map_err(|_| invalid())?;
@@ -66,11 +66,11 @@ pub(crate) fn check_response(
                     == Some(n)
             })
         {
-            return Ok(());
+            return Ok(response.content_length());
         }
         return Err(invalid());
     }
-    if response.headers().contains_key(header::CONTENT_RANGE) {
+    {
         let header = response
             .headers()
             .get(header::CONTENT_RANGE)
@@ -85,15 +85,18 @@ pub(crate) fn check_response(
         if first.parse::<u64>().ok() != Some(from)
             || end < from
             || stop.is_some_and(|s| u64::try_from(s).ok() != Some(end))
-            || (total != "*" && total.parse::<u64>().map_or(true, |size| end >= size))
+            || (total != "*"
+                && total.parse::<u64>().map_or(true, |size| {
+                    end >= size || (stop.is_none() && end != size - 1)
+                }))
             || response
                 .content_length()
                 .is_some_and(|len| (end - from).checked_add(1) != Some(len))
         {
             return Err(invalid());
         }
+        Ok(Some((end - from).checked_add(1).ok_or_else(invalid)?))
     }
-    Ok(())
 }
 
 fn strong_tag(response: &Response) -> Option<&str> {
@@ -113,9 +116,9 @@ impl Transfer {
         target: &Path,
         resumable: bool,
     ) -> Result<(Self, Response)> {
-        let target = crate::file_path::for_persistence(target)?;
+        let target = crate::file_path::absolute(target).await?;
         let dir = target.parent().unwrap_or_else(|| Path::new("."));
-        let file = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
+        let file = crate::file_path::staging(dir).await?;
         let mut transfer = Self {
             file: Some(file),
             checkpoint: None,
@@ -162,7 +165,7 @@ impl Transfer {
                 } else {
                     // Claim only our matching checkpoint. A restarted transfer must
                     // never append to an unverified prefix or leave a stale copy.
-                    let old = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
+                    let old = crate::file_path::staging(dir).await?;
                     let _ = tokio::fs::rename(&saved, &old).await;
                 }
             }
@@ -177,13 +180,12 @@ impl Transfer {
             .ok_or_else(|| Error::http("transfer already finished"))
     }
 
-    pub fn finish(mut self, dest: &Path) -> Result<()> {
+    pub async fn finish(mut self, dest: &Path) -> Result<()> {
         let file = self
             .file
             .take()
             .ok_or_else(|| Error::http("transfer already finished"))?;
-        file.persist_noclobber(crate::file_path::for_persistence(dest)?)
-            .map_err(|e| Error::Io(e.error))
+        Ok(crate::file_path::publish(file, dest).await?)
     }
 }
 

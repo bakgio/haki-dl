@@ -364,8 +364,8 @@ impl ConsoleRenderer {
                 total_segments: None,
             });
         snapshot.started = true;
-        snapshot.downloaded_bytes = progress.downloaded_bytes;
         if snapshot.total_segments == Some(1) {
+            snapshot.downloaded_bytes = progress.downloaded_bytes;
             snapshot.total_bytes = progress.total_bytes;
         }
         snapshot.bytes_per_second = progress.bytes_per_second;

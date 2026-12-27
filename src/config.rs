@@ -434,7 +434,8 @@ pub struct DownloadOptions {
     pub custom_hls_key: Option<Vec<u8>>,
     pub custom_hls_iv: Option<Vec<u8>>,
     pub allow_hls_multi_ext_map: bool,
-    /// Maximum concurrent segment workers per stream.
+    /// Maximum concurrent segment workers per stream. Use `-1` for all
+    /// available slots. The scheduler caps parallelism at 128 per stream.
     pub thread_count: i32,
     /// Segment retry count.
     pub download_retry_count: i32,
@@ -442,6 +443,7 @@ pub struct DownloadOptions {
     pub http_request_timeout: Duration,
     /// Keep a manually chosen request timeout even when it equals the default.
     pub http_request_timeout_explicit: bool,
+    /// Per-stream speed limit in bytes per second. Zero disables throttling.
     pub max_speed: Option<u64>,
     pub auto_select: bool,
     /// Download selected streams concurrently.
@@ -591,6 +593,18 @@ impl Default for DownloadOptions {
 impl DownloadOptions {
     /// Validate options shared by the library, RPC and CLI before starting I/O.
     pub fn validate(&self) -> Result<()> {
+        if self.thread_count < -1 || self.thread_count == 0 {
+            return Err(Error::config("--thread-count must be positive or -1"));
+        }
+        if self.download_retry_count < 0 {
+            return Err(Error::config("--download-retry-count cannot be negative"));
+        }
+        if self.http_request_timeout.is_zero() {
+            return Err(Error::config("--http-request-timeout must be positive"));
+        }
+        if !self.mux_imports.is_empty() && self.mux_after_done.is_none() {
+            return Err(Error::config("--mux-import requires --mux-after-done"));
+        }
         if self.live_idle_timeout.is_some_and(|v| v.is_zero()) {
             return Err(Error::config("live idle timeout must be positive"));
         }
@@ -619,6 +633,28 @@ impl DownloadOptions {
         }
         Ok(())
     }
+}
+
+pub(crate) fn speed_limit(value: &str, allow_gib: bool) -> Result<u64> {
+    let invalid = || Error::config("expected a nonnegative speed with a K or M suffix");
+    let (number, unit) = value
+        .trim()
+        .split_at_checked(value.trim().len().saturating_sub(1))
+        .ok_or_else(invalid)?;
+    let scale = match unit.to_ascii_uppercase().as_str() {
+        "K" => 1024.,
+        "M" => 1024. * 1024.,
+        "G" if allow_gib => 1024. * 1024. * 1024.,
+        _ => return Err(invalid()),
+    };
+    if !number.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+        return Err(invalid());
+    }
+    let bytes = number.parse::<f64>().map_err(|_| invalid())? * scale;
+    if !bytes.is_finite() || bytes >= u64::MAX as f64 {
+        return Err(invalid());
+    }
+    Ok(bytes as u64)
 }
 
 const fn fallback_thread_count() -> i32 {

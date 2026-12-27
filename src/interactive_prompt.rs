@@ -65,6 +65,7 @@ pub(crate) fn select_streams(
     streams: &[Stream],
     default_indexes: &[usize],
     options: &DownloadOptions,
+    token: &crate::CancellationToken,
 ) -> Result<Vec<usize>> {
     let entries = prompt_entries(streams);
     if entries.is_empty() {
@@ -92,6 +93,10 @@ pub(crate) fn select_streams(
     loop {
         draw_prompt(&mut output, &state, previous_lines, ansi)?;
         previous_lines = prompt_line_count(&state);
+        while !crossterm::event::poll(std::time::Duration::from_millis(100))? {
+            token.check()?;
+        }
+        token.check()?;
         match read()? {
             Event::Key(event) if event.kind == KeyEventKind::Press => match event.code {
                 KeyCode::Up => state.move_up(),

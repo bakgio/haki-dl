@@ -80,6 +80,11 @@ impl MssParser {
             10_000_000,
         )?;
         let duration = parse_optional_i64(attr(root, "Duration"), "Smooth Streaming Duration", 0)?;
+        if timescale <= 0 || duration < 0 {
+            return Err(Error::protocol(
+                "invalid Smooth Streaming timescale or duration",
+            ));
+        }
         let is_live = match attr(root, "IsLive") {
             Some(value) => parse_bool(value)?,
             None => false,
@@ -341,34 +346,42 @@ impl MssParser {
         let mut current_time = 0_i64;
         let mut segment_index = 0_i64;
         let timescale = f64::from(root_timescale);
-        for chunk in children(stream_index, "c") {
+        let mut chunks = children(stream_index, "c").peekable();
+        let limit = crate::ResourceLimits::default().max_segments_per_stream as i64;
+        while let Some(chunk) = chunks.next() {
             if let Some(value) = attr(chunk, "t") {
                 let start = parse_i64(value, "Smooth Streaming chunk t")?;
                 current_time = start;
             }
             let duration = parse_optional_i64(attr(chunk, "d"), "Smooth Streaming chunk d", 0)?;
             let repeat = parse_optional_i64(attr(chunk, "r"), "Smooth Streaming chunk r", 0)?;
-            let repeat = if repeat > 0 { repeat - 1 } else { repeat };
-            self.push_chunk_segment(
-                stream,
-                base_url,
-                pattern,
-                bitrate,
-                current_time,
-                duration,
-                timescale,
-                segment_index,
-            )?;
-            segment_index += 1;
-            let repeat = if repeat < 0 && duration != 0 {
-                ((root_duration as f64 / duration as f64).ceil() as i64 - 1).max(0)
-            } else if repeat < 0 {
-                0
+            let invalid = || Error::protocol("invalid Smooth Streaming chunk timeline");
+            if duration <= 0 || current_time < 0 {
+                return Err(invalid());
+            }
+            let count = if repeat < 0 {
+                let end = chunks
+                    .peek()
+                    .and_then(|next| attr(*next, "t"))
+                    .map(|t| parse_i64(t, "Smooth Streaming chunk t"))
+                    .transpose()?
+                    .unwrap_or(root_duration);
+                if end == 0 {
+                    1
+                } else {
+                    let span = end
+                        .checked_sub(current_time)
+                        .filter(|v| *v > 0)
+                        .ok_or_else(invalid)?;
+                    (span - 1) / duration + 1
+                }
             } else {
-                repeat
+                repeat.max(1)
             };
-            for _ in 0..repeat {
-                current_time += duration;
+            if count > limit - segment_index {
+                return Err(Error::protocol("too many Smooth Streaming chunks"));
+            }
+            for _ in 0..count {
                 self.push_chunk_segment(
                     stream,
                     base_url,
@@ -380,8 +393,8 @@ impl MssParser {
                     segment_index,
                 )?;
                 segment_index += 1;
+                current_time = current_time.checked_add(duration).ok_or_else(invalid)?;
             }
-            current_time += duration;
         }
         Ok(())
     }

@@ -49,7 +49,23 @@ async fn transfer(cancel: bool) -> Result<()> {
             }
             Ok(())
         }));
-    let result = DownloadClient::new().prepare(request)?.start().await;
+    use haki_dl::SessionState;
+    let session = DownloadClient::new().prepare(request)?;
+    let state = session.subscribe();
+    assert_eq!(*state.borrow(), SessionState::Planned);
+    let result = if cancel {
+        session.run().await.map(|()| vec![])
+    } else {
+        session.start().await
+    };
+    assert_eq!(
+        *state.borrow(),
+        if cancel {
+            SessionState::Cancelled
+        } else {
+            SessionState::Finished
+        }
+    );
     server
         .await
         .map_err(|_| Error::http("loopback server failed"))??;
@@ -411,6 +427,66 @@ async fn cleanup_preserves_preexisting_and_concurrently_created_files() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn ranged_segments_require_the_declared_extent_before_publication() -> Result<()> {
+    use haki_dl::{MediaSegment, SegmentDownloader, SpeedState};
+    use std::sync::{Arc, Mutex};
+    let temp = tempfile::tempdir()?;
+    let speed = Arc::new(Mutex::new(SpeedState::default()));
+    let output = temp.path().join("part.ts.tmp");
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let segment = MediaSegment {
+        url: format!("http://{}/seg", listener.local_addr()?),
+        start_range: Some(2),
+        expected_length: Some(3),
+        ..Default::default()
+    };
+    for (header, bytes, valid) in [
+        ("", "abc", false),
+        ("bytes 2-4/5", "ab", false),
+        ("bytes 2-4/5", "abcd", false),
+        ("bytes 2-4/5", "abc", true),
+    ] {
+        let serve = async {
+            let (mut socket, request) = accept(&listener).await?;
+            assert!(request.contains("range: bytes=2-4"));
+            let range = if header.is_empty() {
+                String::new()
+            } else {
+                format!("Content-Range: {header}\r\n")
+            };
+            socket.write_all(format!("HTTP/1.1 206 Partial Content\r\n{range}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{bytes}\r\n0\r\n\r\n",bytes.len()).as_bytes()).await
+        };
+        let mut events = vec![];
+        let fetch = async {
+            SegmentDownloader::new()
+                .download_segment(
+                    &segment,
+                    &output,
+                    &speed,
+                    &Default::default(),
+                    &local_options(temp.path())?,
+                    &mut events,
+                    "video",
+                )
+                .await
+        };
+        let (served, result) = tokio::join!(serve, fetch);
+        served?;
+        assert_eq!(result.is_ok(), valid);
+        assert_eq!(temp.path().join("part.ts").exists(), valid);
+        assert_eq!(
+            speed
+                .lock()
+                .map_err(|_| Error::config("speed lock"))?
+                .total_downloaded(),
+            if valid { 3 } else { 0 }
+        );
+    }
+    assert_eq!(std::fs::read(temp.path().join("part.ts"))?, b"abc");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_segments_preserve_callback_order_in_session_results() -> Result<()> {
     use std::sync::{Arc, Mutex};
@@ -464,6 +540,19 @@ async fn parallel_segments_preserve_callback_order_in_session_results() -> Resul
         16
     );
     assert_eq!(recorded.len(), events.len());
+    let bytes = events
+        .iter()
+        .filter_map(|event| match event {
+            ProgressEvent::SegmentProgress(p) => Some((p.downloaded_bytes, p.total_bytes)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(bytes, vec![(1, Some(1)); 16]);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e,ProgressEvent::AggregateProgress(p) if p.downloaded_bytes==16))
+    );
     for (delivered, returned) in recorded.iter().zip(&events) {
         assert_eq!(delivered, returned);
     }

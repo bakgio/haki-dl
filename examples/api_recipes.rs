@@ -56,7 +56,21 @@ async fn main() -> haki_dl::Result<()> {
         );
     }
 
-    token.cancel();
+    // A caller that only needs the outcome can use run() and a state receiver.
+    let request = cancellable_live_request(&hls_input, workspace_path, token.clone())
+        .with_progress_callback(haki_dl::ProgressCallback::new(move |event| {
+            if matches!(event, ProgressEvent::PlanningStarted) {
+                token.cancel();
+            }
+            Ok(())
+        }));
+    let session = DownloadClient::new().prepare(request)?;
+    let state = session.subscribe();
+    match session.run().await {
+        Err(haki_dl::Error::UserCancelled) => println!("recording state={:?}", *state.borrow()),
+        Err(error) => return Err(error),
+        Ok(()) => return Err(haki_dl::Error::config("expected recording cancellation")),
+    }
     Ok(())
 }
 

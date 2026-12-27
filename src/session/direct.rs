@@ -115,7 +115,7 @@ pub(super) async fn transfer(
             };
             record_direct_to_file(reader, request, live, stream, &staging, events, emitted).await?;
             request.cancellation_token.check()?;
-            staging.finish(output_path)
+            staging.finish(output_path).await
         };
         match request.cancellation_token.until_cancelled(attempt).await? {
             Err(Error::Http { .. }) if !live && retries < request.options.download_retry_count => {

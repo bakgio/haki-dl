@@ -118,6 +118,14 @@ impl DownloadRequest {
         self.progress_callback = Some(progress_callback);
         self
     }
+
+    /// Delivers progress to a synchronous sink in the same order as the session history.
+    pub fn with_progress_sink(
+        self,
+        sink: impl crate::traits::ProgressSink + Send + Sync + 'static,
+    ) -> Self {
+        self.with_progress_callback(ProgressCallback::new(move |event| sink.emit(event.clone())))
+    }
 }
 
 /// Live-recording API entry point.
@@ -140,5 +148,10 @@ impl LiveRecorder {
     /// Starts the live recording session through the same async API pipeline as normal downloads.
     pub async fn start(self) -> Result<Vec<ProgressEvent>> {
         Box::pin(DownloadClient::new().prepare(self.request)?.start()).await
+    }
+
+    /// Records without storing an unbounded progress history.
+    pub async fn run(self) -> Result<()> {
+        DownloadClient::new().prepare(self.request)?.run().await
     }
 }

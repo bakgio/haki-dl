@@ -56,13 +56,16 @@ pub(crate) async fn probe_input(binary: &Path, file: &Path) -> Result<Vec<MediaI
 }
 
 pub(crate) async fn supports_dolby_vision(binary: &Path) -> bool {
-    let output = tokio::process::Command::new(binary)
-        .arg("-version")
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .output()
-        .await;
-    let Ok(output) = output else {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new(binary)
+            .arg("-version")
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await;
+    let Ok(Ok(output)) = output else {
         return false;
     };
     output.status.success()
@@ -74,26 +77,24 @@ pub(crate) async fn supports_dolby_vision(binary: &Path) -> bool {
 }
 
 fn parse_ffmpeg_media_infos(output: &str) -> Result<Vec<MediaInfo>> {
-    let stream_re = regex::Regex::new(r"^\s*Stream #.*")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let id_re = regex::Regex::new(r"#0:\d+(\[0x\w+?\])")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let type_re = regex::Regex::new(r": (\w+): (.*)")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let base_re = regex::Regex::new(r"(.*?)(,|$)")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let replace_re =
-        regex::Regex::new(r" / 0x\w+").map_err(|error| Error::compatibility(error.to_string()))?;
-    let resolution_re = regex::Regex::new(r"\d{2,}x\d+")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let bitrate_re =
-        regex::Regex::new(r"\d+ kb/s").map_err(|error| Error::compatibility(error.to_string()))?;
-    let fps_re = regex::Regex::new(r"(\d+(\.\d+)?) fps")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let dovi_re = regex::Regex::new(r"DOVI configuration record.*?profile:\s*(\d+)")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
-    let start_re = regex::Regex::new(r"Duration.*?start: (-?\d+(?:\.\d+)?)")
-        .map_err(|error| Error::compatibility(error.to_string()))?;
+    macro_rules! pattern {
+        ($text:literal) => {{
+            static RE: std::sync::LazyLock<std::result::Result<regex::Regex, regex::Error>> =
+                std::sync::LazyLock::new(|| regex::Regex::new($text));
+            RE.as_ref()
+                .map_err(|e| Error::compatibility(e.to_string()))?
+        }};
+    }
+    let stream_re = pattern!(r"^\s*Stream #.*");
+    let id_re = pattern!(r"#0:\d+(\[0x\w+?\])");
+    let type_re = pattern!(r": (\w+): (.*)");
+    let base_re = pattern!(r"(.*?)(,|$)");
+    let replace_re = pattern!(r" / 0x\w+");
+    let resolution_re = pattern!(r"\d{2,}x\d+");
+    let bitrate_re = pattern!(r"\d+ kb/s");
+    let fps_re = pattern!(r"(\d+(\.\d+)?) fps");
+    let dovi_re = pattern!(r"DOVI configuration record.*?profile:\s*(\d+)");
+    let start_re = pattern!(r"Duration.*?start: (-?\d+(?:\.\d+)?)");
     let start_time_millis = start_re
         .captures(output)
         .and_then(|captures| captures.get(1))

@@ -11,10 +11,9 @@ pub(super) async fn reserve(preferred: &Path) -> Result<PathBuf> {
     fs::create_dir_all(parent).await?;
     match fs::create_dir(preferred).await {
         Ok(()) => Ok(preferred.to_owned()),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(tempfile::Builder::new()
-            .prefix("haki-dl-")
-            .tempdir_in(parent)?
-            .keep()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            Ok(crate::file_path::directory(parent).await?.keep())
+        }
         Err(e) => Err(e.into()),
     }
 }

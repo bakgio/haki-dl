@@ -623,12 +623,8 @@ pub async fn write_image_pngs(
 }
 
 fn parse_vtt_cue(time_line: &str, payload: &str) -> Result<SubtitleCue> {
-    let split = Regex::new(r"\s+").map_err(|error| Error::subtitle(error.to_string()))?;
     let normalized = time_line.replace("-->", " ");
-    let parts = split
-        .split(&normalized)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
+    let parts = normalized.split_whitespace().collect::<Vec<_>>();
     if parts.len() < 2 {
         return Err(Error::subtitle("invalid WebVTT cue timeline"));
     }
@@ -649,8 +645,11 @@ fn remove_zero_width_spaces(text: &str) -> String {
 }
 
 fn remove_vtt_class_tags(text: &str) -> Result<String> {
-    let regex =
-        Regex::new(r"(?s)<c\..*?>(.*?)</c>").map_err(|error| Error::subtitle(error.to_string()))?;
+    static CLASS: std::sync::LazyLock<std::result::Result<Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?s)<c\..*?>(.*?)</c>"));
+    let regex = CLASS
+        .as_ref()
+        .map_err(|error| Error::subtitle(error.to_string()))?;
     if !regex.is_match(text) {
         return Ok(text.to_string());
     }

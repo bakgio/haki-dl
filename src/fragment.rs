@@ -463,9 +463,7 @@ pub(crate) async fn combine(files: &[PathBuf], output: &Path, edits: &[Edit]) ->
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     tokio::fs::create_dir_all(parent).await?;
-    let output = crate::file_path::for_persistence(output)?;
-    let staging =
-        tempfile::NamedTempFile::new_in(output.parent().unwrap_or(parent))?.into_temp_path();
+    let staging = crate::file_path::staging(parent).await?;
     let mut dst = tokio::fs::File::create(&staging).await?;
     for (path, edit) in files.iter().zip(edits) {
         let mut src = tokio::fs::File::open(path).await?;
@@ -486,5 +484,5 @@ pub(crate) async fn combine(files: &[PathBuf], output: &Path, edits: &[Edit]) ->
     }
     dst.flush().await?;
     drop(dst);
-    staging.persist_noclobber(output).map_err(|e| e.error)
+    crate::file_path::publish(staging, output).await
 }

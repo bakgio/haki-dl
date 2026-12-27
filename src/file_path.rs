@@ -15,3 +15,31 @@ pub(crate) fn for_persistence(path: &Path) -> io::Result<PathBuf> {
     }
     Ok(path.to_owned())
 }
+
+/// Native path resolution can touch remote volumes on Windows.
+pub(crate) async fn absolute(path: &Path) -> io::Result<PathBuf> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || for_persistence(&path)).await?
+}
+
+pub(crate) async fn staging(dir: &Path) -> io::Result<tempfile::TempPath> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        tempfile::NamedTempFile::new_in(dir).map(|f| f.into_temp_path())
+    })
+    .await?
+}
+
+pub(crate) async fn directory(dir: &Path) -> io::Result<tempfile::TempDir> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || tempfile::tempdir_in(dir)).await?
+}
+
+pub(crate) async fn publish(file: tempfile::TempPath, dest: &Path) -> io::Result<()> {
+    let dest = dest.to_owned();
+    tokio::task::spawn_blocking(move || {
+        file.persist_noclobber(for_persistence(&dest)?)
+            .map_err(|e| e.error)
+    })
+    .await?
+}

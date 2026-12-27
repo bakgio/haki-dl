@@ -433,6 +433,7 @@ impl HlsParser {
         let mut section_id = 0usize;
         let mut current_init = None;
         let mut current_segments: Vec<MediaSegment> = Vec::new();
+        let mut segment_count = 0usize;
         let mut pending_segment = MediaSegment::default();
         let mut expect_segment = false;
         let mut is_endlist = false;
@@ -575,6 +576,10 @@ impl HlsParser {
                     );
                 }
                 provider_ad_removed = false;
+                segment_count += 1;
+                if segment_count > crate::ResourceLimits::default().max_segments_per_stream {
+                    return Err(Error::protocol("HLS playlist exceeds the segment limit"));
+                }
                 current_segments.push(pending_segment);
                 pending_segment = MediaSegment::default();
                 expect_segment = false;

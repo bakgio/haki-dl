@@ -233,7 +233,7 @@ pub async fn initialize_log_file(
     text.push('\n');
     if let Some(command_line) = command_line {
         text.push_str("Task CommandLine: ");
-        text.push_str(command_line);
+        text.push_str(&redact_secrets(command_line));
         text.push('\n');
     }
     text.push('\n');
@@ -252,8 +252,9 @@ pub async fn append_log_file(plan: &LogFilePlan, line: &str) -> Result<()> {
         .append(true)
         .open(path)
         .await?;
-    file.write_all(line.as_bytes()).await?;
-    file.write_all(b"\n").await?;
+    file.write_all(format!("{}\n", redact_secrets(line)).as_bytes())
+        .await?;
+    file.flush().await?;
     Ok(())
 }
 
@@ -333,49 +334,52 @@ pub fn format_duration(duration: Duration) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
-/// Redacts secrets from warning and progress diagnostic text.
-pub fn redact_progress_event(event: ProgressEvent) -> ProgressEvent {
-    match event {
-        ProgressEvent::Log { level, message } => ProgressEvent::Log {
-            level,
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::ExtraLog { message } => ProgressEvent::ExtraLog {
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::MediaInfo { stream_id, lines } => ProgressEvent::MediaInfo {
-            stream_id,
-            lines: lines
-                .into_iter()
-                .map(|line| redact_secrets(&line))
-                .collect(),
-        },
-        ProgressEvent::Warning { message } => ProgressEvent::Warning {
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::DecryptProgress { stream_id, message } => ProgressEvent::DecryptProgress {
-            stream_id,
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::MergeProgress { stream_id, message } => ProgressEvent::MergeProgress {
-            stream_id,
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::SubtitleProgress { stream_id, message } => ProgressEvent::SubtitleProgress {
-            stream_id,
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::MuxProgress { message } => ProgressEvent::MuxProgress {
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::ExternalToolOutput { message } => ProgressEvent::ExternalToolOutput {
-            message: redact_secrets(&message),
-        },
-        ProgressEvent::ConsoleLine { message } => ProgressEvent::ConsoleLine {
-            message: redact_secrets(&message),
-        },
-        other => other,
+/// Redacts known secrets in diagnostic text, labels and URL-based stream identifiers.
+/// Artifact and cleanup paths remain usable by the caller.
+pub fn redact_progress_event(mut event: ProgressEvent) -> ProgressEvent {
+    use crate::decrypt::redact_in_place as mask;
+    use ProgressEvent::*;
+    match &mut event {
+        Log { message, .. }
+        | ExtraLog { message }
+        | Warning { message }
+        | MuxProgress { message }
+        | ExternalToolOutput { message }
+        | ConsoleLine { message } => mask(message),
+        StreamSelected { stream_id }
+        | SegmentQueued { stream_id, .. }
+        | SegmentStarted { stream_id, .. }
+        | SegmentRetry { stream_id, .. }
+        | SegmentFinished { stream_id, .. } => mask(stream_id),
+        StreamProgress(p) => mask(&mut p.stream_id),
+        SegmentProgress(p) => mask(&mut p.stream_id),
+        StreamTaskCreated { stream_id, label } => {
+            mask(stream_id);
+            mask(label);
+        }
+        MediaInfo { stream_id, lines } => {
+            stream_id.iter_mut().chain(lines).for_each(mask);
+        }
+        DecryptProgress { stream_id, message }
+        | MergeProgress { stream_id, message }
+        | SubtitleProgress { stream_id, message } => {
+            stream_id.iter_mut().for_each(mask);
+            mask(message);
+        }
+        LiveRefresh {
+            stream_id, label, ..
+        } => stream_id.iter_mut().chain(label).for_each(mask),
+        LiveServiceInfo {
+            service_provider,
+            service_name,
+            ..
+        } => service_provider
+            .iter_mut()
+            .chain(service_name)
+            .for_each(mask),
+        _ => {}
     }
+    event
 }
 
 /// Summarizes events for callers that do not render terminal progress columns.

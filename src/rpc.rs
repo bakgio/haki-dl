@@ -148,7 +148,10 @@ impl RpcServer {
         };
         let app = rpc_router(Arc::new(state));
         if let Some(tls) = self.tls {
-            serve_tls_listener(listener, app, load_tls_config(&tls)?, shutdown_rx).await
+            let config = tokio::task::spawn_blocking(move || load_tls_config(&tls))
+                .await
+                .map_err(|_| Error::config("TLS configuration task failed"))??;
+            serve_tls_listener(listener, app, config, shutdown_rx).await
         } else {
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
@@ -514,6 +517,7 @@ impl RpcServerBuilder {
 #[derive(Clone, Debug)]
 pub struct RpcSessionManager {
     inner: Arc<RpcSessionInner>,
+    queue_config: RpcQueueConfig,
 }
 
 impl RpcSessionManager {
@@ -529,33 +533,16 @@ impl RpcSessionManager {
                 states: Mutex::new(BTreeMap::new()),
                 global_options: Mutex::new(RpcGlobalOptions::default()),
                 notifications,
-                queue_config: RpcQueueConfig::default(),
             }),
+            queue_config: RpcQueueConfig::default(),
         }
     }
 
     /// Returns a manager view with the supplied queue configuration.
     pub fn with_queue_config(&self, queue_config: RpcQueueConfig) -> Self {
         Self {
-            inner: Arc::new(RpcSessionInner {
-                next_gid: AtomicU64::new(self.inner.next_gid.load(Ordering::Relaxed)),
-                next_queue_position: AtomicU64::new(
-                    self.inner.next_queue_position.load(Ordering::Relaxed),
-                ),
-                session_id: self.inner.session_id.clone(),
-                states: Mutex::new(
-                    self.lock_states()
-                        .map(|states| states.clone())
-                        .unwrap_or_default(),
-                ),
-                global_options: Mutex::new(
-                    self.lock_global_options()
-                        .map(|options| options.clone())
-                        .unwrap_or_default(),
-                ),
-                notifications: self.inner.notifications.clone(),
-                queue_config,
-            }),
+            inner: self.inner.clone(),
+            queue_config,
         }
     }
 
@@ -609,14 +596,17 @@ impl RpcSessionManager {
             return Err(RpcError::invalid_params("input must not be empty"));
         }
 
+        if !self.queue_config.enabled || !self.queue_config.pause_new_downloads {
+            Self::require_runtime()?;
+        }
         let gid = self.next_gid();
         let cancellation_token = CancellationToken::new();
-        if !self.inner.queue_config.enabled {
+        if !self.queue_config.enabled {
             let gid_for_callback = gid.clone();
             let callback_manager = self.clone();
             let progress_callback = ProgressCallback::new(move |event| {
                 callback_manager
-                    .record_event(&gid_for_callback, event)
+                    .record_event(&gid_for_callback, 1, event)
                     .map_err(|error| Error::config(error.message))
             });
             let request = DownloadRequest::new(input.clone())
@@ -645,13 +635,13 @@ impl RpcSessionManager {
             let manager = self.clone();
             let gid_for_task = gid.clone();
             tokio::spawn(async move {
-                let result = Box::pin(session.start()).await;
+                let result = Box::pin(session.run()).await;
                 manager.finish_download(&gid_for_task, run_generation, result);
             });
             return Ok(gid);
         }
 
-        let status = if self.inner.queue_config.pause_new_downloads {
+        let status = if self.queue_config.pause_new_downloads {
             RpcDownloadStatus::Paused
         } else {
             RpcDownloadStatus::Waiting
@@ -885,6 +875,7 @@ impl RpcSessionManager {
 
     /// Resumes a paused queued download.
     pub fn unpause(&self, gid: &str) -> RpcCallResult<String> {
+        Self::require_runtime()?;
         let mut states = self.lock_states()?;
         let state = find_state_mut(&mut states, gid)?;
         match state.status {
@@ -934,6 +925,7 @@ impl RpcSessionManager {
 
     /// Resumes all paused queued downloads.
     pub fn unpause_all(&self) -> RpcCallResult<String> {
+        Self::require_runtime()?;
         let mut states = self.lock_states()?;
         for state in states.values_mut() {
             if state.status == RpcDownloadStatus::Paused {
@@ -1170,7 +1162,15 @@ impl RpcSessionManager {
         Ok(())
     }
 
+    fn require_runtime() -> RpcCallResult<()> {
+        tokio::runtime::Handle::try_current()
+            .map(drop)
+            .map_err(|_| RpcError::internal("starting a download requires a Tokio runtime"))
+    }
     fn start_waiting_downloads(&self) {
+        if Self::require_runtime().is_err() {
+            return;
+        }
         let Ok(starts) = self.dequeue_waiting_downloads() else {
             return;
         };
@@ -1185,8 +1185,10 @@ impl RpcSessionManager {
             .values()
             .filter(|state| state.status == RpcDownloadStatus::Active)
             .count();
-        let max_active = if self.inner.queue_config.enabled {
-            self.inner.queue_config.max_concurrent_downloads.max(1)
+        let max_active = if self.queue_config.enabled {
+            self.queue_config
+                .max_concurrent_downloads
+                .clamp(1, MAX_ACTIVE_DOWNLOADS)
         } else {
             MAX_ACTIVE_DOWNLOADS
         };
@@ -1209,6 +1211,10 @@ impl RpcSessionManager {
         for gid in gids {
             if let Some(state) = states.get_mut(&gid) {
                 state.status = RpcDownloadStatus::Active;
+                state.streams.clear();
+                state.completed_length = 0;
+                state.total_length = None;
+                state.download_speed = 0;
                 state.run_generation = state.run_generation.saturating_add(1);
                 state.updated_at_ms = now_ms();
                 starts.push(RpcQueuedStart::from_state(state));
@@ -1225,7 +1231,7 @@ impl RpcSessionManager {
             let callback_manager = manager.clone();
             let progress_callback = ProgressCallback::new(move |event| {
                 callback_manager
-                    .record_event(&gid_for_callback, event)
+                    .record_event(&gid_for_callback, start.run_generation, event)
                     .map_err(|error| Error::config(error.message))
             });
             let request = DownloadRequest::new(start.input)
@@ -1234,7 +1240,7 @@ impl RpcSessionManager {
                 .with_cancellation_token(start.cancellation_token)
                 .with_progress_callback(progress_callback);
             let result = match DownloadClient::new().prepare(request) {
-                Ok(session) => Box::pin(session.start()).await,
+                Ok(session) => Box::pin(session.run()).await,
                 Err(error) => Err(error),
             };
             manager.finish_download(&start.gid, start.run_generation, result);
@@ -1262,21 +1268,25 @@ impl RpcSessionManager {
             .map_err(|_| RpcError::internal("rpc global options are unavailable"))
     }
 
-    fn record_event(&self, gid: &str, event: &ProgressEvent) -> RpcCallResult<()> {
+    fn record_event(&self, gid: &str, generation: u64, event: &ProgressEvent) -> RpcCallResult<()> {
         let mut states = self.lock_states()?;
         let state = match states.get_mut(gid) {
             Some(state) => state,
             None => return Ok(()),
         };
+        if state.run_generation != generation || state.status != RpcDownloadStatus::Active {
+            return Ok(());
+        }
         state.apply_event(event);
-        let notification = if should_push_progress(event) {
-            Some(RpcNotification::progress(
-                state.gid.clone(),
-                state.to_status_value(&[]),
-            ))
-        } else {
-            None
-        };
+        let notification =
+            if self.inner.notifications.receiver_count() > 0 && should_push_progress(event) {
+                Some(RpcNotification::progress(
+                    state.gid.clone(),
+                    state.to_status_value(&[]),
+                ))
+            } else {
+                None
+            };
         drop(states);
         if let Some(notification) = notification {
             self.send_notification(notification);
@@ -1284,7 +1294,7 @@ impl RpcSessionManager {
         Ok(())
     }
 
-    fn finish_download(&self, gid: &str, run_generation: u64, result: Result<Vec<ProgressEvent>>) {
+    fn finish_download(&self, gid: &str, run_generation: u64, result: Result<()>) {
         let mut lifecycle = Some(NOTIFY_COMPLETE);
         let mut stale_completion = false;
         if let Ok(mut states) = self.lock_states()
@@ -1292,27 +1302,19 @@ impl RpcSessionManager {
         {
             if state.run_generation != run_generation {
                 stale_completion = true;
+            } else if matches!(
+                state.status,
+                RpcDownloadStatus::Paused | RpcDownloadStatus::Removed
+            ) {
+                lifecycle = None;
             } else {
                 state.updated_at_ms = now_ms();
                 match result {
-                    Ok(events) => {
-                        for event in events {
-                            state.apply_event(&event);
-                        }
-                        if state.status != RpcDownloadStatus::Removed {
-                            state.status = RpcDownloadStatus::Complete;
-                        } else {
-                            lifecycle = Some(NOTIFY_STOP);
-                        }
-                    }
+                    Ok(()) => state.status = RpcDownloadStatus::Complete,
                     Err(Error::UserCancelled) => {
-                        if state.status == RpcDownloadStatus::Paused {
-                            lifecycle = None;
-                        } else {
-                            state.status = RpcDownloadStatus::Removed;
-                            state.error_message = Some("operation cancelled".to_string());
-                            lifecycle = Some(NOTIFY_STOP);
-                        }
+                        state.status = RpcDownloadStatus::Removed;
+                        state.error_message = Some("operation cancelled".to_string());
+                        lifecycle = Some(NOTIFY_STOP);
                     }
                     Err(error) => {
                         state.status = RpcDownloadStatus::Error;
@@ -1355,7 +1357,6 @@ struct RpcSessionInner {
     states: Mutex<BTreeMap<String, RpcDownloadState>>,
     global_options: Mutex<RpcGlobalOptions>,
     notifications: broadcast::Sender<RpcNotification>,
-    queue_config: RpcQueueConfig,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1477,6 +1478,17 @@ impl RpcDownloadState {
                     stream.completed_length = *size;
                 }
             }
+            ProgressEvent::SegmentQueued {
+                stream_id,
+                segment_index,
+            } => {
+                let stream = self
+                    .streams
+                    .entry(stream_id.clone())
+                    .or_insert_with(|| RpcStreamState::new(stream_id.clone(), stream_id.clone()));
+                stream.pending.insert(*segment_index, stream.next_piece);
+                stream.next_piece = stream.next_piece.saturating_add(1);
+            }
             ProgressEvent::SegmentFinished {
                 stream_id,
                 segment_index,
@@ -1485,22 +1497,15 @@ impl RpcDownloadState {
                     .streams
                     .entry(stream_id.clone())
                     .or_insert_with(|| RpcStreamState::new(stream_id.clone(), stream_id.clone()));
-                stream.finished_segments.insert(*segment_index);
-                stream.completed_segments = stream
-                    .completed_segments
-                    .max(segment_index.saturating_add(1));
+                if let Some(piece) = stream.pending.remove(segment_index) {
+                    stream.finished_segments.insert(piece);
+                    stream.completed_segments = stream.finished_segments.len() as u64;
+                }
             }
             ProgressEvent::OutputArtifact(artifact) => {
-                self.artifacts.push(artifact.path.display().to_string());
-            }
-            ProgressEvent::Cancelled => {
-                self.status = RpcDownloadStatus::Removed;
-            }
-            ProgressEvent::Finished { success } => {
-                if *success && self.status == RpcDownloadStatus::Active {
-                    self.status = RpcDownloadStatus::Complete;
-                } else if !success {
-                    self.status = RpcDownloadStatus::Error;
+                let path = artifact.path.display().to_string();
+                if !self.artifacts.contains(&path) {
+                    self.artifacts.push(path);
                 }
             }
             _ => {}
@@ -1523,6 +1528,11 @@ impl RpcDownloadState {
         stream.completed_length = progress.downloaded_bytes;
         stream.total_length = progress.total_bytes;
         stream.download_speed = progress.bytes_per_second;
+        if progress.completed_segments == 0 {
+            stream.pending.clear();
+            stream.next_piece = 0;
+            stream.finished_segments.clear();
+        }
         stream.completed_segments = progress.completed_segments;
         stream.total_segments = progress.total_segments;
         self.completed_length = self
@@ -1609,12 +1619,14 @@ impl RpcDownloadState {
                 "0".to_string()
             }),
         );
-        self.insert_status_key(
-            &mut object,
-            keys,
-            "bitfield",
-            Value::String(self.segment_bitfield()),
-        );
+        if keys.is_empty() || keys.iter().any(|k| k == "bitfield") {
+            self.insert_status_key(
+                &mut object,
+                keys,
+                "bitfield",
+                Value::String(self.segment_bitfield()),
+            );
+        }
         self.insert_status_key(
             &mut object,
             keys,
@@ -1628,36 +1640,42 @@ impl RpcDownloadState {
             Value::String(self.segment_piece_count().to_string()),
         );
         self.insert_status_key(&mut object, keys, "dir", Value::String(self.status_dir()));
-        self.insert_status_key(&mut object, keys, "files", Value::Array(self.file_values()));
+        if keys.is_empty() || keys.iter().any(|k| k == "files") {
+            self.insert_status_key(&mut object, keys, "files", Value::Array(self.file_values()));
+        }
         self.insert_status_key(
             &mut object,
             keys,
             "input",
             Value::String(self.input.clone()),
         );
-        self.insert_status_key(
-            &mut object,
-            keys,
-            "streamProgress",
-            Value::Array(
-                self.streams
-                    .values()
-                    .map(RpcStreamState::to_value)
-                    .collect::<Vec<_>>(),
-            ),
-        );
-        self.insert_status_key(
-            &mut object,
-            keys,
-            "artifacts",
-            Value::Array(
-                self.artifacts
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect::<Vec<_>>(),
-            ),
-        );
+        if keys.is_empty() || keys.iter().any(|k| k == "streamProgress") {
+            self.insert_status_key(
+                &mut object,
+                keys,
+                "streamProgress",
+                Value::Array(
+                    self.streams
+                        .values()
+                        .map(RpcStreamState::to_value)
+                        .collect::<Vec<_>>(),
+                ),
+            );
+        }
+        if keys.is_empty() || keys.iter().any(|k| k == "artifacts") {
+            self.insert_status_key(
+                &mut object,
+                keys,
+                "artifacts",
+                Value::Array(
+                    self.artifacts
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect::<Vec<_>>(),
+                ),
+            );
+        }
         self.insert_status_key(
             &mut object,
             keys,
@@ -1756,11 +1774,12 @@ impl RpcDownloadState {
             stream.write_bitfield(&mut bytes, offset);
             offset = offset.saturating_add(stream.piece_count());
         }
-        bytes
-            .into_iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<Vec<_>>()
-            .join("")
+        use std::fmt::Write;
+        let mut field = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = write!(field, "{byte:02x}");
+        }
+        field
     }
 
     fn insert_status_key(
@@ -1786,6 +1805,8 @@ struct RpcStreamState {
     completed_segments: u64,
     total_segments: Option<u64>,
     finished_segments: BTreeSet<u64>,
+    pending: BTreeMap<u64, u64>,
+    next_piece: u64,
 }
 
 impl RpcStreamState {
@@ -1799,6 +1820,8 @@ impl RpcStreamState {
             completed_segments: 0,
             total_segments: None,
             finished_segments: BTreeSet::new(),
+            pending: BTreeMap::new(),
+            next_piece: 0,
         }
     }
 
@@ -3774,26 +3797,8 @@ fn parse_speed_text(value: &str) -> RpcCallResult<u64> {
             .parse::<u64>()
             .map_err(|_| RpcError::invalid_params("speed value is out of range"));
     }
-    let unit = trimmed
-        .chars()
-        .last()
-        .ok_or_else(|| RpcError::invalid_params("speed value must not be empty"))?;
-    let number = trimmed
-        .get(..trimmed.len().saturating_sub(unit.len_utf8()))
-        .ok_or_else(|| RpcError::invalid_params("speed value is invalid"))?;
-    let multiplier = match unit.to_ascii_uppercase() {
-        'K' => 1024.0,
-        'M' => 1024.0 * 1024.0,
-        'G' => 1024.0 * 1024.0 * 1024.0,
-        _ => return Err(RpcError::invalid_params("speed unit must be K, M, or G")),
-    };
-    let parsed = number
-        .parse::<f64>()
-        .map_err(|_| RpcError::invalid_params("speed value must be numeric"))?;
-    if parsed < 0.0 {
-        return Err(RpcError::invalid_params("speed value must not be negative"));
-    }
-    Ok((parsed * multiplier) as u64)
+    crate::config::speed_limit(trimmed, true)
+        .map_err(|_| RpcError::invalid_params("invalid speed value"))
 }
 
 fn parse_duration_text(key: &str, value: &Value) -> RpcCallResult<Duration> {

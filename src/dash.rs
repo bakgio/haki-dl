@@ -916,10 +916,10 @@ impl DashParser {
 
 // SegmentTemplate may describe a very large window with only a few bytes.
 fn check_segment_count(count: i64) -> Result<()> {
-    if !(0..=1_000_000).contains(&count) {
-        return Err(Error::protocol(
-            "DASH template exceeds one million segments per representation",
-        ));
+    if usize::try_from(count).map_or(true, |n| {
+        n > crate::ResourceLimits::default().max_segments_per_stream
+    }) {
+        return Err(Error::protocol("DASH template exceeds the segment limit"));
     }
     Ok(())
 }

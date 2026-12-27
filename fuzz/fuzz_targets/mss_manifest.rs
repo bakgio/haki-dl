@@ -43,11 +43,17 @@ fn synthetic_mss(data: &[u8]) -> String {
     } else {
         "true"
     };
+    let start = number(data, 5, 0, duration - 1);
+    let following = if data.get(6).is_some_and(|b| b & 1 == 1) {
+        format!(r#"<c t="{duration}" d="{chunk}"/>"#)
+    } else {
+        String::new()
+    };
     format!(
         r#"<SmoothStreamingMedia TimeScale="10000000" Duration="{duration}" IsLive="{live}">
   <StreamIndex Type="video" Name="video" Url="QualityLevels({{bitrate}})/Fragments(video={{start time}})">
     <QualityLevel Index="v1" Bitrate="{bitrate}" FourCC="H264" MaxWidth="1280" MaxHeight="720" CodecPrivateData="{AVC_PRIVATE_DATA}"/>
-    <c t="0" d="{chunk}" r="{repeat}"/>
+    <c t="{start}" d="{chunk}" r="{repeat}"/>{following}
   </StreamIndex>
   <StreamIndex Type="audio" Name="audio" Language="en" Url="QualityLevels({{Bitrate}})/Fragments(audio={{start_time}})">
     <QualityLevel Index="a1" Bitrate="128000" FourCC="AACL" SamplingRate="48000" Channels="2"/>

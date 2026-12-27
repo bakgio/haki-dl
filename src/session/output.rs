@@ -25,31 +25,38 @@ pub(super) async fn finalize_mux_output_path(
         return Ok(preferred);
     }
     let mut path = preferred;
-    let mut temp = tempfile::TempPath::try_from_path(crate::file_path::for_persistence(&staged)?)?;
-    for index in 0..1000 {
-        match temp.persist_noclobber(crate::file_path::for_persistence(&path)?) {
-            Ok(()) => {
-                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    events.push(ProgressEvent::MuxProgress {
-                        message: format!("Rename to {name}"),
-                    });
+    let base = base.to_owned();
+    let path = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let mut temp =
+            tempfile::TempPath::try_from_path(crate::file_path::for_persistence(&staged)?)?;
+        for index in 0..1000 {
+            match temp.persist_noclobber(crate::file_path::for_persistence(&path)?) {
+                Ok(()) => {
+                    return Ok(path);
                 }
-                return Ok(path);
-            }
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                temp = error.path;
-                let mut next = base.as_os_str().to_owned();
-                if index > 0 {
-                    next.push(format!(".{index}"));
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    temp = error.path;
+                    let mut next = base.as_os_str().to_owned();
+                    if index > 0 {
+                        next.push(format!(".{index}"));
+                    }
+                    next.push(".");
+                    next.push(&ext);
+                    path = PathBuf::from(next);
                 }
-                next.push(".");
-                next.push(&ext);
-                path = PathBuf::from(next);
+                Err(error) => return Err(Error::Io(error.error)),
             }
-            Err(error) => return Err(Error::Io(error.error)),
         }
+        Err(Error::mux("no available output name"))
+    })
+    .await
+    .map_err(|_| Error::mux("output publication task failed"))??;
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        events.push(ProgressEvent::MuxProgress {
+            message: format!("Rename to {name}"),
+        });
     }
-    Err(Error::mux("no available output name"))
+    Ok(path)
 }
 
 pub(super) async fn install_processed_file(dest: &Path, source: &Path) -> Result<()> {

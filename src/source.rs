@@ -153,6 +153,7 @@ impl SourceLoader {
             return Err(Error::http("source input could not be loaded"));
         };
 
+        crate::validate_manifest_size(text.len(), &crate::ResourceLimits::default())?;
         if text.trim().is_empty() {
             return Err(Error::http("source input was empty"));
         }
@@ -253,7 +254,14 @@ impl SourceLoader {
 }
 
 async fn read_source_text_file(path: &std::path::Path) -> Result<String> {
-    let bytes = tokio::fs::read(path).await?;
+    use tokio::io::AsyncReadExt;
+    let limits = crate::ResourceLimits::default();
+    let file = tokio::fs::File::open(path).await?;
+    let mut bytes = Vec::new();
+    file.take(limits.max_manifest_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    crate::validate_manifest_size(bytes.len(), &limits)?;
     Ok(encoding::decode(&bytes, None)
         .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()))
 }

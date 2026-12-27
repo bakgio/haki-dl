@@ -306,7 +306,7 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         return Err(Error::config("mkvmerge requires MKV output"));
     }
     let existing = if tokio::fs::try_exists(&out).await? {
-        if !overwrite || !out.is_file() {
+        if !overwrite || !tokio::fs::metadata(&out).await?.is_file() {
             return Err(Error::config("output already exists"));
         }
         Some(tokio::fs::canonicalize(&out).await?)
@@ -377,7 +377,7 @@ async fn process(name: &str, args: &[String]) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     tokio::fs::create_dir_all(parent).await?;
-    let temp = tempfile::tempdir_in(parent)?;
+    let temp = crate::file_path::directory(parent).await?;
     let mkv = muxer == "mkvmerge";
     eprintln!("Preparing {} input(s)", plan.groups.len());
     let mut paths = plan

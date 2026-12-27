@@ -1,13 +1,29 @@
 use haki_dl::{EncryptionInfo, EncryptionMethod, KeySource, MediaPart, MediaSegment, Playlist};
 
-#[test]
-fn preparing_a_local_playlist_defers_io_until_start() -> haki_dl::Result<()> {
+#[tokio::test]
+async fn preparing_a_local_playlist_defers_io_until_start() -> haki_dl::Result<()> {
     use haki_dl::{DownloadClient, DownloadRequest, SessionState, StreamSelector};
 
     let request = DownloadRequest::new("playlist.m3u8").with_stream_selector(StreamSelector::Auto);
     let session = DownloadClient::new().prepare(request)?;
     assert_eq!(session.state(), SessionState::Planned);
     assert_eq!(session.request().stream_selector, StreamSelector::Auto);
+
+    struct RejectPlanning;
+    impl haki_dl::traits::ProgressSink for RejectPlanning {
+        fn emit(&self, event: haki_dl::ProgressEvent) -> haki_dl::Result<()> {
+            assert_eq!(event, haki_dl::ProgressEvent::PlanningStarted);
+            Err(haki_dl::Error::config("consumer stopped"))
+        }
+    }
+    let task = DownloadClient::new()
+        .prepare(session.request().clone().with_progress_sink(RejectPlanning))?;
+    let state = task.subscribe();
+    assert!(
+        matches!(task.run().await,Err(haki_dl::Error::Config{message}) if message=="consumer stopped")
+    );
+    assert_eq!(*state.borrow(), SessionState::Failed);
+    assert_eq!(session.state(), SessionState::Planned);
     Ok(())
 }
 

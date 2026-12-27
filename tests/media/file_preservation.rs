@@ -36,7 +36,8 @@ async fn long_directory_names_support_no_clobber_publication() -> Result<(), Box
     let dir = tempfile::tempdir()?;
     let folder = dir.path().join("a".repeat(120)).join("b".repeat(120));
     fs::create_dir_all(&folder)?;
-    let staged = folder.join("temporary_output.mp4");
+    let stage = crate::file_path::directory(&folder).await?;
+    let staged = crate::file_path::absolute(&stage.path().join("temporary_output.mp4")).await?;
     fs::write(&staged, b"complete")?;
     let base = folder.join("long.name.MUX");
     let path = output::finalize_mux_output_path(staged, &base, &[], &mut vec![]).await?;
