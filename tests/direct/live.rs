@@ -405,25 +405,27 @@ async fn live_recovery_allows_late_headers_without_losing_fresh_media() -> Resul
             "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.25,\nhttp://{addr}/a.ts\n#EXTINF:0.75,\nhttp://{addr}/b.ts\n"
         ),
     )?;
-    let server =
-        tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for _ in 0..3 {
-                let (mut socket, req) = accept(&listener).await?;
-                let slow = req.starts_with("get /a.ts ");
-                requests.push(slow);
-                if slow {
-                    // The first attempt times out after 0.5 s. A retry in the
-                    // recovery lane must be able to receive the same response.
-                    tokio::time::sleep(Duration::from_millis(750)).await;
-                }
-                let data = if slow { "AAAA" } else { "BBBB" };
-                let _ = socket.write_all(format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{data}"
-            ).as_bytes()).await;
-            }
-            Ok::<_, std::io::Error>(requests)
-        });
+    let server = tokio::spawn(async move {
+        let mut requests = [""; 3];
+        for path in &mut requests {
+            let (mut socket, req) = accept(&listener).await?;
+            let data = if req.starts_with("get /a.ts ") {
+                *path = "/a.ts";
+                // The first attempt times out after 0.5 s. The retry must
+                // have enough time to receive the same response.
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                "AAAA"
+            } else {
+                assert!(req.starts_with("get /b.ts "));
+                *path = "/b.ts";
+                "BBBB"
+            };
+            let response =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{data}");
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+        Ok::<_, std::io::Error>(requests)
+    });
     let mut options = local_options(dir.path())?;
     options.live_record_limit = Some(Duration::from_secs(1));
     options.live_real_time_merge = true;
@@ -440,11 +442,13 @@ async fn live_recovery_allows_late_headers_without_losing_fresh_media() -> Resul
             .count(),
         1
     );
-    let requests = tokio::time::timeout(Duration::from_secs(2), server)
+    let mut requests = tokio::time::timeout(Duration::from_secs(2), server)
         .await
         .map_err(|_| Error::http("missing retry"))?
         .map_err(|_| Error::http("live server failed"))??;
-    assert_eq!(requests, [true, false, true]);
+    // Either initial request can win the download slot. The retry must follow both.
+    requests[..2].sort_unstable();
+    assert_eq!(requests, ["/a.ts", "/b.ts", "/a.ts"]);
     assert_eq!(std::fs::read(dir.path().join("out/late.ts"))?, b"AAAABBBB");
     Ok(())
 }
