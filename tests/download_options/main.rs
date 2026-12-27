@@ -201,6 +201,7 @@ async fn completion_and_tool_usage_are_available_without_media() -> Result<()> {
 fn local_concat_orders_inputs_and_preserves_existing_files() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path();
+    let movie = path.join("movie.mp4");
     for file in ["init", "clip-10", "clip-2"] {
         fs::write(path.join(format!("{file}.m4s")), file)?;
     }
@@ -224,22 +225,23 @@ fn local_concat_orders_inputs_and_preserves_existing_files() -> Result<()> {
     assert!(preview.status.success());
     assert_eq!(String::from_utf8_lossy(&preview.stdout).lines().count(), 1);
     assert!(!run(&["--dry-run", "--pattern", "*.ts"])?.status.success());
-    assert!(!path.join("movie.mp4").exists());
+    assert!(!movie.exists());
     let finished = run(&[])?;
     assert!(finished.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&finished.stdout).trim(),
-        path.join("movie.mp4").to_string_lossy()
-    );
+    let stdout = String::from_utf8_lossy(&finished.stdout);
+    let reported = std::path::Path::new(stdout.trim());
+    assert!(reported.is_absolute());
+    // The child's working directory can resolve symlinks such as /var on macOS.
+    assert_eq!(reported.canonicalize()?, movie.canonicalize()?);
     assert!(String::from_utf8_lossy(&finished.stderr).contains("Completed"));
-    assert_eq!(fs::read(path.join("movie.mp4"))?, b"initclip-2clip-10");
-    fs::write(path.join("movie.mp4"), "existing")?;
+    assert_eq!(fs::read(&movie)?, b"initclip-2clip-10");
+    fs::write(&movie, "existing")?;
     assert_eq!(run(&[])?.status.code(), Some(1));
-    assert_eq!(fs::read(path.join("movie.mp4"))?, b"existing");
-    fs::remove_file(path.join("movie.mp4"))?;
-    fs::hard_link(path.join("init.m4s"), path.join("movie.mp4"))?;
+    assert_eq!(fs::read(&movie)?, b"existing");
+    fs::remove_file(&movie)?;
+    fs::hard_link(path.join("init.m4s"), &movie)?;
     assert!(!run(&["--overwrite"])?.status.success());
-    assert_eq!(fs::read(path.join("movie.mp4"))?, b"init");
+    assert_eq!(fs::read(&movie)?, b"init");
 
     Ok(())
 }
