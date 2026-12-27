@@ -209,18 +209,21 @@ impl WebVttSubtitle {
         }
         let mut offset = delta.round() as i64;
         if media_start_ms.is_none() {
+            // A cue can run past a cut. Prefer the clock that places its
+            // start in this segment before comparing the duration of overlap.
+            let window = segment_start_ms..segment_start_ms.saturating_add(segment_duration_ms);
             let overlap = |shift: i64| {
                 self.cues
                     .iter()
-                    .map(|cue| {
-                        let lo = cue.start_ms.saturating_add(shift).max(segment_start_ms);
-                        let hi = cue
-                            .end_ms
-                            .saturating_add(shift)
-                            .min(segment_start_ms.saturating_add(segment_duration_ms));
-                        hi.saturating_sub(lo).max(0) as i128
+                    .fold((0usize, 0i128), |(starts, duration), cue| {
+                        let start = cue.start_ms.saturating_add(shift);
+                        let end = cue.end_ms.saturating_add(shift).min(window.end);
+                        let shared = end.saturating_sub(start.max(window.start)).max(0);
+                        (
+                            starts + usize::from(window.contains(&start)),
+                            duration + i128::from(shared),
+                        )
                     })
-                    .sum::<i128>()
             };
             let mut best = overlap(offset);
             for extra in [origin, -timestamp, origin - timestamp] {

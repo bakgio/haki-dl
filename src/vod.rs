@@ -4,9 +4,9 @@ mod preview;
 mod timeline;
 use crate::{Error, MediaType, Result, Stream};
 use std::collections::{BTreeMap, BTreeSet};
-pub(crate) use timeline::DashTimeline;
+pub(crate) use timeline::VodTimeline;
 
-/// Stable section ID, with maximum duration across parallel tracks.
+/// Stable section ID. Audio and video determine duration when present.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VodPart {
     /// Discontinuity sequence or DASH period ordinal.
@@ -55,14 +55,16 @@ pub fn parse_part_ids(s: &str) -> Result<Vec<usize>> {
 
 /// Summarize sections without counting alternate tracks as additional time.
 pub fn list_parts(streams: &[Stream]) -> Result<Vec<VodPart>> {
-    describe_parts(streams, &BTreeMap::new())
+    describe_parts(streams, None)
 }
 
 fn describe_parts(
     streams: &[Stream],
-    probes: &BTreeMap<preview::Resource, String>,
+    probes: Option<&BTreeMap<preview::Resource, String>>,
 ) -> Result<Vec<VodPart>> {
     let mut sections = BTreeMap::new();
+    let mut media = BTreeMap::<usize, f64>::new();
+    let mut unverified = BTreeMap::new();
     for s in streams {
         let Some(p) = &s.playlist else { continue };
         if p.is_live {
@@ -88,31 +90,38 @@ fn describe_parts(
                 Some(duration) => total.min(duration),
                 None => *total,
             };
-            item.seconds = item.seconds.max(seconds);
+            if s.media_type == Some(MediaType::Subtitles) {
+                item.seconds = item.seconds.max(seconds);
+            } else {
+                let duration = media.entry(id).or_default();
+                *duration = duration.max(seconds);
+            }
             let kind = match s.media_type {
                 Some(MediaType::Audio) => "audio",
                 Some(MediaType::Subtitles) => "subtitle",
                 _ => "video",
             };
-            let mut label = section
-                .and_then(|sec| sec.init.as_ref())
-                .and_then(|init| probes.get(&preview::Resource::from(init)))
-                .cloned()
-                .unwrap_or_else(|| {
-                    let codec = period
-                        .and_then(|p| p.codecs.as_deref())
-                        .or(s.codecs.as_deref());
-                    [
-                        Some(kind),
-                        codec,
-                        s.resolution.as_deref(),
-                        s.channels.as_deref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                });
+            let init = section
+                .filter(|_| kind != "subtitle" && period.is_none() && probes.is_some())
+                .and_then(|sec| sec.init.as_ref());
+            let verified = init
+                .filter(|i| !i.is_encrypted())
+                .and_then(|i| probes?.get(&preview::Resource::from(i)));
+            let mut label = verified.cloned().unwrap_or_else(|| {
+                let codec = period
+                    .and_then(|p| p.codecs.as_deref())
+                    .or(s.codecs.as_deref());
+                [
+                    Some(kind),
+                    codec,
+                    s.resolution.as_deref(),
+                    s.channels.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+            });
             // A probe identifies the media format, not the rendition's purpose.
             if kind == "video"
                 && !label.contains(" fps")
@@ -141,9 +150,25 @@ fn describe_parts(
                 label.push(' ');
                 label.push_str(detail);
             }
+            // Distinct unknown maps are not evidence of equivalent media.
+            // Use local ordinals so neither addresses nor headers reach the UI.
+            if let Some(init) = init
+                && verified.is_none()
+            {
+                let next = unverified.len() + 1;
+                let id = unverified
+                    .entry((preview::Resource::from(init), init.is_encrypted()))
+                    .or_insert(next);
+                label.push_str(&format!(" (unverified configuration {id})"));
+            }
             if !item.formats.contains(&label) {
                 item.formats.push(label);
             }
+        }
+    }
+    for (id, seconds) in media {
+        if let Some(part) = sections.get_mut(&id) {
+            part.seconds = seconds;
         }
     }
     Ok(sections.into_values().collect())
@@ -283,69 +308,7 @@ pub fn drop_parts(streams: &mut Vec<Stream>, drop: &[usize]) -> Result<()> {
 /// Select subtitle segments overlapping the media intervals retained in each
 /// discontinuity. A subtitle playlist may use much longer segments than video.
 pub fn align_hls_subtitles(streams: &mut [Stream]) {
-    let windows = media_windows(streams);
-    if windows.is_empty() {
-        return;
-    }
-    for stream in streams
-        .iter_mut()
-        .filter(|s| s.media_type == Some(MediaType::Subtitles))
-    {
-        let Some(p) = stream.playlist.as_mut() else {
-            continue;
-        };
-        let sections = &p.sections;
-        for part in &mut p.media_parts {
-            part.media_segments.retain(|segment| {
-                let Some((&start, sec)) = sections.range(..=segment.index).next_back() else {
-                    return true;
-                };
-                let Some(&(time, _)) = segment
-                    .index
-                    .checked_sub(start)
-                    .and_then(|i| usize::try_from(i).ok())
-                    .and_then(|i| sec.segment_times.get(i))
-                else {
-                    return true;
-                };
-                windows.get(&sec.id).is_some_and(|(lo, hi)| {
-                    time < hi - 0.001 && time + segment.duration > lo + 0.001
-                })
-            });
-        }
-        p.media_parts.retain(|part| !part.media_segments.is_empty());
-        p.select_initialization();
-    }
-}
-
-pub(crate) fn media_windows(streams: &[Stream]) -> BTreeMap<usize, (f64, f64)> {
-    let mut windows = BTreeMap::new();
-    for stream in streams
-        .iter()
-        .filter(|s| s.media_type != Some(MediaType::Subtitles))
-    {
-        let Some(p) = &stream.playlist else { continue };
-        for part in &p.media_parts {
-            let (Some(first), Some(last)) =
-                (part.media_segments.first(), part.media_segments.last())
-            else {
-                continue;
-            };
-            let Some(sec) = p.section(first.index) else {
-                continue;
-            };
-            let (Some((lo, _)), Some((end, _))) =
-                (p.segment_time(first.index), p.segment_time(last.index))
-            else {
-                continue;
-            };
-            let hi = end + last.duration;
-            let bounds = windows.entry(sec.id).or_insert((lo, hi));
-            bounds.0 = bounds.0.min(lo);
-            bounds.1 = bounds.1.max(hi);
-        }
-    }
-    windows
+    VodTimeline::align_hls(streams);
 }
 
 pub(crate) async fn inspect_parts(
@@ -369,7 +332,7 @@ pub(crate) async fn inspect_parts(
             config,
         ))
         .await??;
-    describe_parts(streams, &probes)
+    describe_parts(streams, Some(&probes))
 }
 
 pub(crate) async fn prompt(

@@ -367,6 +367,21 @@ async fn hls_caption_selection_uses_time_overlap_instead_of_matching_segment_ind
 }
 
 #[test]
+fn hls_caption_clock_keeps_the_start_of_a_cue_crossing_the_final_cut() -> Result<()> {
+    for (local, ticks) in [(0, 0), (10, 180000)] {
+        let text = format!(
+            "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:{local:02}.000,MPEGTS:{ticks}\n\n00:00:{local:02}.250 --> 00:00:{:02}.000\nend\n\n",
+            local + 4
+        );
+        let mut vtt = parse_webvtt(&text, 0)?;
+        vtt.align_hls(&text, None, 2000, 0, 2000)?;
+        assert_eq!(vtt.cues.len(), 1);
+        assert_eq!((vtt.cues[0].start_ms, vtt.cues[0].end_ms), (250, 4000));
+    }
+    Ok(())
+}
+
+#[test]
 fn hls_caption_alignment_clips_negative_cues_and_resolves_wrapped_clock() -> Result<()> {
     let text = "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:01.000,MPEGTS:9000\n\n00:00:01.000 --> 00:00:01.500\npast\n\n00:00:01.500 --> 00:00:02.000\nstart\n\n";
     let mut vtt = parse_webvtt(text, 0)?;

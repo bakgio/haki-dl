@@ -6,7 +6,7 @@ mod file_path;
 mod fragment;
 
 fn binary_plan(files: &[PathBuf], gaps: &[Option<u64>]) -> io::Result<Option<Vec<fragment::Edit>>> {
-    match fragment::plan(files, gaps, false)? {
+    match fragment::plan(files, gaps, false, false)? {
         fragment::Plan::Binary(edits) => Ok(edits),
         fragment::Plan::AvcPeriods(parts) => panic!("unexpected DASH parts: {parts:?}"),
         fragment::Plan::Incompatible => panic!("unexpected DASH compatibility check"),
@@ -26,7 +26,7 @@ fn dash_cannot_binary_join_different_initializations() -> io::Result<()> {
         ],
     )?;
     assert!(matches!(
-        fragment::plan(&files, &[None, None, None, Some(0)], true)?,
+        fragment::plan(&files, &[None, None, None, Some(0)], true, false)?,
         fragment::Plan::Incompatible
     ));
     Ok(())
@@ -245,7 +245,16 @@ async fn cuts_compact_decode_gaps_only_when_other_tracks_do_not_span_them() -> i
     fragment::combine(&files, &out, &edits).await?;
     assert_eq!(
         fs::read(out)?,
-        [header, make(1, 0), make(3, 96000)].concat()
+        [header.clone(), make(1, 0), make(3, 96000)].concat()
     );
+    let tail = [files[0].clone(), files[2].clone()];
+    let fragment::Plan::Binary(Some(edits)) = fragment::plan(&tail, &[None, None], false, true)?
+    else {
+        return Err(io::Error::other("missing HLS start adjustment"));
+    };
+    let out = dir.path().join("tail");
+    fragment::combine(&tail, &out, &edits).await?;
+    assert_eq!(fs::read(out)?, [header, make(3, 0)].concat());
+    assert_eq!(fs::read(&tail[1])?, make(3, 192000));
     Ok(())
 }

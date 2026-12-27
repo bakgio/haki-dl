@@ -76,6 +76,16 @@ impl HlsParser {
         url: &str,
         config: &ParserConfig,
     ) -> Result<HlsManifest> {
+        self.parse_for_selection(raw_text, url, config, false).await
+    }
+
+    pub(crate) async fn parse_for_selection(
+        &self,
+        raw_text: &str,
+        url: &str,
+        config: &ParserConfig,
+        prefer_first_audio_format: bool,
+    ) -> Result<HlsManifest> {
         let mut effective_config = config.clone();
         if effective_config.url.is_empty() {
             effective_config.url = url.to_string();
@@ -88,7 +98,8 @@ impl HlsParser {
         }
         if is_master_playlist(text) {
             let (text, variables) = variables::expand(text, url, None)?;
-            let streams = self.parse_master(&text, url, &effective_config)?;
+            let streams =
+                self.parse_master(&text, url, &effective_config, prefer_first_audio_format)?;
             config.diagnostics.master.set(url, variables)?;
             Ok(HlsManifest {
                 streams,
@@ -263,8 +274,15 @@ impl HlsParser {
             .await
     }
 
-    fn parse_master(&self, text: &str, url: &str, config: &ParserConfig) -> Result<Vec<Stream>> {
+    fn parse_master(
+        &self,
+        text: &str,
+        url: &str,
+        config: &ParserConfig,
+        prefer_first_audio_format: bool,
+    ) -> Result<Vec<Stream>> {
         let mut streams = Vec::new();
+        let mut audio_formats = std::collections::BTreeMap::new();
         let mut pending_variant: Option<Stream> = None;
         for line in text.lines().filter(|line| !line.is_empty()) {
             if let Some(value) = line.strip_prefix("#EXT-X-STREAM-INF:") {
@@ -279,10 +297,7 @@ impl HlsParser {
                     "HLS bandwidth",
                 )?);
                 let audio_id = non_empty_hls_attribute(value, "AUDIO")?;
-                let mut codecs = hls_attribute(value, "CODECS")?;
-                if audio_id.is_some() {
-                    codecs = codecs.map(video_codecs);
-                }
+                let codecs = hls_attribute(value, "CODECS")?;
                 let frame_rate = match hls_attribute(value, "FRAME-RATE")? {
                     Some(value) if !value.is_empty() => {
                         Some(parse_manifest_f64(&value, "HLS frame rate")?)
@@ -309,6 +324,22 @@ impl HlsParser {
                 continue;
             } else if let Some(mut stream) = pending_variant.take() {
                 stream.url = self.process_url(line, url, config)?;
+                if stream.audio_id.is_some()
+                    && let Some(codecs) = stream.codecs.take()
+                {
+                    // For identical video bytes, a larger combined bitrate can
+                    // simply mean a different audio format. Keep the source's
+                    // first format for automatic selection, ranking links within it.
+                    if prefer_first_audio_format && let Some(format) = single_audio_codec(&codecs) {
+                        let first = audio_formats
+                            .entry(stream.url.clone())
+                            .or_insert_with(|| format.to_owned());
+                        if !first.eq_ignore_ascii_case(format) {
+                            continue;
+                        }
+                    }
+                    stream.codecs = Some(video_codecs(codecs));
+                }
                 stream.id = stream.url.clone();
                 streams.push(stream);
             }
@@ -446,12 +477,23 @@ impl HlsParser {
                     .parse()
                     .map_err(|_| Error::protocol("invalid HLS discontinuity sequence"))?;
             } else if line == "#EXT-X-DISCONTINUITY" {
-                section_id = section_id.saturating_add(1);
-                if provider_ad_removed && let Some(part) = parts.pop() {
-                    current_segments = part.media_segments;
+                // An ad-only discontinuity is folded back into its preceding
+                // section. Restore the map as well as the segment list.
+                if provider_ad_removed && current_segments.is_empty() {
                     provider_ad_removed = false;
-                    continue;
+                    if let Some(part) = parts.pop() {
+                        current_segments = part.media_segments;
+                        if let Some(section) = current_segments
+                            .first()
+                            .and_then(|first| playlist.sections.get(&first.index))
+                        {
+                            section_id = section.id;
+                            current_init.clone_from(&section.init);
+                        }
+                        continue;
+                    }
                 }
+                section_id = section_id.saturating_add(1);
                 if !current_segments.is_empty() {
                     parts.push(MediaPart {
                         media_segments: current_segments,
@@ -532,6 +574,7 @@ impl HlsParser {
                         },
                     );
                 }
+                provider_ad_removed = false;
                 current_segments.push(pending_segment);
                 pending_segment = MediaSegment::default();
                 expect_segment = false;
@@ -653,7 +696,7 @@ impl HlsParser {
         };
         let text = preprocess_hls_text(&loaded.text, &master_config)?;
         let (text, vars) = variables::expand(&text, &loaded.final_url, None)?;
-        let refreshed = self.parse_master(&text, &loaded.final_url, &master_config)?;
+        let refreshed = self.parse_master(&text, &loaded.final_url, &master_config, false)?;
         let mut replacements = Vec::with_capacity(streams.len());
         let mut used = std::collections::BTreeSet::new();
         for stream in streams.iter() {
@@ -774,32 +817,55 @@ fn video_codecs(codecs: String) -> String {
     }
 }
 
-// Infer the scope only for unambiguous, standalone audio variants.
-// Mixed or unspecified codec lists retain the primary video scope.
-fn audio_only_variant(stream: &Stream) -> bool {
+fn is_audio_codec(codec: &str) -> bool {
     const AUDIO: &[&str] = &[
         "mp4a", "ac-3", "ec-3", "ec+3", "alac", "flac", "opus", "mp3", "dtsc", "dtse", "dtsh",
         "dtsl", "mha1", "mha2", "mhm1", "mhm2",
     ];
+    let id = codec.trim().split('.').next().unwrap_or_default();
+    AUDIO.iter().any(|audio| audio.eq_ignore_ascii_case(id))
+}
+
+fn single_audio_codec(codecs: &str) -> Option<&str> {
+    let mut audio = codecs
+        .split(',')
+        .map(str::trim)
+        .filter(|c| is_audio_codec(c));
+    let first = audio.next()?;
+    audio.next().is_none().then_some(first)
+}
+
+// Infer the scope only for unambiguous, standalone audio variants.
+// Mixed or unspecified codec lists retain the primary video scope.
+fn audio_only_variant(stream: &Stream) -> bool {
     stream.media_type.is_none()
         && stream.resolution.is_none()
         && stream.frame_rate.is_none()
         && stream.video_range.is_none()
         && stream.video_id.is_none()
         && stream.audio_id.is_none()
-        && stream.codecs.as_deref().is_some_and(|codecs| {
-            codecs.split(',').all(|codec| {
-                let id = codec.trim().split('.').next().unwrap_or_default();
-                AUDIO.iter().any(|audio| audio.eq_ignore_ascii_case(id))
-            })
-        })
+        && stream
+            .codecs
+            .as_deref()
+            .is_some_and(|codecs| codecs.split(',').all(is_audio_codec))
 }
 
 fn deduplicate_master_streams(streams: Vec<Stream>) -> Vec<Stream> {
     let mut seen = std::collections::BTreeSet::new();
     streams
         .into_iter()
-        .filter(|stream| seen.insert(stream.url.clone()))
+        .filter(|stream| {
+            // A shared video playlist can advertise several combinations of
+            // renditions. Keep the first declaration for each set of links.
+            let variant = stream.media_type.is_none().then(|| {
+                (
+                    stream.audio_id.clone(),
+                    stream.video_id.clone(),
+                    stream.subtitle_id.clone(),
+                )
+            });
+            seen.insert((stream.url.clone(), variant))
+        })
         .collect()
 }
 

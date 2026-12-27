@@ -1,4 +1,4 @@
-//! Map retained period-local times to a common VOD output clock.
+//! Map retained DASH period and HLS discontinuity times to a common output clock.
 use crate::{DownloadOptions, MediaType, Stream, subtitle::WebVttSubtitle};
 use std::collections::BTreeMap;
 
@@ -10,13 +10,16 @@ struct Span {
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
-pub(crate) struct DashTimeline(BTreeMap<usize, Vec<Span>>);
+pub(crate) struct VodTimeline {
+    sections: BTreeMap<usize, Vec<Span>>,
+    pub(crate) dash: bool,
+}
 
 fn ms(seconds: f64) -> i64 {
     (seconds * 1000.).round() as i64
 }
 
-impl DashTimeline {
+impl VodTimeline {
     // When media is present it defines the retained intervals. Filtering
     // subtitles by their own segment numbers first loses coarse cues.
     pub(crate) fn cut_media(streams: &mut [Stream], range: &crate::CustomRange) {
@@ -27,11 +30,7 @@ impl DashTimeline {
         }
     }
 
-    pub(crate) fn align(streams: &mut [Stream], options: &DownloadOptions) -> Option<Self> {
-        let media = streams
-            .iter()
-            .any(|s| s.media_type != Some(MediaType::Subtitles) && s.segments_count() > 0);
-        let mut timeline = Self::default();
+    pub(crate) fn align_dash(streams: &mut [Stream], options: &DownloadOptions) -> Option<Self> {
         let needs_alignment = !options.ad_keywords.is_empty()
             || !options.vod_drop_parts.is_empty()
             || options.custom_range.is_some()
@@ -56,6 +55,21 @@ impl DashTimeline {
         if !needs_alignment {
             return None;
         }
+        Self::align(streams, true)
+    }
+
+    pub(crate) fn align_hls(streams: &mut [Stream]) -> Option<Self> {
+        Self::align(streams, false)
+    }
+
+    fn align(streams: &mut [Stream], dash: bool) -> Option<Self> {
+        let media = streams
+            .iter()
+            .any(|s| s.media_type != Some(MediaType::Subtitles) && s.segments_count() > 0);
+        let mut timeline = Self {
+            dash,
+            ..Self::default()
+        };
         for stream in streams.iter() {
             let p = stream.playlist.as_ref()?;
             // An uncut track can preserve a gap in another track. A coarse
@@ -67,10 +81,14 @@ impl DashTimeline {
                 let sec = p.section(seg.index)?;
                 let local = p.segment_time(seg.index)?.0;
                 let start = ms(local);
-                let end = ms((local + seg.duration)
-                    .min(sec.period.as_ref()?.duration.unwrap_or(f64::INFINITY)));
+                let end = ms((local + seg.duration).min(
+                    sec.period
+                        .as_ref()
+                        .and_then(|p| p.duration)
+                        .unwrap_or(f64::INFINITY),
+                ));
                 if end > start {
-                    timeline.0.entry(sec.id).or_default().push(Span {
+                    timeline.sections.entry(sec.id).or_default().push(Span {
                         start,
                         end,
                         output: 0,
@@ -78,11 +96,11 @@ impl DashTimeline {
                 }
             }
         }
-        if timeline.0.is_empty() {
+        if timeline.sections.is_empty() {
             return None;
         }
         let mut output = 0i64;
-        for spans in timeline.0.values_mut() {
+        for spans in timeline.sections.values_mut() {
             spans.sort_unstable_by_key(|s| s.start);
             spans.dedup_by(|next, current| {
                 if next.start > current.end.saturating_add(1) {
@@ -123,10 +141,20 @@ impl DashTimeline {
     }
 
     fn overlaps(&self, id: usize, start: i64, end: i64) -> impl Iterator<Item = &Span> {
-        let spans = self.0.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let spans = self
+            .sections
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         spans[spans.partition_point(|s| s.end <= start)..]
             .iter()
             .take_while(move |s| s.start < end)
+    }
+
+    pub(crate) fn duration(&self, id: usize) -> Option<i64> {
+        Some(self.sections.get(&id)?.iter().fold(0i64, |sum, s| {
+            sum.saturating_add(s.end.saturating_sub(s.start))
+        }))
     }
 
     fn position(&self, p: &crate::Playlist, index: i64) -> Option<i64> {
@@ -182,8 +210,10 @@ impl DashTimeline {
         index: i64,
     ) {
         let Some(sec) = p.section(index) else { return };
-        let Some(period) = &sec.period else { return };
-        let origin = ms(period.presentation_time_offset);
+        let origin = sec
+            .period
+            .as_ref()
+            .map_or(0, |period| ms(period.presentation_time_offset));
         for cue in parsed.cues {
             let start = cue.start_ms.saturating_sub(origin);
             let end = cue.end_ms.saturating_sub(origin);

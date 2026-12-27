@@ -29,11 +29,30 @@ fuzz_target!(|data: &[u8]| {
     };
 
     runtime().block_on(async {
-        if let Ok(master) = HlsParser::new()
+        if let Ok(mut master) = HlsParser::new()
             .parse(&text, "https://example.invalid/fuzz/master.m3u8", &config)
             .await
-            && master.is_master
         {
+            if !master.is_master {
+                for playlist in master
+                    .streams
+                    .iter_mut()
+                    .filter_map(|s| s.playlist.as_mut())
+                {
+                    playlist.capture_vod_timeline();
+                }
+                if let Some(mut captions) = master.streams.first().cloned() {
+                    captions.media_type = Some(haki_dl::MediaType::Subtitles);
+                    let _ = haki_dl::selection::clean_ad_segments(
+                        &mut master.streams,
+                        &["advert".into()],
+                    );
+                    master.streams.push(captions);
+                }
+                haki_dl::vod::align_hls_subtitles(&mut master.streams);
+                let _ = haki_dl::vod::list_parts(&master.streams);
+                return;
+            }
             let _ = haki_dl::interactive_default_streams(&master.streams);
             let _ = haki_dl::auto_select_for_extractor(
                 &master.streams,

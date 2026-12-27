@@ -469,15 +469,33 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     let dash_range = dash_vod
         && request.options.custom_range.is_some()
         && crate::vod::list_parts(&manifest.streams)?.len() > 1;
+    // A single-file representation is a placeholder until its index is
+    // resolved. Read it before count/duration filters, even for one period.
+    // Without those filters a single period can probe just the final choices.
+    let o = &request.options;
+    let preindex = dash_range
+        || (dash_vod
+            && o.custom_range.is_some()
+            && [
+                &o.select_video,
+                &o.select_audio,
+                &o.select_subtitle,
+                &o.drop_video,
+                &o.drop_audio,
+                &o.drop_subtitle,
+            ]
+            .into_iter()
+            .flatten()
+            .any(needs_segment_metadata));
     let mut labels = crate::dash::TrackContext::default();
     let explicit_filters = request.stream_selector == StreamSelector::Interactive
         && has_keep_filters(&request.options);
     if dash_vod {
         // A removed alternative still makes an unlabelled continuation ambiguous.
         labels = crate::dash::TrackContext::new(&manifest.streams);
-        if dash_range || !request.options.ad_keywords.is_empty() {
+        if preindex || !request.options.ad_keywords.is_empty() {
             let previous = crate::dash::period_predecessors(&manifest.streams, &labels);
-            if dash_range {
+            if preindex {
                 request
                     .cancellation_token
                     .until_cancelled(resolve_dash_period_indexes(
@@ -529,6 +547,11 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     } else {
         select_streams(&manifest, &request)?
     };
+    if loaded.kind == LoadedSourceKind::Hls {
+        // Several selected variants can refer to the same media playlist.
+        let mut urls = std::collections::BTreeSet::new();
+        selected.retain(|stream| urls.insert(stream.url.clone()));
+    }
     if request.options.vod_list_parts && selected.is_empty() {
         return Err(Error::compatibility("no streams were selected"));
     }
@@ -563,7 +586,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         push_parser_diagnostics(&mut events, &log_plan, request.options.log_level, &config).await;
     }
     if loaded.kind == LoadedSourceKind::Dash
-        && !dash_range
+        && !preindex
         && !request.options.vod_list_parts
         && request.options.custom_range.is_some()
     {
@@ -641,6 +664,12 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             &mut emitted_event_count,
         )?;
     }
+    let hls_vod = loaded.kind == LoadedSourceKind::Hls
+        && (!selected_is_live || request.options.live_perform_as_vod);
+    let hls_media = hls_vod
+        && selected
+            .iter()
+            .any(|s| s.media_type != Some(MediaType::Subtitles));
     if !selected_is_live || request.options.live_perform_as_vod {
         if let Some(custom_range) = &request.options.custom_range {
             push_session_log(
@@ -663,7 +692,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         if let Some(range) = &request.options.custom_range {
             if dash_vod {
                 if !dash_range {
-                    crate::vod::DashTimeline::cut_media(&mut selected, range);
+                    crate::vod::VodTimeline::cut_media(&mut selected, range);
                 }
                 // Only selected, surviving media can supply a caption clock.
                 // A subtitle-only selection uses its own original positions.
@@ -673,6 +702,8 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
                 {
                     apply_custom_range(&mut selected, Some(range));
                 }
+            } else if hls_media {
+                crate::vod::VodTimeline::cut_media(&mut selected, range);
             } else {
                 apply_custom_range(&mut selected, Some(range));
             }
@@ -688,15 +719,31 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         )
         .await?;
     }
-    let dash_timeline = if dash_vod {
-        crate::vod::DashTimeline::align(&mut selected, &request.options)
+    // Never let an uncut caption playlist resurrect an empty media selection.
+    if hls_media
+        && !selected
+            .iter()
+            .any(|s| s.media_type != Some(MediaType::Subtitles) && s.segments_count() > 0)
+    {
+        return Err(Error::compatibility("no streams were selected"));
+    }
+    let hls_cut = hls_vod
+        && (request.options.custom_range.is_some()
+            || !request.options.ad_keywords.is_empty()
+            || !request.options.vod_drop_parts.is_empty());
+    let timeline = if dash_vod {
+        crate::vod::VodTimeline::align_dash(&mut selected, &request.options)
+    } else if hls_vod
+        && (hls_cut
+            || selected
+                .iter()
+                .any(|s| s.media_type == Some(MediaType::Subtitles)))
+    {
+        crate::vod::VodTimeline::align_hls(&mut selected)
     } else {
         None
     };
     if !selected_is_live || request.options.live_perform_as_vod {
-        if loaded.kind == LoadedSourceKind::Hls {
-            crate::vod::align_hls_subtitles(&mut selected);
-        }
         selected.retain(|stream| stream.segments_count() > 0);
     }
     if selected.is_empty() {
@@ -997,6 +1044,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
         let merged_outputs = if write_live_outputs {
             let clocks = if !is_live_session && loaded.kind == LoadedSourceKind::Hls {
                 hls_subtitle_clocks(
+                    timeline.as_ref(),
                     &selected,
                     &download_results,
                     &request.options,
@@ -1014,7 +1062,7 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
                     is_live_session,
                     live_audio_start_ms,
                     hls: clocks.as_ref(),
-                    dash: dash_timeline.as_ref(),
+                    timeline: timeline.as_ref().filter(|_| dash_vod || hls_cut),
                 },
                 &mut events,
                 &request.cancellation_token,
@@ -1076,7 +1124,10 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
                 .iter()
                 .zip(&merged_outputs)
                 .filter_map(|(stream, output)| {
-                    let delay = dash_timeline.as_ref()?.delay(stream)?;
+                    let delay = timeline
+                        .as_ref()
+                        .filter(|_| dash_vod || hls_cut)?
+                        .delay(stream)?;
                     (delay > 0).then(|| (output.file_path.clone(), delay))
                 })
                 .collect::<Vec<_>>();
@@ -2276,9 +2327,11 @@ struct HlsClock {
     origin_ms: i64,
     decode_ms: Option<i64>,
     duration_ms: i64,
+    local_start_ms: i64,
 }
 
 async fn hls_subtitle_clocks(
+    timeline: Option<&crate::vod::VodTimeline>,
     streams: &[Stream],
     results: &[StreamDownloadResult],
     options: &DownloadOptions,
@@ -2360,15 +2413,20 @@ async fn hls_subtitle_clocks(
                         origin_ms,
                         decode_ms,
                         duration_ms,
+                        local_start_ms: p
+                            .segment_time(first.index)
+                            .map_or(0, |(t, _)| (t * 1000.).round() as i64),
                     },
                 );
             }
         }
         pos += part.media_segments.len();
     }
-    for (id, (lo, hi)) in crate::vod::media_windows(streams) {
-        if let Some(clock) = clocks.get_mut(&id) {
-            clock.duration_ms = ((hi - lo) * 1000.).round() as i64;
+    if let Some(timeline) = timeline {
+        for (id, clock) in &mut clocks {
+            if let Some(duration) = timeline.duration(*id) {
+                clock.duration_ms = duration;
+            }
         }
     }
     // Preserve the subtitle track when a media timestamp is unavailable.
@@ -3006,7 +3064,7 @@ async fn append_live_refresh_downloads(
                     is_live_session: true,
                     live_audio_start_ms,
                     hls: None,
-                    dash: None,
+                    timeline: None,
                 },
                 events,
             )
@@ -3850,8 +3908,14 @@ async fn parse_loaded_manifest(
 ) -> Result<Manifest> {
     match kind {
         LoadedSourceKind::Hls => {
+            let o = &request.options;
+            let prefer_first_audio_format = request.stream_selector == StreamSelector::Auto
+                && !has_keep_filters(o)
+                && o.drop_video.is_empty()
+                && o.drop_audio.is_empty()
+                && o.drop_subtitle.is_empty();
             let parsed = hls_parser_for_transport(transport)
-                .parse(text, final_url, config)
+                .parse_for_selection(text, final_url, config, prefer_first_audio_format)
                 .await?;
             let warnings = if parsed.is_master {
                 vec!["Master List detected, try parse all streams".to_string()]
@@ -3908,6 +3972,13 @@ fn selected_requires_playlist_fetch(kind: LoadedSourceKind, selected: &[Stream])
         || matches!(kind, LoadedSourceKind::Dash | LoadedSourceKind::Mss)
 }
 
+fn needs_segment_metadata(filter: &crate::StreamFilter) -> bool {
+    filter.segment_count_min.is_some()
+        || filter.segment_count_max.is_some()
+        || filter.playlist_duration_min.is_some()
+        || filter.playlist_duration_max.is_some()
+}
+
 // Match only metadata available before reading an index. The final filters
 // still run on the expanded, uncut representation before ranking.
 fn dash_index_candidate(stream: &Stream, request: &DownloadRequest) -> Result<bool> {
@@ -3923,13 +3994,7 @@ fn dash_index_candidate(stream: &Stream, request: &DownloadRequest) -> Result<bo
             .map(|s| !s.is_empty())
     };
     for filter in drop {
-        if filter.for_choice == "all"
-            && filter.segment_count_min.is_none()
-            && filter.segment_count_max.is_none()
-            && filter.playlist_duration_min.is_none()
-            && filter.playlist_duration_max.is_none()
-            && matches(filter)?
-        {
+        if filter.for_choice == "all" && !needs_segment_metadata(filter) && matches(filter)? {
             return Ok(false);
         }
     }
@@ -4000,10 +4065,14 @@ async fn resolve_dash_period_indexes(
     }
     let client = transport.async_client().await?;
     let parser = DashParser::new();
-    for (stream, wanted) in streams.iter_mut().zip(needed) {
-        if wanted && indexed(stream) {
+    let mut ends = Vec::with_capacity(streams.len());
+    for ((stream, wanted), prev) in streams.iter_mut().zip(needed).zip(previous) {
+        let start: i64 = prev.map_or(0, |i| ends[i]);
+        let past_end = matches!(o.custom_range, Some(CustomRange::Segment {end_index,..}) if start > end_index);
+        if wanted && !past_end && indexed(stream) {
             parser.resolve_period_index(stream, &client, config).await?;
         }
+        ends.push(start.saturating_add(stream.segments_count() as i64));
     }
     Ok(())
 }
@@ -4049,7 +4118,7 @@ fn plan_dash_vod(
     // surviving periods participate in compatibility checks and ranking.
     let clip = |tracks: &mut Vec<Stream>| {
         if let Some(range) = range {
-            crate::vod::DashTimeline::cut_media(tracks, range);
+            crate::vod::VodTimeline::cut_media(tracks, range);
             tracks.retain(|s| s.segments_count() > 0);
         }
     };
@@ -4500,21 +4569,32 @@ async fn merge_stream_files(
             && files.len() > 1
             && stream.and_then(|s| s.playlist.as_ref()).is_some_and(|p| {
                 p.media_init.is_some()
-                    && (timing.dash.is_some()
+                    && (timing.timeline.is_some()
                         || p.media_parts.len() > 1
                         || p.sections.len() > 1
                         || options.mp4_real_time_decryption)
             });
         let plan = if fragmented {
             let paths = files.clone();
-            let dash = timing.dash.is_some();
+            let dash = timing.timeline.is_some_and(|timeline| timeline.dash);
             let gaps = timing
-                .dash
+                .timeline
                 .zip(stream.and_then(|s| s.playlist.as_ref()))
                 .map(|(timeline, p)| timeline.gaps(p))
                 .filter(|g| g.len() == paths.len())
                 .unwrap_or_default();
-            tokio::task::spawn_blocking(move || crate::fragment::plan(&paths, &gaps, dash))
+            let rebase = !dash
+                && !options.binary_merge
+                && !gaps.is_empty()
+                && stream.and_then(|s| s.playlist.as_ref()).is_some_and(|p| {
+                    p.media_parts
+                        .iter()
+                        .flat_map(|part| &part.media_segments)
+                        .next()
+                        .and_then(|seg| p.segment_time(seg.index))
+                        .is_some_and(|(_, source)| source > 0.)
+                });
+            tokio::task::spawn_blocking(move || crate::fragment::plan(&paths, &gaps, dash, rebase))
                 .await
                 .map_err(|_| Error::mux("fragment inspection interrupted"))??
         } else {
@@ -5052,7 +5132,7 @@ fn subtitle_output_bytes(text: &str, omit_bom: bool) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SubtitleTimingContext<'a> {
     hls: Option<&'a BTreeMap<usize, HlsClock>>,
-    dash: Option<&'a crate::vod::DashTimeline>,
+    timeline: Option<&'a crate::vod::VodTimeline>,
     is_live_session: bool,
     live_audio_start_ms: Option<i64>,
 }
@@ -5113,18 +5193,19 @@ fn subtitle_batch_duration_ms(stream: &Stream) -> i64 {
         .unwrap_or_default()
 }
 
-async fn extract_dash_subtitles(
+async fn extract_timed_subtitles(
     stream: &Stream,
     playlist: &crate::Playlist,
     files: &[PathBuf],
-    timeline: &crate::vod::DashTimeline,
+    timeline: &crate::vod::VodTimeline,
+    clocks: Option<&BTreeMap<usize, HlsClock>>,
 ) -> Result<SubtitleExtraction> {
     let mut result = SubtitleExtraction::default();
     let mut paths = files.iter();
     let mut next = || {
         paths
             .next()
-            .ok_or_else(|| Error::subtitle("missing DASH subtitle input"))
+            .ok_or_else(|| Error::subtitle("missing timed subtitle input"))
     };
     let mut previous = None;
     let mut wvtt = None;
@@ -5156,7 +5237,29 @@ async fn extract_dash_subtitles(
             } else if should_format_ttml_subtitle(stream) {
                 extract_ttml_from_files(file, 0, 0).await?
             } else {
-                parse_webvtt_bytes(&tokio::fs::read(path).await?, 0)?
+                let bytes = tokio::fs::read(path).await?;
+                let mut parsed = parse_webvtt_bytes(&bytes, 0)?;
+                if !timeline.dash
+                    && let Some((local, source)) = playlist.segment_time(segment.index)
+                {
+                    let clock = playlist
+                        .section(segment.index)
+                        .and_then(|section| clocks?.get(&section.id));
+                    let text = String::from_utf8_lossy(&bytes);
+                    // The first retained media sample may be midway through the
+                    // discontinuity. Normalize timestamps to its original zero.
+                    let mapped = clock.filter(|_| text.contains("X-TIMESTAMP-MAP"));
+                    parsed.align_hls_with_decode_time(
+                        &text,
+                        mapped.map(|c| c.origin_ms.saturating_sub(c.local_start_ms)),
+                        mapped
+                            .and_then(|c| c.decode_ms.map(|t| t.saturating_sub(c.local_start_ms))),
+                        ((source - local) * 1000.).round() as i64,
+                        (local * 1000.).round() as i64,
+                        (segment.duration * 1000.).round() as i64,
+                    )?;
+                }
+                parsed
             };
             timeline.append(&mut result.subtitle, parsed, playlist, segment.index);
         }
@@ -5175,10 +5278,10 @@ async fn extract_subtitle_output(
     base_timestamp_ms: i64,
     timing: SubtitleTimingContext<'_>,
 ) -> Result<SubtitleExtraction> {
-    if let Some(clock) = timing.dash
+    if let Some(clock) = timing.timeline
         && let Some(p) = stream.playlist.as_ref()
     {
-        return extract_dash_subtitles(stream, p, files, clock).await;
+        return extract_timed_subtitles(stream, p, files, clock, timing.hls).await;
     }
     let init_path = stream
         .playlist
@@ -5639,7 +5742,7 @@ async fn stream_downloads_to_live_pipe(
                         is_live_session,
                         live_audio_start_ms,
                         hls: None,
-                        dash: None,
+                        timeline: None,
                     },
                     events,
                 )
@@ -5709,7 +5812,7 @@ async fn stream_indexed_downloads_to_live_pipe(
                         is_live_session,
                         live_audio_start_ms,
                         hls: None,
-                        dash: None,
+                        timeline: None,
                     },
                     events,
                 )

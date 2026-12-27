@@ -334,7 +334,12 @@ fn avc_periods(files: &[PathBuf], gaps: &[Option<u64>]) -> io::Result<Plan> {
 }
 
 /// Plan edits before opening the destination. Never discard a differing map.
-pub(crate) fn plan(files: &[PathBuf], gaps_ms: &[Option<u64>], dash: bool) -> io::Result<Plan> {
+pub(crate) fn plan(
+    files: &[PathBuf],
+    gaps_ms: &[Option<u64>],
+    dash: bool,
+    rebase: bool,
+) -> io::Result<Plan> {
     let mut edits = Vec::with_capacity(files.len());
     let mut previous = None;
     let mut sequence = None;
@@ -379,11 +384,23 @@ pub(crate) fn plan(files: &[PathBuf], gaps_ms: &[Option<u64>], dash: bool) -> io
         let mut last_time_at = 0;
         let gap = gaps_ms.get(number).copied().flatten();
         for (i, time) in header.times.into_iter().enumerate() {
+            // A trimmed HLS presentation starts at the first retained decode
+            // time. Only change the origin if every fragment can be retimed.
+            if rebase
+                && (time.as_ref().and_then(|t| t.duration).is_none()
+                    || previous.as_deref().and_then(timescale).is_none())
+            {
+                return Ok(Plan::Binary(None));
+            }
             let Some(time) = time else {
                 previous_end = None;
                 continue;
             };
-            let mut start = time.start;
+            let mut start = if rebase && previous_end.is_none() {
+                0
+            } else {
+                time.start
+            };
             if let Some(end) = previous_end {
                 if let Some(gap) = gap {
                     // Advance by exact sample durations. Only intentionally

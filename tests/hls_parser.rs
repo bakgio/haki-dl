@@ -6,6 +6,78 @@ use haki_dl::{
 };
 
 #[tokio::test]
+async fn provider_break_restores_the_original_discontinuity_and_map() -> Result<(), Box<dyn Error>>
+{
+    let source = r#"#EXTM3U
+#EXT-X-DISCONTINUITY-SEQUENCE:23
+#EXT-X-MAP:URI="content.mp4"
+#EXTINF:2,
+first.m4s
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI="promo.mp4"
+#EXTINF:1,
+ad/clip.m4s?ccode=1001&duration=1
+#EXT-X-DISCONTINUITY
+#EXTINF:3,
+second.m4s
+#EXT-X-DISCONTINUITY
+#EXTINF:4,
+third.m4s
+#EXT-X-ENDLIST"#;
+    let mut streams = HlsParser::new()
+        .parse(
+            source,
+            "https://example.test/media.m3u8",
+            &ParserConfig::default(),
+        )
+        .await?
+        .streams;
+    let parts = haki_dl::vod::list_parts(&streams)?;
+    assert_eq!(
+        parts.iter().map(|p| (p.id, p.seconds)).collect::<Vec<_>>(),
+        [(23, 5.), (24, 4.)]
+    );
+    haki_dl::selection::clean_ad_segments(&mut streams, &["promo".into()])?;
+    assert_eq!(streams[0].segments_count(), 3);
+    haki_dl::vod::drop_parts(&mut streams, &[23])?;
+    let p = streams[0].playlist.as_ref().ok_or("missing playlist")?;
+    assert!(
+        p.media_init
+            .as_ref()
+            .is_some_and(|s| s.url.ends_with("/content.mp4"))
+    );
+    assert_eq!(p.media_parts[0].media_segments[0].index, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_video_uri_preserves_distinct_audio_links_and_collapses_exact_duplicates()
+-> Result<(), Box<dyn Error>> {
+    let audio = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="lo",NAME="Stereo",CHANNELS="2",LANGUAGE="en",URI="lo.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="hi",NAME="Surround",CHANNELS="6",LANGUAGE="en",URI="hi.m3u8""#;
+    let lo = "#EXT-X-STREAM-INF:BANDWIDTH=2200000,AUDIO=\"lo\"\nshared.m3u8";
+    let hi = "#EXT-X-STREAM-INF:BANDWIDTH=2600000,AUDIO=\"hi\"\nshared.m3u8";
+    for (a, b) in [(lo, hi), (hi, lo)] {
+        let streams = HlsParser::new()
+            .parse(
+                &format!("{audio}\n{a}\n{b}\n{hi}\n"),
+                "https://example.test/master.m3u8",
+                &ParserConfig::default(),
+            )
+            .await?
+            .streams;
+        assert_eq!(streams.len(), 4);
+        let selected =
+            haki_dl::auto_select_for_extractor(&streams, Some(haki_dl::ExtractorType::Hls));
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].bandwidth, Some(2600000));
+        assert_eq!(selected[1].group_id.as_deref(), Some("hi"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn hls_video_metadata_uses_codec_type_and_explicit_rendition_values()
 -> Result<(), Box<dyn Error>> {
     for (codecs, expected) in [

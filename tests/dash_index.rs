@@ -122,6 +122,77 @@ async fn joined_indexes_preserve_section_boundaries_and_whole_file_fallback()
 }
 
 #[tokio::test]
+async fn indexed_filters_count_the_uncut_file_with_one_or_two_periods() -> Result<(), Box<dyn Error>>
+{
+    use haki_dl::{
+        CustomRange, DownloadClient, DownloadOptions, DownloadRequest, ProgressEvent, StreamFilter,
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let list = root.join("indexed.mpd");
+    std::fs::write(root.join("first.mp4"), media(0, 3))?;
+    for periods in [1, 2] {
+        let mut xml = String::from("<MPD>");
+        for name in ["first", "absent"].into_iter().take(periods) {
+            xml.push_str(&format!(r#"<Period duration="PT2.5S"><AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="100"><BaseURL>{name}.mp4</BaseURL><SegmentBase indexRange="4-59">
+            <Initialization range="0-3"/></SegmentBase></Representation></AdaptationSet></Period>"#));
+        }
+        std::fs::write(&list, xml + "</MPD>")?;
+        for drop in [false, true] {
+            for min in [false, true] {
+                let filter = StreamFilter {
+                    segment_count_min: min.then_some(2),
+                    segment_count_max: (!min).then_some(1),
+                    ..StreamFilter::all()
+                };
+                let options = DownloadOptions {
+                    auto_select: drop,
+                    select_video: if drop { vec![] } else { vec![filter.clone()] },
+                    drop_video: if drop { vec![filter] } else { vec![] },
+                    binary_merge: true,
+                    custom_range: Some(CustomRange::Segment {
+                        input: "0-0".into(),
+                        start_index: 0,
+                        end_index: 0,
+                    }),
+                    save_name: Some(format!("clip-{periods}-{drop}-{min}")),
+                    save_dir: Some(root.join("out")),
+                    tmp_dir: Some(root.join("tmp")),
+                    no_log: true,
+                    write_meta_json: false,
+                    disable_update_check: true,
+                    use_system_proxy: false,
+                    ffmpeg_binary_path: Some(std::env::current_exe()?),
+                    ..Default::default()
+                };
+                let result = DownloadClient::new()
+                    .prepare(DownloadRequest::new(list.to_string_lossy()).with_options(options))?
+                    .start()
+                    .await;
+                if min == drop {
+                    assert!(
+                        result.is_err_and(|e| e.to_string().contains("no streams were selected"))
+                    );
+                } else {
+                    let events = result?;
+                    assert!(!events.iter().any(|e|matches!(e,ProgressEvent::Log{message,..} if message.contains("DASH index unavailable"))));
+                    let output = events
+                        .iter()
+                        .find_map(|e| match e {
+                            ProgressEvent::OutputArtifact(f) => Some(&f.path),
+                            _ => None,
+                        })
+                        .ok_or("missing clip")?;
+                    assert_eq!(std::fs::read(output)?, b"initabc");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn custom_range_resolves_indexes_before_period_exclusions() -> Result<(), Box<dyn Error>> {
     use haki_dl::{CustomRange, DownloadClient, DownloadOptions, DownloadRequest, ProgressEvent};
     let temp = tempfile::tempdir()?;
