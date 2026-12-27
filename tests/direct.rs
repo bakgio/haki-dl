@@ -827,6 +827,65 @@ async fn cleanup_preserves_preexisting_and_concurrently_created_files() -> Resul
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_segments_preserve_callback_order_in_session_results() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("parallel.m3u8");
+    let mut source = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n");
+    for i in 0..16 {
+        std::fs::write(root.join(format!("{i}.ts")), [i])?;
+        source.push_str(&format!("#EXTINF:1,\n{i}.ts\n"));
+    }
+    std::fs::write(&list, source + "#EXT-X-ENDLIST\n")?;
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let capture = Arc::clone(&observed);
+    let callback = ProgressCallback::new(move |event| {
+        capture
+            .lock()
+            .map_err(|_| Error::config("callback log"))?
+            .push(event.clone());
+        // Give other workers time to publish after this event was observed
+        // but before its callback has returned.
+        if matches!(
+            event,
+            ProgressEvent::SegmentQueued {
+                segment_index: 2 | 5 | 9,
+                ..
+            }
+        ) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(())
+    });
+    let options = DownloadOptions {
+        thread_count: 8,
+        binary_merge: true,
+        save_name: Some("parallel".into()),
+        ..local_options(root)?
+    };
+    let events = complete(
+        DownloadRequest::new(list.to_string_lossy())
+            .with_options(options)
+            .with_progress_callback(callback),
+    )
+    .await?;
+    let recorded = observed.lock().map_err(|_| Error::config("callback log"))?;
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|e| matches!(e, ProgressEvent::SegmentQueued { .. }))
+            .count(),
+        16
+    );
+    assert_eq!(recorded.len(), events.len());
+    for (delivered, returned) in recorded.iter().zip(&events) {
+        assert_eq!(delivered, returned);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn dash_cuts_use_original_time_and_indexes_even_after_an_incompatible_ad() -> Result<()> {
     use haki_dl::CustomRange;
@@ -843,6 +902,40 @@ async fn dash_cuts_use_original_time_and_indexes_even_after_an_incompatible_ad()
     let request = |o: DownloadOptions| DownloadRequest::new(list.to_string_lossy()).with_options(o);
     let err = complete(request(options.clone())).await;
     assert!(matches!(err, Err(Error::Compatibility { .. })), "{err:?}");
+    for (keep, drop, compatible) in [
+        (Some("^p[012]$"), None, false),
+        (None, Some("^absent$"), false),
+        (Some("^p[12]$"), None, true),
+        (None, Some("^p0$"), true),
+    ] {
+        let filtered = DownloadOptions {
+            auto_select: keep.is_none(),
+            select_video: keep
+                .into_iter()
+                .map(|pattern| haki_dl::StreamFilter {
+                    period: Some(pattern.into()),
+                    ..haki_dl::StreamFilter::best()
+                })
+                .collect(),
+            drop_video: drop
+                .into_iter()
+                .map(|pattern| haki_dl::StreamFilter {
+                    period: Some(pattern.into()),
+                    ..haki_dl::StreamFilter::all()
+                })
+                .collect(),
+            ..options.clone()
+        };
+        let result = complete(request(filtered)).await;
+        if compatible {
+            result?;
+        } else {
+            assert!(
+                matches!(result, Err(Error::Compatibility { .. })),
+                "{keep:?} {drop:?} {result:?}"
+            );
+        }
+    }
     options.skip_download = false;
     options.vod_drop_parts = vec![0, 2];
     options.binary_merge = true;
@@ -935,6 +1028,128 @@ async fn dash_filters_match_each_period_before_the_tracks_are_joined() -> Result
             .ok_or_else(|| Error::http("missing audio"))?;
         assert_eq!(std::fs::read_to_string(path)?, expected);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_audio_coverage_respects_identity_before_and_after_selection() -> Result<()> {
+    use haki_dl::StreamFilter;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("audio.mpd");
+    let audio = |id: &str, lang: &str, meta: &str| {
+        format!(
+            r#"<AdaptationSet mimeType="audio/mp4" lang="{lang}">{meta}<Representation id="{id}" bandwidth="128000" codecs="mp4a.40.2"><SegmentList duration="2"><SegmentURL media="{id}.m4s"/></SegmentList></Representation></AdaptationSet>"#
+        )
+    };
+    let source = |a: &str, b: &str| {
+        format!(
+            r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period duration="PT2S">{a}</Period><Period duration="PT2S">{b}</Period></MPD>"#
+        )
+    };
+    for id in ["a0", "a1", "fr", "desc"] {
+        std::fs::write(root.join(format!("{id}.m4s")), id)?;
+    }
+    let run = async |name: &str, filter: StreamFilter, drop: Vec<StreamFilter>| {
+        let options = DownloadOptions {
+            auto_select: false,
+            select_audio: vec![filter],
+            drop_audio: drop,
+            binary_merge: true,
+            save_name: Some(name.into()),
+            ..local_options(root)?
+        };
+        let events =
+            complete(DownloadRequest::new(list.to_string_lossy()).with_options(options)).await?;
+        let mut files = artifact_paths(&events)
+            .map(std::fs::read_to_string)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        files.sort();
+        Ok::<_, Error>(files)
+    };
+    let first = audio("a0", " en-US ", "<Label> </Label><Label>English</Label>");
+    let later = audio("a1", "en-us", "<Label>ENGLISH</Label>");
+    let french = audio("fr", "fr", "");
+    let desc = audio(
+        "desc",
+        "en-US",
+        r#"<Role schemeIdUri="urn:mpeg:dash:role:2011" value="description"/>"#,
+    );
+    std::fs::write(&list, source(&format!("{first}{french}{desc}"), &later))?;
+    assert_eq!(
+        run("partial", StreamFilter::all(), vec![]).await?,
+        ["a0a1", "desc", "fr"]
+    );
+    std::fs::write(
+        &list,
+        source(&first, &later.replace("mp4a.40.2", "mp4a.40.5")),
+    )?;
+    assert!(matches!(
+        run("codec", StreamFilter::all(), vec![]).await,
+        Err(Error::Compatibility { .. })
+    ));
+    let boost = |id| audio(id, "en-US", "<Label>Boost High</Label>");
+    let missing = audio("a1", "en-US", "");
+    std::fs::write(
+        &list,
+        source(
+            &(first.clone() + &boost("b0")),
+            &(missing.clone() + &boost("b1")),
+        ),
+    )?;
+    let normal = StreamFilter {
+        id: Some("^a".into()),
+        ..StreamFilter::all()
+    };
+    let exclude = StreamFilter {
+        name: Some("Boost".into()),
+        ..StreamFilter::all()
+    };
+    assert_eq!(run("keep", normal.clone(), vec![]).await?, ["a0", "a1"]);
+    assert_eq!(
+        run("drop", StreamFilter::all(), vec![exclude]).await?,
+        ["a0", "a1"]
+    );
+    std::fs::write(&list, source(&first, &missing))?;
+    assert_eq!(run("unique", normal, vec![]).await?, ["a0a1"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dash_segment_base_subtitles_use_inherited_media_clock_and_clip_cues() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let list = root.join("caption.mpd");
+    std::fs::write(
+        &list,
+        r#"<MPD type="static" mediaPresentationDuration="PT2S"><Period duration="PT2S">
+        <SegmentBase timescale="1000"/><AdaptationSet mimeType="text/vtt"><SegmentBase presentationTimeOffset="9000"/>
+        <Representation id="caption"><BaseURL>c.vtt</BaseURL><SegmentBase presentationTimeOffset="5250"/></Representation>
+        </AdaptationSet></Period></MPD>"#,
+    )?;
+    std::fs::write(
+        root.join("c.vtt"),
+        "WEBVTT\n\n00:00:05.500 --> 00:00:08.000\nhello\n\n",
+    )?;
+    let options = DownloadOptions {
+        save_name: Some("subtitle".into()),
+        sub_format: haki_dl::SubtitleFormat::Vtt,
+        ..local_options(root)?
+    };
+    let events = complete(
+        DownloadRequest::new(list.to_string_lossy())
+            .with_options(options)
+            .with_stream_selector(haki_dl::StreamSelector::SubtitlesOnly),
+    )
+    .await?;
+    let path = artifact_paths(&events)
+        .next()
+        .ok_or_else(|| Error::http("missing subtitles"))?;
+    let text = std::fs::read_to_string(path)?;
+    assert!(
+        text.contains("00:00:00.250 --> 00:00:02.000") && text.contains("hello"),
+        "{text}"
+    );
     Ok(())
 }
 

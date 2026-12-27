@@ -29,9 +29,22 @@ fuzz_target!(|data: &[u8]| {
     };
 
     runtime().block_on(async {
-        let _ = HlsParser::new()
+        if let Ok(master) = HlsParser::new()
             .parse(&text, "https://example.invalid/fuzz/master.m3u8", &config)
-            .await;
+            .await
+            && master.is_master
+        {
+            let _ = haki_dl::auto_select_for_extractor(
+                &master.streams,
+                Some(haki_dl::ExtractorType::Hls),
+            );
+            let filter = haki_dl::StreamFilter {
+                bandwidth_min: Some(i64::from(data.last().copied().unwrap_or_default()) * 1000),
+                codecs: Some("^(ec-3|mp4a)".into()),
+                ..haki_dl::StreamFilter::all()
+            };
+            let _ = haki_dl::filter_keep(&master.streams, Some(&filter));
+        }
     });
 });
 

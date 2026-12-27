@@ -140,8 +140,12 @@ impl HlsParser {
         force_refresh: bool,
     ) -> Result<bool> {
         let mut requires_binary_merge = false;
-        for stream in streams {
-            if !force_refresh && stream.playlist.is_some() {
+        let mut refreshed = false;
+        let mut index = 0;
+        while index < streams.len() {
+            let stream = &mut streams[index];
+            index += 1;
+            if !force_refresh && !refreshed && stream.playlist.is_some() {
                 continue;
             }
             let master_url = config.url.clone();
@@ -152,21 +156,23 @@ impl HlsParser {
                 .await
             {
                 Ok(loaded) => loaded,
-                Err(error) if should_refresh_from_master(&master_url, stream) => {
+                Err(error) if !refreshed && should_refresh_from_master(&master_url, stream) => {
                     config.push_diagnostic(
                         LogLevel::Warn,
                         "Can not load m3u8. Try refreshing url from master url...",
                     );
-                    if self
-                        .refresh_stream_url_from_master(stream, &master_url, config)
+                    if !self
+                        .refresh_urls_from_master(streams, &master_url, config)
                         .await?
                     {
-                        self.source_loader
-                            .load_source(&stream.url, &mut child)
-                            .await?
-                    } else {
                         return Err(error);
                     }
+                    // Even an earlier, reachable sibling may have rotated or
+                    // imported old master variables. Restart once as a set.
+                    refreshed = true;
+                    requires_binary_merge = false;
+                    index = 0;
+                    continue;
                 }
                 Err(error) => return Err(error),
             };
@@ -313,6 +319,19 @@ impl HlsParser {
             return Ok(None);
         };
         let stream_url = self.process_url(&uri, url, config)?;
+        // Some providers supply these directly on the audio rendition.
+        // A variant's aggregate bandwidth does not describe its audio.
+        let (codecs, bandwidth) = if media_type == Some(MediaType::Audio) {
+            let codecs = non_empty_hls_attribute(value, "CODECS")?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let bandwidth = non_empty_hls_attribute(value, "BANDWIDTH")?
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|&v| v > 0);
+            (codecs, bandwidth)
+        } else {
+            (None, None)
+        };
         let characteristics =
             non_empty_hls_attribute(value, "CHARACTERISTICS")?.and_then(|value| {
                 value
@@ -324,6 +343,8 @@ impl HlsParser {
         Ok(Some(Stream {
             id: stream_url.clone(),
             media_type,
+            codecs,
+            bandwidth,
             group_id: hls_attribute(value, "GROUP-ID")?,
             language: non_empty_hls_attribute(value, "LANGUAGE")?,
             name: non_empty_hls_attribute(value, "NAME")?,
@@ -579,9 +600,9 @@ impl HlsParser {
         resolve_media_url(ExtractorType::Hls, value, url, config, &processors)
     }
 
-    async fn refresh_stream_url_from_master(
+    async fn refresh_urls_from_master(
         &self,
-        stream: &mut Stream,
+        streams: &mut [Stream],
         master_url: &str,
         config: &mut ParserConfig,
     ) -> Result<bool> {
@@ -602,19 +623,35 @@ impl HlsParser {
             }
             other => other?,
         };
-        let (text, vars) = variables::expand(&loaded.text, &loaded.final_url, None)?;
+        let text = preprocess_hls_text(&loaded.text, &master_config)?;
+        let (text, vars) = variables::expand(&text, &loaded.final_url, None)?;
         let refreshed = self.parse_master(&text, &loaded.final_url, &master_config)?;
-        if let Some(replacement) = refreshed
-            .into_iter()
-            .find(|candidate| stream_refresh_identity_matches(stream, candidate))
-        {
-            config.diagnostics.master.set(&loaded.final_url, vars)?;
-            config.url = loaded.final_url;
-            config.push_diagnostic(LogLevel::Debug, "Refreshed HLS rendition URL");
-            stream.url = replacement.url;
-            return Ok(true);
+        let mut replacements = Vec::with_capacity(streams.len());
+        let mut used = std::collections::BTreeSet::new();
+        for stream in streams.iter() {
+            let mut candidates = refreshed
+                .iter()
+                .filter(|candidate| stream_refresh_identity_matches(stream, candidate));
+            // Equal descriptions are only safe when an exact URL remains.
+            let exact = candidates.clone().find(|c| c.url == stream.url);
+            let Some(replacement) = exact.or_else(|| {
+                let first = candidates.next()?;
+                candidates.next().is_none().then_some(first)
+            }) else {
+                return Ok(false);
+            };
+            if !used.insert(&replacement.url) {
+                return Ok(false);
+            }
+            replacements.push(&replacement.url);
         }
-        Ok(false)
+        config.diagnostics.master.set(&loaded.final_url, vars)?;
+        config.url = loaded.final_url;
+        for (stream, url) in streams.iter_mut().zip(replacements) {
+            stream.url.clone_from(url);
+        }
+        config.push_diagnostic(LogLevel::Debug, "Refreshed HLS rendition URLs");
+        Ok(true)
     }
 }
 
@@ -648,6 +685,10 @@ fn should_refresh_from_master(master_url: &str, stream: &Stream) -> bool {
 fn stream_refresh_identity_matches(left: &Stream, right: &Stream) -> bool {
     left.media_type == right.media_type
         && left.group_id == right.group_id
+        && left.audio_id == right.audio_id
+        && left.video_id == right.video_id
+        && left.subtitle_id == right.subtitle_id
+        && left.characteristics == right.characteristics
         && left.language == right.language
         && left.name == right.name
         && left.codecs == right.codecs

@@ -70,17 +70,21 @@ impl DownloadEventEmitter {
     }
 
     fn push(&self, events: &mut Vec<ProgressEvent>, event: ProgressEvent) -> Result<()> {
+        // Parallel workers must publish to the callback and the returned
+        // history in the same order. Only serialize this synchronous step.
+        let mut shared = self
+            .shared_events
+            .as_ref()
+            .map(|history| {
+                history
+                    .lock()
+                    .map_err(|_| Error::config("download event lock was poisoned"))
+            })
+            .transpose()?;
         if let Some(callback) = &self.callback {
             callback.emit(&event)?;
         }
-        if let Some(shared_events) = &self.shared_events {
-            let mut guard = shared_events
-                .lock()
-                .map_err(|_| Error::config("download event lock was poisoned"))?;
-            guard.push(event);
-            return Ok(());
-        }
-        events.push(event);
+        shared.as_deref_mut().unwrap_or(events).push(event);
         Ok(())
     }
 }

@@ -42,7 +42,7 @@ pub enum Choice {
 
 /// DASH role value.
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum RoleType {
     Subtitle,
     Main,

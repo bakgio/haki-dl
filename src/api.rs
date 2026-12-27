@@ -44,6 +44,9 @@ pub struct ProgressCallback {
 
 impl ProgressCallback {
     /// Creates a callback from a closure.
+    ///
+    /// Concurrent segment workers deliver events in session history order.
+    /// Return promptly and avoid waiting for another event in the callback.
     pub fn new<F>(callback: F) -> Self
     where
         F: Fn(&ProgressEvent) -> Result<()> + Send + Sync + 'static,

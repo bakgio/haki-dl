@@ -88,3 +88,42 @@ fn complete_adaptation_list_is_inherited_unless_overridden() -> Result<(), Box<d
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn segment_base_clocks_use_index_time_and_inherit_ranges() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let config = ParserConfig::default();
+    let path = temp.path().join("input.mpd");
+    for version in [0, 1] {
+        let mut bytes = media(version, 3);
+        if version == 0 {
+            bytes[24..28].copy_from_slice(&5500u32.to_be_bytes());
+        } else {
+            bytes[24..32].copy_from_slice(&5500u64.to_be_bytes());
+        }
+        std::fs::write(temp.path().join("media.mp4"), &bytes)?;
+        let end = bytes.len() - 10;
+        let xml = format!(
+            r#"<MPD type="static"><Period start="PT3S" duration="PT4S">
+            <AdaptationSet mimeType="video/mp4"><SegmentBase timescale="100" indexRange="4-{end}"><Initialization range="0-3"/></SegmentBase>
+            <Representation id="v"><BaseURL>media.mp4</BaseURL><SegmentBase presentationTimeOffset="500"/></Representation>
+            </AdaptationSet></Period></MPD>"#
+        );
+        let parse = |text: &str| DashParser::new().parse(text, &path.to_string_lossy(), &config);
+        assert!(parse(&xml.replace("timescale=\"100\"", "timescale=\"0\"")).is_err());
+        assert!(parse(&xml.replace("500", "bad")).is_err());
+        let mut streams = parse(&xml)?.streams;
+        DashParser::new()
+            .resolve_segment_indexes(&mut streams, &DefaultHttpClient::new(), &config)
+            .await?;
+        let playlist = streams[0].playlist.as_mut().ok_or("media")?;
+        playlist.capture_vod_timeline();
+        assert_eq!(playlist.segment_time(0), Some((0.5, 3.5)));
+        assert_eq!(playlist.segment_time(1), Some((1.75, 4.75)));
+        assert_eq!(
+            playlist.media_init.as_ref().and_then(|s| s.stop_range()),
+            Some(3)
+        );
+    }
+    Ok(())
+}

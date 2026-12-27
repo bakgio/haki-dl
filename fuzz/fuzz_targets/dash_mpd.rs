@@ -53,6 +53,21 @@ fn synthetic_mpd(data: &[u8]) -> String {
         _ => "23.976",
     };
     let repeat = i32::from(data.get(6).copied().unwrap_or_default() % 6) - 2;
+    if data.first().is_some_and(|byte| byte & 1 != 0) {
+        let label = match data.get(1).copied().unwrap_or_default() % 3 {
+            0 => "",
+            1 => "<Label> </Label><Label>ENGLISH</Label>",
+            _ => "<Label>Other</Label>",
+        };
+        return format!(
+            r#"<MPD type="static">
+        <Period duration="PT2S"><AdaptationSet mimeType="audio/mp4" lang="en-US"><Label>English</Label>
+        <Representation id="a" bandwidth="{bandwidth}"><BaseURL>a.m4a</BaseURL></Representation></AdaptationSet></Period>
+        <Period duration="PT2S"><SegmentBase timescale="{timescale}"/><AdaptationSet mimeType="audio/mp4" lang="en-us">{label}
+        <Representation id="{id}" bandwidth="{bandwidth}"><BaseURL>b.m4a</BaseURL><SegmentBase presentationTimeOffset="{duration}"/></Representation>
+        </AdaptationSet></Period></MPD>"#
+        );
+    }
     format!(
         r#"<MPD type="static" mediaPresentationDuration="PT{duration}S">
   <BaseURL>https://cdn.example.invalid/{id}/</BaseURL>

@@ -142,50 +142,70 @@ fn periods_for_kind(streams: &[Stream], kind: MediaType) -> BTreeSet<usize> {
 // Prefer a continuous quality over a short-lived high bitrate rendition.
 // Keep the candidates if none is complete so coverage validation can
 // explain the missing period rather than silently dropping a media type.
-pub(crate) fn prefer_complete_tracks(streams: &mut Vec<Stream>) {
-    for kind in [MediaType::Video, MediaType::Audio] {
-        let required = periods_for_kind(streams, kind);
-        if required.len() <= 1 {
-            continue;
-        }
-        let matches = |s: &Stream| s.media_type.unwrap_or(MediaType::Video) == kind;
-        let complete = streams
-            .iter()
-            .filter(|s| matches(s) && period_ids(s) == required)
-            .map(|s| s.language.clone())
-            .collect::<BTreeSet<_>>();
-        streams.retain(|s| {
-            !matches(s) || !complete.contains(&s.language) || period_ids(s) == required
-        });
+pub(crate) fn prefer_complete_tracks(streams: &mut Vec<Stream>, labels: &crate::dash::AudioLabels) {
+    let video = periods_for_kind(streams, MediaType::Video);
+    if video.len() <= 1 && periods_for_kind(streams, MediaType::Audio).len() <= 1 {
+        return;
     }
+    let coverage = streams.iter().map(period_ids).collect::<Vec<_>>();
+    // Compare audio alternatives only within their own language, role and
+    // enhancement group. Another language can have a longer or shorter run.
+    let mut keep = streams
+        .iter()
+        .zip(&coverage)
+        .map(|(s, periods)| {
+            let kind = s.media_type.unwrap_or(MediaType::Video);
+            !streams.iter().zip(&coverage).any(|(other, other_periods)| {
+                if other_periods.len() <= periods.len() {
+                    return false;
+                }
+                match kind {
+                    MediaType::Video => {
+                        other.media_type.unwrap_or(MediaType::Video) == kind
+                            && other_periods == &video
+                    }
+                    MediaType::Audio => {
+                        labels.same_track(s, other) && other_periods.is_superset(periods)
+                    }
+                    _ => false,
+                }
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    streams.retain(|_| keep.next().unwrap_or(true));
 }
 
 pub(crate) fn check_dash_coverage(
     available: &[Stream],
     selected: &[Stream],
-    options: &crate::DownloadOptions,
+    labels: &crate::dash::AudioLabels,
 ) -> Result<()> {
-    for (kind, keep, drop) in [
-        (MediaType::Video, &options.select_video, &options.drop_video),
-        (MediaType::Audio, &options.select_audio, &options.drop_audio),
-    ] {
-        if keep
-            .iter()
-            .chain(drop)
-            .any(|filter| filter.period.is_some())
-        {
-            continue;
-        }
-        let required = periods_for_kind(available, kind);
-        for s in selected
-            .iter()
-            .filter(|s| s.media_type.unwrap_or(MediaType::Video) == kind)
-        {
-            if let Some(id) = required.difference(&period_ids(s)).next() {
-                return Err(Error::compatibility(format!(
-                    "no compatible {kind:?} continuation for DASH period {id}"
-                )));
+    // The caller has already applied the period constraints. Presence of
+    // a filter alone says nothing about which periods were excluded.
+    let video = periods_for_kind(available, MediaType::Video);
+    let audio_periods = periods_for_kind(available, MediaType::Audio);
+    for s in selected {
+        let kind = s.media_type.unwrap_or(MediaType::Video);
+        let audio;
+        let required = match kind {
+            MediaType::Video => &video,
+            MediaType::Audio if audio_periods.len() > 1 => {
+                // Codec and channel changes still require a compatible
+                // continuation. A different language or role does not.
+                audio = available
+                    .iter()
+                    .filter(|other| labels.same_track(s, other))
+                    .flat_map(period_ids)
+                    .collect::<BTreeSet<_>>();
+                &audio
             }
+            _ => continue,
+        };
+        if let Some(id) = required.difference(&period_ids(s)).next() {
+            return Err(Error::compatibility(format!(
+                "no compatible {kind:?} continuation for DASH period {id}"
+            )));
         }
     }
     Ok(())

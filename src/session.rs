@@ -476,6 +476,9 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     let dash_range = dash_vod
         && request.options.custom_range.is_some()
         && crate::vod::list_parts(&manifest.streams)?.len() > 1;
+    let mut labels = crate::dash::AudioLabels::default();
+    let explicit_filters = request.stream_selector == StreamSelector::Interactive
+        && has_keep_filters(&request.options);
     if dash_vod {
         if dash_range || !request.options.ad_keywords.is_empty() {
             crate::dash::index_periods(&mut manifest.streams);
@@ -496,13 +499,14 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
             .await?;
             manifest.streams.retain(|s| s.segments_count() > 0);
         }
-        manifest.streams = plan_dash_vod(manifest.streams, &request)?;
+        labels = crate::dash::AudioLabels::new(&manifest.streams);
+        manifest.streams = plan_dash_vod(manifest.streams, &request, &labels)?;
         if request.stream_selector == StreamSelector::Auto
             || (request.stream_selector == StreamSelector::Interactive
                 && request.options.auto_select
                 && !has_keep_filters(&request.options))
         {
-            crate::vod::prefer_complete_tracks(&mut manifest.streams);
+            crate::vod::prefer_complete_tracks(&mut manifest.streams, &labels);
         }
     }
     let mut selected = if request.options.vod_list_parts {
@@ -597,8 +601,8 @@ async fn execute_request(mut request: DownloadRequest) -> Result<Vec<ProgressEve
     }
     if !dash_vod {
         crate::vod::drop_parts(&mut selected, &request.options.vod_drop_parts)?;
-    } else {
-        crate::vod::check_dash_coverage(&manifest.streams, &selected, &request.options)?;
+    } else if !explicit_filters {
+        crate::vod::check_dash_coverage(&manifest.streams, &selected, &labels)?;
     }
     let mut live_states = Vec::new();
     let mut live_record_limit_reached_logged = false;
@@ -3868,7 +3872,11 @@ fn selected_requires_playlist_fetch(kind: LoadedSourceKind, selected: &[Stream])
         || matches!(kind, LoadedSourceKind::Dash | LoadedSourceKind::Mss)
 }
 
-fn plan_dash_vod(mut streams: Vec<Stream>, request: &DownloadRequest) -> Result<Vec<Stream>> {
+fn plan_dash_vod(
+    mut streams: Vec<Stream>,
+    request: &DownloadRequest,
+    labels: &crate::dash::AudioLabels,
+) -> Result<Vec<Stream>> {
     let o = &request.options;
     if !o.drop_video.is_empty() || !o.drop_audio.is_empty() || !o.drop_subtitle.is_empty() {
         let ordinal = |s: &Stream| {
@@ -3896,7 +3904,9 @@ fn plan_dash_vod(mut streams: Vec<Stream>, request: &DownloadRequest) -> Result<
         streams.retain(|stream| ids.iter().any(|id| stream_matches_id(stream, id)));
     }
     if request.stream_selector != StreamSelector::Interactive || !has_keep_filters(o) {
-        return Ok(crate::dash::plan_tracks(streams, false));
+        let mut tracks = crate::dash::ranked_tracks(streams, "", labels);
+        crate::dash::apply_dash_default_external_tracks(&mut tracks);
+        return Ok(tracks);
     }
 
     // Match IDs, names and constraints on the original representations. A
@@ -3911,12 +3921,16 @@ fn plan_dash_vod(mut streams: Vec<Stream>, request: &DownloadRequest) -> Result<
         for filter in filters {
             let candidates = crate::selection::matching_streams(&group, filter)?;
             let choice = &filter.for_choice;
-            let mut tracks = crate::dash::ranked_tracks(candidates, choice);
+            let mut tracks = crate::dash::ranked_tracks(candidates, choice, labels);
+            // Validate each explicit selection against its own surviving
+            // candidates, before combining independently filtered tracks.
             if !choice.is_empty() && choice != "all" {
-                crate::vod::prefer_complete_tracks(&mut tracks);
+                crate::vod::prefer_complete_tracks(&mut tracks, labels);
                 let ranked = crate::selection::apply_for_choice(tracks.clone(), choice);
-                crate::vod::check_dash_coverage(&tracks, &ranked, o)?;
+                crate::vod::check_dash_coverage(&tracks, &ranked, labels)?;
                 tracks = ranked;
+            } else {
+                crate::vod::check_dash_coverage(&tracks, &tracks, labels)?;
             }
             for track in tracks {
                 if !selected.contains(&track) {

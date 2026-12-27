@@ -45,6 +45,98 @@ async fn hls_query_expansion_and_master_detection_are_scoped() -> Result<(), Box
 }
 
 #[tokio::test]
+async fn master_rotation_reloads_siblings_and_their_imports_in_both_orders()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let master = root.join("master.m3u8").to_string_lossy().into_owned();
+    let source = |prefix| {
+        format!(
+            r#"#EXTM3U
+#EXT-X-DEFINE:NAME="folder",VALUE="{prefix}"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",URI="{prefix}-audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO="a"
+{prefix}-video.m3u8"#
+        )
+    };
+    std::fs::write(&master, source("new"))?;
+    for name in ["old-audio", "new-audio", "new-video"] {
+        std::fs::write(
+            root.join(format!("{name}.m3u8")),
+            format!(
+                r#"#EXTM3U
+#EXT-X-DEFINE:IMPORT="folder"
+#EXTINF:2,
+{{$folder}}/{name}.ts
+#EXT-X-ENDLIST"#
+            ),
+        )?;
+    }
+    let parser = HlsParser::new();
+    for reverse in [true, false] {
+        let mut config = ParserConfig {
+            url: master.clone(),
+            ..Default::default()
+        };
+        let mut streams = parser
+            .parse(&source("old"), &master, &config)
+            .await?
+            .streams;
+        if reverse {
+            streams.reverse();
+        }
+        let ids = streams.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        if reverse {
+            parser.fetch_playlists(&mut streams, &mut config).await?;
+        } else {
+            parser.refresh_playlists(&mut streams, &mut config).await?;
+        }
+        for (stream, id) in streams.iter().zip(ids) {
+            assert_eq!(stream.id, id);
+            let kind = if stream.media_type.is_some() {
+                "audio"
+            } else {
+                "video"
+            };
+            assert!(stream.url.ends_with(&format!("new-{kind}.m3u8")));
+            let media =
+                &stream.playlist.as_ref().ok_or("playlist")?.media_parts[0].media_segments[0];
+            assert!(
+                media
+                    .url
+                    .replace('\\', "/")
+                    .ends_with(&format!("new/new-{kind}.ts")),
+                "{}",
+                media.url
+            );
+        }
+    }
+    // Two rotated variants with equal metadata have no unique replacement.
+    std::fs::write(
+        &master,
+        source("new") + "\n#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO=\"a\"\nother.m3u8",
+    )?;
+    let mut config = ParserConfig {
+        url: master.clone(),
+        ..Default::default()
+    };
+    let mut streams = parser
+        .parse(&source("old"), &master, &config)
+        .await?
+        .streams;
+    streams.reverse();
+    let original = streams.clone();
+    assert!(
+        parser
+            .fetch_playlists(&mut streams, &mut config)
+            .await
+            .is_err()
+    );
+    assert_eq!(streams, original);
+    Ok(())
+}
+
+#[tokio::test]
 async fn hls_imports_survive_refresh_but_child_variables_expire() -> Result<(), Box<dyn Error>> {
     let temp = tempfile::tempdir()?;
     let child = temp.path().join("child.m3u8");

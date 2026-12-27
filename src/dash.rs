@@ -2,7 +2,7 @@
 
 mod index;
 mod tracks;
-pub(crate) use tracks::index_periods;
+pub(crate) use tracks::{AudioLabels, index_periods};
 
 use crate::datetime::{parse_manifest_timestamp, parse_manifest_timestamp_millis};
 use crate::error::{Error, Result};
@@ -213,38 +213,39 @@ impl DashParser {
                         apply_content_protection(&mut stream, adaptation, representation);
                     }
                     if let Some(playlist) = stream.playlist.as_mut() {
-                        let template = first_child(representation, "SegmentTemplate")
-                            .or_else(|| first_child(adaptation, "SegmentTemplate"))
-                            .or_else(|| first_child(representation, "SegmentList"))
-                            .or_else(|| first_child(adaptation, "SegmentList"));
-                        let inherited = first_child(adaptation, "SegmentTemplate").filter(|_| {
-                            template.is_some_and(|t| t.tag_name().name() == "SegmentTemplate")
-                        });
-                        let field = |key| {
-                            template
-                                .and_then(|t| attr(t, key))
-                                .or_else(|| inherited.and_then(|t| attr(t, key)))
+                        let bases = segment_bases(adaptation, representation);
+                        let base_field =
+                            |key| bases.iter().flatten().find_map(|&node| attr(node, key));
+                        let offset = if bases.iter().any(Option::is_some) {
+                            let scale = base_field("timescale")
+                                .unwrap_or("1")
+                                .trim()
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|v| *v > 0)
+                                .ok_or_else(|| Error::protocol("invalid SegmentBase timescale"))?;
+                            let ticks = base_field("presentationTimeOffset")
+                                .unwrap_or("0")
+                                .trim()
+                                .parse::<u64>()
+                                .map_err(|_| {
+                                    Error::protocol("invalid SegmentBase presentationTimeOffset")
+                                })?;
+                            ticks as f64 / f64::from(scale)
+                        } else {
+                            presentation_offset(representation, adaptation)
                         };
-                        let scale = field("timescale")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .filter(|v| *v > 0.0)
-                            .unwrap_or(1.0);
-                        let offset = field("presentationTimeOffset")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or_default()
-                            / scale;
-                        let base = segment_base_for(adaptation, representation);
                         let period = crate::manifest::DashPeriod {
                             minimum_update_period,
                             time_shift_buffer_depth: attr(mpd, "timeShiftBufferDepth")
                                 .map(|_| time_shift),
                             volume_adjust: volume_adjust(representation, adaptation)
                                 .map(str::to_owned),
-                            index_range: base
-                                .and_then(|b| attr(b, "indexRange"))
-                                .and_then(index::range),
-                            initialization_range: base
-                                .and_then(|b| first_child(b, "Initialization"))
+                            index_range: base_field("indexRange").and_then(index::range),
+                            initialization_range: bases
+                                .iter()
+                                .flatten()
+                                .find_map(|&b| first_child(b, "Initialization"))
                                 .and_then(|i| attr(i, "range"))
                                 .and_then(index::range),
                             id: period_id.clone(),
@@ -286,8 +287,9 @@ impl DashParser {
         config: &ParserConfig,
     ) -> Result<()> {
         let refreshed = self.parse(raw_text, url, config)?;
+        let labels = AudioLabels::new(&refreshed.streams);
         for stream in streams.iter_mut() {
-            if let Some(new_stream) = tracks::refreshed(stream, &refreshed.streams) {
+            if let Some(new_stream) = tracks::refreshed(stream, &refreshed.streams, &labels) {
                 if stream.playlist.as_ref().is_some_and(|p| p.is_live) {
                     *stream = new_stream.clone();
                 } else if let (Some(existing), Some(updated)) =
@@ -458,7 +460,11 @@ impl DashParser {
         clock: PeriodClock,
         playlist: &mut Playlist,
     ) -> Result<()> {
-        if let Some(segment_base) = segment_base_for(adaptation, representation) {
+        if let Some(segment_base) = segment_bases(adaptation, representation)
+            .into_iter()
+            .flatten()
+            .find(|&node| first_child(node, "Initialization").is_some())
+        {
             self.parse_segment_base(segment_base, base_url, period_duration, playlist)?;
         }
         if let Some(segment_list) = first_child(representation, "SegmentList") {
@@ -846,13 +852,48 @@ fn has_addressing(node: roxmltree::Node<'_, '_>) -> bool {
         .any(|name| first_child(node, name).is_some())
 }
 
-fn segment_base_for<'a>(
+// Inherit each field separately, stopping at an overriding addressing mode.
+fn segment_bases<'a>(
     adaptation: roxmltree::Node<'a, 'a>,
     representation: roxmltree::Node<'a, 'a>,
-) -> Option<roxmltree::Node<'a, 'a>> {
-    first_child(representation, "SegmentBase").or_else(|| {
-        first_child(adaptation, "SegmentBase").filter(|_| !has_addressing(representation))
-    })
+) -> [Option<roxmltree::Node<'a, 'a>>; 3] {
+    let mut bases = [None; 3];
+    for (slot, node) in bases.iter_mut().zip(
+        [Some(representation), Some(adaptation), adaptation.parent()]
+            .into_iter()
+            .flatten(),
+    ) {
+        *slot = first_child(node, "SegmentBase");
+        if slot.is_none() && has_addressing(node) {
+            break;
+        }
+    }
+    bases
+}
+
+fn presentation_offset<'a>(
+    rep: roxmltree::Node<'a, 'a>,
+    adaptation: roxmltree::Node<'a, 'a>,
+) -> f64 {
+    let addressing = [rep, adaptation].into_iter().find_map(|node| {
+        first_child(node, "SegmentTemplate").or_else(|| first_child(node, "SegmentList"))
+    });
+    let Some(node) = addressing else { return 0.0 };
+    let inherited = if node.has_tag_name("SegmentTemplate") {
+        first_child(adaptation, "SegmentTemplate")
+    } else {
+        first_child(adaptation, "SegmentList")
+    };
+    let field = |key| attr(node, key).or_else(|| inherited.and_then(|outer| attr(outer, key)));
+    let scale = field("timescale")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| *v > 0.0 && v.is_finite())
+        .unwrap_or(1.0);
+    field("presentationTimeOffset")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or_default()
+        / scale
 }
 
 fn volume_adjust<'a>(
@@ -879,7 +920,7 @@ fn dash_group_id(
 }
 
 fn filter_language(value: Option<&str>) -> Option<String> {
-    let value = value?;
+    let value = value?.trim();
     if !value.is_empty()
         && value
             .chars()
@@ -892,14 +933,19 @@ fn filter_language(value: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn plan_tracks(streams: Vec<Stream>, live: bool) -> Vec<Stream> {
-    let mut tracks = tracks::plan(streams, live, "");
+    let labels = AudioLabels::new(&streams);
+    let mut tracks = tracks::plan(streams, live, "", &labels);
     apply_dash_default_external_tracks(&mut tracks);
     normalize_dash_extensions(&mut tracks);
     tracks
 }
 
-pub(crate) fn ranked_tracks(streams: Vec<Stream>, choice: &str) -> Vec<Stream> {
-    let mut tracks = tracks::plan(streams, false, choice);
+pub(crate) fn ranked_tracks(
+    streams: Vec<Stream>,
+    choice: &str,
+    labels: &AudioLabels,
+) -> Vec<Stream> {
+    let mut tracks = tracks::plan(streams, false, choice, labels);
     normalize_dash_extensions(&mut tracks);
     tracks
 }
@@ -1405,10 +1451,10 @@ fn first_child<'a>(
 }
 
 fn child_text(node: roxmltree::Node<'_, '_>, name: &'static str) -> Option<String> {
-    first_child(node, name)
-        .and_then(|child| child.text())
+    children(node, name)
+        .filter_map(|child| child.text())
         .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .find(|value| !value.is_empty())
         .map(str::to_string)
 }
 

@@ -61,7 +61,15 @@ pub fn auto_select_for_extractor(
         ))
     });
     for stream in audios {
-        let language = stream.language.clone().unwrap_or_default();
+        let language = if extractor == Some(ExtractorType::MpegDash) {
+            stream
+                .language
+                .as_deref()
+                .unwrap_or("und")
+                .to_ascii_lowercase()
+        } else {
+            stream.language.clone().unwrap_or_default()
+        };
         if audio_languages.insert(language) {
             selected.push(stream);
         }

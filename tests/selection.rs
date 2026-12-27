@@ -7,6 +7,41 @@ use haki_dl::{
 };
 
 #[tokio::test]
+async fn audio_rendition_extensions_support_existing_selection_filters()
+-> Result<(), Box<dyn Error>> {
+    let text = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",LANGUAGE="en",NAME="Surround",CODECS="ec-3",BANDWIDTH=256000,URI="surround.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="b",LANGUAGE="en",NAME="Stereo",CODECS="mp4a.40.2",BANDWIDTH=256000,URI="stereo.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="b",LANGUAGE="fr",NAME="Other",BANDWIDTH=oops,URI="other.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,AUDIO="b",CODECS="avc1.640028,mp4a.40.2"
+video.m3u8"#;
+    let streams = HlsParser::new()
+        .parse(
+            text,
+            "https://example.test/master.m3u8",
+            &ParserConfig::default(),
+        )
+        .await?
+        .streams;
+    let audio = &streams[..3];
+    assert_eq!(
+        (audio[2].bandwidth, audio[2].codecs.as_deref()),
+        (None, None)
+    );
+    let filter = StreamFilter {
+        codecs: Some("^ec-3$".into()),
+        bandwidth_min: Some(129000),
+        bandwidth_max: Some(256000),
+        ..StreamFilter::all()
+    };
+    let selected = filter_keep(audio, Some(&filter))?;
+    assert_eq!(selected, &audio[..1]);
+    let automatic = auto_select_for_extractor(&streams, Some(ExtractorType::Hls));
+    assert!(automatic.contains(&audio[1]) && !automatic.contains(&audio[0]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn linked_audio_only_breaks_hls_bitrate_ties() -> Result<(), Box<dyn Error>> {
     let text = r#"#EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="surround",LANGUAGE="en",NAME="Main",CHANNELS="6",URI="six.m3u8"

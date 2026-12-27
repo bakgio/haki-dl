@@ -1,6 +1,7 @@
 //! Resolve track continuity before ranking qualities or trimming a live window.
 use super::{PeriodClock, dash_timestamp};
-use crate::manifest::{DashPeriod, MediaSegment, Playlist, Stream};
+use crate::manifest::{DashPeriod, MediaSegment, MediaType, Playlist, RoleType, Stream};
+use std::collections::{BTreeMap, BTreeSet};
 
 fn resource(s: &MediaSegment) -> (&str, Option<i64>, Option<i64>, Option<&[u8]>) {
     (
@@ -51,23 +52,112 @@ fn ordinal(s: &Stream) -> Option<usize> {
     Some(s.playlist.as_ref()?.sections.values().next_back()?.id)
 }
 
-fn compatible(a: &Stream, b: &Stream) -> bool {
+fn language(s: &Stream) -> &str {
+    s.language.as_deref().unwrap_or("und")
+}
+
+fn volume(s: &Stream) -> &str {
+    last(s)
+        .and_then(|p| p.volume_adjust.as_deref())
+        .unwrap_or_default()
+}
+
+fn same_family(a: &Stream, b: &Stream) -> bool {
+    let includes = |a: &Stream, b: &Stream| {
+        a.roles
+            .iter()
+            .all(|r| *r == RoleType::Main || b.roles.contains(r))
+    };
     a.media_type == b.media_type
-        && a.codecs == b.codecs
-        && a.channels == b.channels
-        && a.language == b.language
-        && a.resolution == b.resolution
-        && (a.name.is_none() || b.name.is_none() || a.name == b.name)
-        && a.roles
-            .iter()
-            .filter(|r| **r != super::RoleType::Main)
-            .all(|r| b.roles.contains(r))
-        && b.roles
-            .iter()
-            .filter(|r| **r != super::RoleType::Main)
-            .all(|r| a.roles.contains(r))
-        && last(a).and_then(|p| p.volume_adjust.as_ref())
-            == last(b).and_then(|p| p.volume_adjust.as_ref())
+        && language(a).eq_ignore_ascii_case(language(b))
+        && volume(a).eq_ignore_ascii_case(volume(b))
+        && includes(a, b)
+        && includes(b, a)
+}
+
+fn same_label(a: &Stream, b: &Stream) -> bool {
+    match (a.name.as_deref(), b.name.as_deref()) {
+        (Some(a), Some(b)) => {
+            a.eq_ignore_ascii_case(b)
+                || ((!a.is_ascii() || !b.is_ascii()) && a.to_lowercase() == b.to_lowercase())
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct AudioGroup {
+    language: String,
+    roles: Vec<RoleType>,
+    volume: String,
+}
+
+impl From<&Stream> for AudioGroup {
+    fn from(s: &Stream) -> Self {
+        let mut roles = s.roles.clone();
+        roles.retain(|r| *r != RoleType::Main);
+        roles.sort_unstable();
+        Self {
+            language: language(s).to_ascii_lowercase(),
+            roles,
+            volume: volume(s).to_ascii_lowercase(),
+        }
+    }
+}
+
+// Keep only the groups where dropping a rendition could make a missing
+// label appear unambiguous. Never retain entire playlists for this check.
+#[derive(Default)]
+pub(crate) struct AudioLabels {
+    ambiguous: BTreeMap<usize, BTreeSet<AudioGroup>>,
+}
+
+impl AudioLabels {
+    pub(crate) fn new(streams: &[Stream]) -> Self {
+        let mut labels = Self::default();
+        for period in streams.chunk_by(|a, b| ordinal(a) == ordinal(b)) {
+            let Some(id) = period.first().and_then(ordinal) else {
+                continue;
+            };
+            let mut first = BTreeMap::new();
+            for s in period
+                .iter()
+                .filter(|s| s.media_type == Some(MediaType::Audio))
+            {
+                let group = AudioGroup::from(s);
+                if !same_label(first.entry(group).or_insert(s), s) {
+                    labels
+                        .ambiguous
+                        .entry(id)
+                        .or_default()
+                        .insert(AudioGroup::from(s));
+                }
+            }
+        }
+        labels
+    }
+
+    fn ambiguous(&self, s: &Stream) -> bool {
+        if self.ambiguous.is_empty() {
+            return false;
+        }
+        s.playlist.as_ref().is_some_and(|p| {
+            p.sections.values().any(|sec| {
+                self.ambiguous
+                    .get(&sec.id)
+                    .is_some_and(|groups| groups.contains(&AudioGroup::from(s)))
+            })
+        })
+    }
+
+    pub(crate) fn same_track(&self, a: &Stream, b: &Stream) -> bool {
+        same_family(a, b)
+            && (same_label(a, b)
+                || ((a.name.is_none() || b.name.is_none())
+                    && (a.media_type != Some(MediaType::Audio)
+                        || (!self.ambiguous(a) && !self.ambiguous(b)))))
+    }
 }
 
 fn unique_best(mut candidates: impl Iterator<Item = (usize, u8)>) -> Option<usize> {
@@ -85,8 +175,12 @@ fn unique_best(mut candidates: impl Iterator<Item = (usize, u8)>) -> Option<usiz
     (!ambiguous).then_some(index)
 }
 
-fn rank(a: &Stream, b: &Stream) -> Option<u8> {
-    if !compatible(a, b) {
+fn rank(a: &Stream, b: &Stream, labels: &AudioLabels) -> Option<u8> {
+    if a.codecs != b.codecs
+        || a.channels != b.channels
+        || a.resolution != b.resolution
+        || !labels.same_track(a, b)
+    {
         return None;
     }
     let same_id = last(a)
@@ -95,12 +189,16 @@ fn rank(a: &Stream, b: &Stream) -> Option<u8> {
     let same_rate = a.bandwidth == b.bandwidth;
     // A changed ID and bitrate are acceptable only for a unique match in
     // both directions. A positive score distinguishes this from a tie.
-    Some(1 + 4 * u8::from(same_id) + 2 * u8::from(same_rate) + u8::from(a.name == b.name))
+    Some(1 + 4 * u8::from(same_id) + 2 * u8::from(same_rate) + u8::from(same_label(a, b)))
 }
 
-pub(super) fn refreshed<'a>(old: &Stream, streams: &'a [Stream]) -> Option<&'a Stream> {
+pub(super) fn refreshed<'a>(
+    old: &Stream,
+    streams: &'a [Stream],
+    labels: &AudioLabels,
+) -> Option<&'a Stream> {
     let i = unique_best(streams.iter().enumerate().filter_map(|(i, s)| {
-        let score = rank(old, s)?;
+        let score = rank(old, s, labels)?;
         if score < 5
             && last(old)
                 .zip(last(s))
@@ -126,6 +224,7 @@ pub(super) fn refreshed<'a>(old: &Stream, streams: &'a [Stream]) -> Option<&'a S
 // different segment durations, even within the same media type. A removed
 // period still consumes its original positions, including incompatible ads.
 pub(crate) fn index_periods(streams: &mut [Stream]) {
+    let labels = AudioLabels::new(streams);
     let mut offsets = vec![0i64; streams.len()];
     for kind in [
         crate::MediaType::Video,
@@ -144,8 +243,8 @@ pub(crate) fn index_periods(streams: &mut [Stream]) {
                     .iter()
                     .max_by_key(|(old, _)| {
                         (
-                            rank(old, s),
-                            old.language == s.language,
+                            rank(old, s, &labels),
+                            language(old).eq_ignore_ascii_case(language(s)),
                             old.resolution == s.resolution,
                             std::cmp::Reverse(
                                 old.bandwidth
@@ -183,7 +282,12 @@ pub(crate) fn index_periods(streams: &mut [Stream]) {
     }
 }
 
-pub(super) fn plan(mut streams: Vec<Stream>, live: bool, choice: &str) -> Vec<Stream> {
+pub(super) fn plan(
+    mut streams: Vec<Stream>,
+    live: bool,
+    choice: &str,
+    labels: &AudioLabels,
+) -> Vec<Stream> {
     let latest = streams
         .iter()
         .filter(|s| s.segments_count() > 0)
@@ -204,9 +308,9 @@ pub(super) fn plan(mut streams: Vec<Stream>, live: bool, choice: &str) -> Vec<St
             }
         }
         let choices = if choice.starts_with("best") || choice.starts_with("worst") {
-            ranked_matches(&tracks, &mut group, choice.starts_with("worst"))
+            ranked_matches(&tracks, &mut group, choice.starts_with("worst"), labels)
         } else {
-            unambiguous_matches(&tracks, &group)
+            unambiguous_matches(&tracks, &group, labels)
         };
         for (i, mut s) in group.into_iter().enumerate() {
             if let Some(t) = choices[i] {
@@ -236,7 +340,12 @@ pub(super) fn plan(mut streams: Vec<Stream>, live: bool, choice: &str) -> Vec<St
 
 // Allocate each continuation at most once, in requested bitrate order.
 // Identity breaks bitrate ties only within a compatible ladder.
-fn ranked_matches(tracks: &[Stream], group: &mut [Stream], worst: bool) -> Vec<Option<usize>> {
+fn ranked_matches(
+    tracks: &[Stream],
+    group: &mut [Stream],
+    worst: bool,
+    labels: &AudioLabels,
+) -> Vec<Option<usize>> {
     let key = |s: &Stream| {
         if worst {
             s.bandwidth.unwrap_or_default()
@@ -253,7 +362,9 @@ fn ranked_matches(tracks: &[Stream], group: &mut [Stream], worst: bool) -> Vec<O
             .iter()
             .enumerate()
             .filter(|(i, _)| choices[*i].is_none())
-            .filter_map(|(i, s)| Some((i, (key(s), std::cmp::Reverse(rank(&tracks[t], s)?)))))
+            .filter_map(|(i, s)| {
+                Some((i, (key(s), std::cmp::Reverse(rank(&tracks[t], s, labels)?))))
+            })
             .min_by_key(|(_, score)| *score)
         {
             choices[i] = Some(t);
@@ -262,7 +373,11 @@ fn ranked_matches(tracks: &[Stream], group: &mut [Stream], worst: bool) -> Vec<O
     choices
 }
 
-fn unambiguous_matches(tracks: &[Stream], group: &[Stream]) -> Vec<Option<usize>> {
+fn unambiguous_matches(
+    tracks: &[Stream],
+    group: &[Stream],
+    labels: &AudioLabels,
+) -> Vec<Option<usize>> {
     let choices = group
         .iter()
         .map(|s| {
@@ -270,14 +385,14 @@ fn unambiguous_matches(tracks: &[Stream], group: &[Stream]) -> Vec<Option<usize>
                 tracks
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, t)| rank(t, s).map(|score| (i, score))),
+                    .filter_map(|(i, t)| rank(t, s, labels).map(|score| (i, score))),
             )
         })
         .collect::<Vec<_>>();
     let mut winners = std::collections::HashMap::new();
     for (i, candidate) in choices.iter().enumerate() {
         if let Some(t) = candidate {
-            let score = rank(&tracks[*t], &group[i]).unwrap_or_default();
+            let score = rank(&tracks[*t], &group[i], labels).unwrap_or_default();
             let winner = winners.entry(*t).or_insert((0, None));
             if score > winner.0 {
                 *winner = (score, Some(i));

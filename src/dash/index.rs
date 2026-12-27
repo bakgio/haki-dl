@@ -20,7 +20,7 @@ pub(super) fn parse(
     start: u64,
     total: u64,
     source: &MediaSegment,
-) -> Option<Vec<MediaSegment>> {
+) -> Option<(f64, Vec<MediaSegment>)> {
     let mut size = u64::from(u32::from_be_bytes(take(&mut data)?));
     if take::<4>(&mut data)? != *b"sidx" {
         return None;
@@ -38,15 +38,15 @@ pub(super) fn parse(
     if timescale == 0 {
         return None;
     }
-    let offset = match version {
-        0 => {
-            take::<4>(&mut data)?;
-            u64::from(u32::from_be_bytes(take(&mut data)?))
-        }
-        1 => {
-            take::<8>(&mut data)?;
-            u64::from_be_bytes(take(&mut data)?)
-        }
+    let (earliest, offset) = match version {
+        0 => (
+            u64::from(u32::from_be_bytes(take(&mut data)?)),
+            u64::from(u32::from_be_bytes(take(&mut data)?)),
+        ),
+        1 => (
+            u64::from_be_bytes(take(&mut data)?),
+            u64::from_be_bytes(take(&mut data)?),
+        ),
         _ => return None,
     };
     let mut cursor = start.checked_add(size)?.checked_add(offset)?;
@@ -76,7 +76,7 @@ pub(super) fn parse(
         });
         cursor = end;
     }
-    Some(segments)
+    Some((earliest as f64 / f64::from(timescale), segments))
 }
 
 async fn read(
@@ -154,7 +154,7 @@ async fn resolve(
         return None;
     }
     let (data, total) = read(&source.url, start, end, client, config).await?;
-    let segments = parse(&data, start, total, source)?;
+    let (earliest, segments) = parse(&data, start, total, source)?;
     if playlist.media_init.is_none() {
         let (a, b) = period
             .initialization_range
@@ -172,7 +172,17 @@ async fn resolve(
         section.init = Some(init.clone());
         playlist.media_init = Some(init);
     }
-    section.segment_times.clear();
+    // The SIDX and MPD can use different timescales. Both origins are
+    // expressed in seconds here, relative to the same media clock.
+    let mut local = earliest - period.presentation_time_offset;
+    section.segment_times = segments
+        .iter()
+        .map(|segment| {
+            let time = (local, period.start + local);
+            local += segment.duration;
+            time
+        })
+        .collect();
     part.media_segments = segments;
     Some(())
 }
